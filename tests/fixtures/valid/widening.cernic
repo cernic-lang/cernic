@@ -1,0 +1,4 @@
+fn signed(a: i32, b: i64, c: u32) -> i64 { var x: i64 = a; x = c; sink(a); return (a + a) + b + c; }
+fn unsigned(a: u32, b: u64) -> u64 { return a + b; }
+fn sink(a: i64) -> unit { return; }
+fn returning(a: u32) -> i64 { return a; }

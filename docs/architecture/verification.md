@@ -1,0 +1,31 @@
+# Independent verification direction
+
+The existing laboratories may supply components of an independent dynamic reference machine. Integration is future work; they do not yet form a complete execution oracle.
+
+```text
+Cernic source
+    |
+Parser and typed IR
+    |
+    +-- Static semantic checker
+    |
+    +-- Independent dynamic reference machine
+    |
+Differential verification
+```
+
+For programs accepted by the static checker, the intended tested property is: **permitted executions exercised by the reference machine must not encounter modeled memory-safety or lifecycle violations**. Compare required observable results, effects and lifecycle traces as well. Later native execution can join that comparison for its supported subset. Bounds of the tested programs, targets and explored paths must be explicit.
+
+## Independence
+
+The reference machine must enforce applicable safety rules itself. It cannot treat the static checker's acceptance, loan conclusions or caller-provided trusted assumptions as its proof that an access or transition is safe. Existing `assume` APIs are useful bounded fixtures, but simply populating them with checker conclusions would make the comparison circular. Define and independently check the operational obligations before promoting such paths to oracle evidence.
+
+Sharing parsing, type descriptions or target facts can reduce accidental disagreement, but shared bugs remain possible. Keep independent expected byte/layout fixtures, operation histories, negative tests and targeted counterexamples. A model and a compiler agreeing does not by itself establish that both follow the specification.
+
+## Outcomes and limits
+
+Distinguish modeled safety/lifecycle violations from ordinary application errors, expected absence, explicit panic/abort and experimental resource exhaustion. An application error may leave partial progress under a valid contract. An exhausted model budget is inconclusive for that execution, not a safety violation and not a passing verification result. A rejected source program is not a differential execution success.
+
+Testing is not a formal soundness proof. It samples permitted executions and cannot establish all paths, all targets, foreign behavior or concurrency interleavings. The checker must still uphold its static contracts; the machine must not accept weakened language semantics merely to run more examples. Explicit panics follow the specified cleanup boundary rather than being mistaken for leaked ordinary owners.
+
+Use named source fixtures once source execution exists. Preserve useful current generated/exhaustive tests without counting input cases as test functions or reruns as new coverage. Keep an ordinary regression test for each defect. The prior numbered scenarios and acceptance inventories remain historical evidence preserved separately in the original development workspace, outside this repository, not new administrative gates.

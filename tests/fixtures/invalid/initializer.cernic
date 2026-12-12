@@ -1,0 +1,4 @@
+fn f() -> unit {
+    let value: i32 = true;
+    return;
+}

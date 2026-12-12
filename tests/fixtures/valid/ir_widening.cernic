@@ -1,0 +1,6 @@
+fn calculate(a: i32, b: i64) -> i64 { return (a + a) + b; }
+fn minimum32() -> i32 { return -2147483648; }
+fn minimum64() -> i64 { return -9223372036854775808; }
+fn negate(a: i32) -> i32 { return -(a); }
+fn unit() -> unit { return; }
+fn units() -> unit { let x: unit = unit(); unit(); return x; }

@@ -1,0 +1,11 @@
+fn maximum(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a;
+    } else {
+        return b;
+    }
+}
+
+fn main() -> i32 {
+    return maximum(20, 42);
+}

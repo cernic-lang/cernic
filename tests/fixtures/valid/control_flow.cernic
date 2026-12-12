@@ -1,0 +1,23 @@
+fn grade(score: i32) -> i32 {
+    if score >= 90 {
+        return 4;
+    } else if score >= 80 {
+        return 3;
+    } else {
+        if score >= 70 { return 2; } else { return 1; }
+    }
+}
+fn early(condition: bool) -> i32 {
+    if condition { return 42; }
+    return 0;
+}
+fn choose(condition: bool) -> i32 {
+    var result: i32 = 0;
+    if condition { result = 10; } else { result = 20; }
+    if !condition { result = result + 1; }
+    return result;
+}
+fn empty_branch(condition: bool) -> unit {
+    if condition {} else {}
+    return;
+}

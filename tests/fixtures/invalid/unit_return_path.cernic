@@ -1,0 +1,1 @@
+fn invalid(b: bool) -> unit { if b { return; } }

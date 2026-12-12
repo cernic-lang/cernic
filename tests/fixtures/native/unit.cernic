@@ -1,0 +1,3 @@
+fn f(x: unit) -> unit { return x; }
+fn main() -> unit { let x: unit = f(f(f(funit()))); return x; }
+fn funit() -> unit { return; }

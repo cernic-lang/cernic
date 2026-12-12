@@ -1,0 +1,3 @@
+fn invalid(condition: bool) -> i32 {
+    if condition { return 42; }
+}

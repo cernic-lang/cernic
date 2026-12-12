@@ -1,0 +1,4 @@
+fn first() -> bool { let x: i32 = 1; let z: i32 = 0; let bad: i32 = x / z; return bad == 1; }
+fn later() -> bool { let x: i32 = 2147483647; let bad: i32 = x + 1; return bad == 1; }
+fn consume(a: bool, b: bool) -> i32 { return 42; }
+fn main() -> i32 { return consume(first(), true && later()); }

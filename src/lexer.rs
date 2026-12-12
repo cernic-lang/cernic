@@ -1,0 +1,154 @@
+use crate::{
+    diagnostics::{Diagnostic, Phase},
+    source::Span,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Ident,
+    Integer,
+    True,
+    False,
+    Fn,
+    Let,
+    Var,
+    Return,
+    If,
+    Else,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Colon,
+    Semi,
+    Comma,
+    Arrow,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: Kind,
+    pub span: Span,
+}
+
+pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if text[i..].starts_with("//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if text[i..].starts_with("/*") {
+            if let Some(end) = text[i + 2..].find("*/") {
+                i += end + 4;
+                continue;
+            }
+            return Err(Diagnostic::new(
+                Phase::Lexical,
+                Span::new(start, bytes.len()),
+                "unterminated multiline comment",
+            ));
+        }
+        let kind = if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            match &text[start..i] {
+                "fn" => Kind::Fn,
+                "let" => Kind::Let,
+                "var" => Kind::Var,
+                "return" => Kind::Return,
+                "if" => Kind::If,
+                "else" => Kind::Else,
+                "true" => Kind::True,
+                "false" => Kind::False,
+                _ => Kind::Ident,
+            }
+        } else if bytes[i].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            Kind::Integer
+        } else {
+            let pair = [
+                ("->", Kind::Arrow),
+                ("==", Kind::EqEq),
+                ("!=", Kind::Ne),
+                ("<=", Kind::Le),
+                (">=", Kind::Ge),
+                ("&&", Kind::AndAnd),
+                ("||", Kind::OrOr),
+            ]
+            .into_iter()
+            .find(|(s, _)| text[i..].starts_with(s));
+            if let Some((_, kind)) = pair {
+                i += 2;
+                kind
+            } else {
+                i += 1;
+                match bytes[start] {
+                    b'(' => Kind::LParen,
+                    b')' => Kind::RParen,
+                    b'{' => Kind::LBrace,
+                    b'}' => Kind::RBrace,
+                    b':' => Kind::Colon,
+                    b';' => Kind::Semi,
+                    b',' => Kind::Comma,
+                    b'+' => Kind::Plus,
+                    b'-' => Kind::Minus,
+                    b'*' => Kind::Star,
+                    b'/' => Kind::Slash,
+                    b'%' => Kind::Percent,
+                    b'!' => Kind::Bang,
+                    b'=' => Kind::Eq,
+                    b'<' => Kind::Lt,
+                    b'>' => Kind::Gt,
+                    _ => {
+                        let ch = text[start..].chars().next().unwrap_or('\0');
+                        return Err(Diagnostic::new(
+                            Phase::Lexical,
+                            Span::new(start, start + ch.len_utf8()),
+                            format!("unsupported character {ch:?}"),
+                        ));
+                    }
+                }
+            }
+        };
+        tokens.push(Token {
+            kind,
+            span: Span::new(start, i),
+        });
+    }
+    tokens.push(Token {
+        kind: Kind::Eof,
+        span: Span::new(i, i),
+    });
+    Ok(tokens)
+}

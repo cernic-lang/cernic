@@ -1,0 +1,6 @@
+fn change(x: i32) -> i32 {
+    let y: i32 = x;
+    var result: i32 = y;
+    result = result + 1;
+    return result;
+}

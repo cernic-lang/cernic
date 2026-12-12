@@ -1,0 +1,350 @@
+use crate::{
+    ast::*,
+    diagnostics::{Diagnostic, Phase},
+    lexer::{self, Kind, Token},
+};
+
+/// Parse source without performing name resolution or type checking.
+pub fn parse(text: &str) -> Result<Program, Diagnostic> {
+    let tokens = lexer::lex(text)?;
+    Parser {
+        text,
+        tokens,
+        pos: 0,
+        depth: 0,
+        nodes: 0,
+        statement_depth: 0,
+    }
+    .program()
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    depth: usize,
+    nodes: usize,
+    statement_depth: usize,
+}
+impl Parser<'_> {
+    fn current(&self) -> &Token {
+        &self.tokens[self.pos]
+    }
+    fn at(&self, kind: Kind) -> bool {
+        self.current().kind == kind
+    }
+    fn take(&mut self) -> Token {
+        let t = self.current().clone();
+        if t.kind != Kind::Eof {
+            self.pos += 1;
+        }
+        t
+    }
+    fn eat(&mut self, kind: Kind) -> bool {
+        if self.at(kind) {
+            self.take();
+            true
+        } else {
+            false
+        }
+    }
+    fn error(&self, message: impl Into<String>) -> Diagnostic {
+        Diagnostic::new(Phase::Syntax, self.current().span, message)
+    }
+    fn expect(&mut self, kind: Kind) -> Result<Token, Diagnostic> {
+        if self.at(kind) {
+            Ok(self.take())
+        } else {
+            Err(self.error(format!(
+                "expected {kind:?}, found {:?}",
+                self.current().kind
+            )))
+        }
+    }
+    fn name(&mut self) -> Result<Name, Diagnostic> {
+        let token = self.expect(Kind::Ident)?;
+        Ok(Name {
+            text: self.text[token.span.start..token.span.end].into(),
+            span: token.span,
+        })
+    }
+    fn program(mut self) -> Result<Program, Diagnostic> {
+        let mut functions = Vec::new();
+        while !self.at(Kind::Eof) {
+            functions.push(self.function()?);
+        }
+        Ok(Program { functions })
+    }
+    fn function(&mut self) -> Result<Function, Diagnostic> {
+        let start = self.expect(Kind::Fn)?.span;
+        let name = self.name()?;
+        self.expect(Kind::LParen)?;
+        let mut parameters = Vec::new();
+        if !self.at(Kind::RParen) {
+            loop {
+                let name = self.name()?;
+                self.expect(Kind::Colon)?;
+                let ty = self.name()?;
+                parameters.push(Parameter { name, ty });
+                if !self.eat(Kind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Kind::RParen)?;
+        self.expect(Kind::Arrow)?;
+        let result = self.name()?;
+        self.expect(Kind::LBrace)?;
+        let mut body = Vec::new();
+        while !self.at(Kind::RBrace) {
+            if self.at(Kind::Eof) {
+                return Err(self.error("expected statement or '}', found end of input"));
+            }
+            body.push(self.statement()?);
+        }
+        let end = self.take().span;
+        Ok(Function {
+            name,
+            parameters,
+            result,
+            body,
+            span: start.through(end),
+        })
+    }
+    fn statement(&mut self) -> Result<Statement, Diagnostic> {
+        if self.statement_depth >= 64 {
+            return Err(self.error("statement nesting exceeds the frontend limit (64)"));
+        }
+        self.statement_depth += 1;
+        let result = self.statement_inner();
+        self.statement_depth -= 1;
+        result
+    }
+    fn block(&mut self) -> Result<Block, Diagnostic> {
+        let start = self.expect(Kind::LBrace)?.span;
+        let mut statements = Vec::new();
+        while !self.at(Kind::RBrace) {
+            if self.at(Kind::Eof) {
+                return Err(self.error("expected statement or '}', found end of input"));
+            }
+            statements.push(self.statement()?);
+        }
+        let end = self.take().span;
+        Ok(Block {
+            statements,
+            span: start.through(end),
+        })
+    }
+    fn statement_inner(&mut self) -> Result<Statement, Diagnostic> {
+        let start = self.current().span;
+        if self.at(Kind::LBrace) {
+            let block = self.block()?;
+            return Ok(Statement {
+                span: block.span,
+                kind: StatementKind::Block(block),
+            });
+        }
+        if self.eat(Kind::If) {
+            let condition = self.expression(0)?;
+            let then_block = self.block()?;
+            let otherwise = if self.eat(Kind::Else) {
+                if !self.at(Kind::If) && !self.at(Kind::LBrace) {
+                    return Err(self.error("expected 'if' or lexical block after 'else'"));
+                }
+                Some(Box::new(self.statement()?))
+            } else {
+                None
+            };
+            let end = otherwise.as_ref().map_or(then_block.span, |s| s.span);
+            return Ok(Statement {
+                kind: StatementKind::If {
+                    condition,
+                    then_block,
+                    otherwise,
+                },
+                span: start.through(end),
+            });
+        }
+        let kind = if self.at(Kind::Let) || self.at(Kind::Var) {
+            let mutable = self.take().kind == Kind::Var;
+            let name = self.name()?;
+            self.expect(Kind::Colon)?;
+            let ty = self.name()?;
+            self.expect(Kind::Eq)?;
+            let value = self.expression(0)?;
+            StatementKind::Binding {
+                mutable,
+                name,
+                ty,
+                value,
+            }
+        } else if self.eat(Kind::Return) {
+            StatementKind::Return(if self.at(Kind::Semi) {
+                None
+            } else {
+                Some(self.expression(0)?)
+            })
+        } else if self.at(Kind::Ident)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| t.kind == Kind::Eq)
+        {
+            let name = self.name()?;
+            self.expect(Kind::Eq)?;
+            StatementKind::Assign {
+                name,
+                value: self.expression(0)?,
+            }
+        } else {
+            let expr = self.expression(0)?;
+            if !matches!(expr.kind, ExprKind::Call { .. }) {
+                return Err(Diagnostic::new(
+                    Phase::Syntax,
+                    expr.span,
+                    "only direct function calls may be expression statements",
+                ));
+            }
+            StatementKind::Call(expr)
+        };
+        let end = self.expect(Kind::Semi)?.span;
+        Ok(Statement {
+            kind,
+            span: start.through(end),
+        })
+    }
+    fn expression(&mut self, min: u8) -> Result<Expr, Diagnostic> {
+        if self.depth == 0 {
+            self.nodes = 0;
+        }
+        self.nodes += 1;
+        if self.nodes > 512 {
+            return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
+        }
+        // Bound syntax depth before recursive parsing, checking, debug printing or drop.
+        if self.depth >= 128 {
+            return Err(self.error("expression nesting exceeds the frontend limit (128)"));
+        }
+        self.depth += 1;
+        let result = self.expression_inner(min);
+        self.depth -= 1;
+        result
+    }
+    fn expression_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
+        let token = self.take();
+        let mut left = match token.kind {
+            Kind::Integer => Expr {
+                kind: ExprKind::Integer(self.text[token.span.start..token.span.end].into()),
+                span: token.span,
+            },
+            Kind::True | Kind::False => Expr {
+                kind: ExprKind::Boolean(token.kind == Kind::True),
+                span: token.span,
+            },
+            Kind::Ident => {
+                let name = Name {
+                    text: self.text[token.span.start..token.span.end].into(),
+                    span: token.span,
+                };
+                if self.eat(Kind::LParen) {
+                    let mut arguments = Vec::new();
+                    if !self.at(Kind::RParen) {
+                        loop {
+                            arguments.push(self.expression(0)?);
+                            if !self.eat(Kind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    let end = self.expect(Kind::RParen)?.span;
+                    Expr {
+                        kind: ExprKind::Call { name, arguments },
+                        span: token.span.through(end),
+                    }
+                } else {
+                    Expr {
+                        kind: ExprKind::Name(name),
+                        span: token.span,
+                    }
+                }
+            }
+            Kind::LParen => {
+                let expr = self.expression(0)?;
+                let end = self.expect(Kind::RParen)?.span;
+                Expr {
+                    kind: ExprKind::Group(Box::new(expr)),
+                    span: token.span.through(end),
+                }
+            }
+            Kind::Minus | Kind::Bang => {
+                let operand = self.expression(7)?;
+                let span = token.span.through(operand.span);
+                Expr {
+                    kind: ExprKind::Unary {
+                        op: if token.kind == Kind::Minus {
+                            UnaryOp::Negate
+                        } else {
+                            UnaryOp::Not
+                        },
+                        operand: Box::new(operand),
+                    },
+                    span,
+                }
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    Phase::Syntax,
+                    token.span,
+                    format!("expected expression, found {:?}", token.kind),
+                ));
+            }
+        };
+        let mut chain = 0;
+        while let Some((op, precedence)) = binary(self.current().kind) {
+            if precedence < min {
+                break;
+            }
+            // A flat left-associated chain also creates a recursive AST.
+            chain += 1;
+            if chain + self.depth >= 128 {
+                return Err(self.error("expression nesting exceeds the frontend limit (128)"));
+            }
+            self.take();
+            let right = self.expression(precedence + 1)?;
+            let span = left.span.through(right.span);
+            self.nodes += 1;
+            if self.nodes > 512 {
+                return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
+            }
+            left = Expr {
+                kind: ExprKind::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+        Ok(left)
+    }
+}
+
+fn binary(kind: Kind) -> Option<(BinaryOp, u8)> {
+    use BinaryOp::*;
+    Some(match kind {
+        Kind::OrOr => (ShortCircuitOr, 0),
+        Kind::AndAnd => (ShortCircuitAnd, 1),
+        Kind::EqEq => (Equal, 2),
+        Kind::Ne => (NotEqual, 2),
+        Kind::Lt => (Less, 3),
+        Kind::Le => (LessEqual, 3),
+        Kind::Gt => (Greater, 3),
+        Kind::Ge => (GreaterEqual, 3),
+        Kind::Plus => (Add, 4),
+        Kind::Minus => (Subtract, 4),
+        Kind::Star => (Multiply, 5),
+        Kind::Slash => (Divide, 5),
+        Kind::Percent => (Remainder, 5),
+        _ => return None,
+    })
+}

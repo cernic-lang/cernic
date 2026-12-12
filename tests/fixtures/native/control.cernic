@@ -1,0 +1,15 @@
+fn choose(a: bool, b: bool) -> i32 {
+    var result: i32 = 0;
+    if a { if b { return 10; } else { result = 20; } }
+    else if b { result = 30; } else { result = 40; }
+    return result;
+}
+fn bool_id(x: bool) -> bool { return x; }
+fn main() -> i32 {
+    if choose(true, true) != 10 { return 1; }
+    if choose(true, false) != 20 { return 2; }
+    if choose(false, true) != 30 { return 3; }
+    if choose(false, false) != 40 { return 4; }
+    if bool_id(!false) != true { return 5; }
+    return 42;
+}

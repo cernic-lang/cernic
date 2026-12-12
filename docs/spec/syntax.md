@@ -1,0 +1,49 @@
+# Syntax and source notation
+
+The language name **Cernic** and source extension **`.cernic`** are accepted. The full grammar is provisional. Historical examples illustrate semantics; they are not parser conformance fixtures.
+
+Rust-inspired `fn`, `let`, structs, explicit `move`, read/mutable/owning receiver notation, `Optional`, `Result`, propagation markers, interpolation and optional semicolons are candidate spellings. The names of primitive semantic categories and the contracts in [types](types.md) do not settle all lexical details. Operator overloading must preserve the fixed operator precedence and associativity once those are specified; user-defined new operator symbols are not an initial feature.
+
+A frontend slice should document exactly what it parses and diagnose unsupported syntax. It must not turn an illustrative spelling into a new ownership, allocation or conversion rule.
+
+## Implemented frontend subset
+
+The initial frontend accepts the following provisional grammar. This is an implementation subset, not a replacement for the accepted semantic contracts or the full future grammar.
+
+```text
+file       = function* EOF
+function   = "fn" name "(" [parameter ("," parameter)*] ")" "->" type
+             "{" statement* "}"
+parameter  = name ":" type
+type       = "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+statement  = ("let" | "var") name ":" type "=" expression ";"
+           | name "=" expression ";"
+           | call ";"
+           | "return" [expression] ";"
+           | block | if_statement
+block      = "{" statement* "}"
+if_statement = "if" expression block ["else" (block | if_statement)]
+call       = name "(" [expression ("," expression)*] ")"
+primary    = decimal_integer | "true" | "false" | name | call
+           | "(" expression ")"
+```
+
+Identifiers use ASCII letters/underscore followed by ASCII letters, digits or underscores; keywords are reserved. Decimal integers are one or more digits without suffixes or separators. Files are UTF-8; comments may contain Unicode. ASCII whitespace, `//` comments through end of line, and non-nesting `/* ... */` comments are supported. Unterminated block comments are errors. Broader identifier and literal syntax is deferred.
+
+Expression precedence, highest first: calls/parentheses; unary `-` and `!`; `* / %`; `+ -`; `< <= > >=`; `== !=`; `&&`; `||`. Binary operators associate left; unary operators nest right. Assignment is only a statement. AND and OR remain distinct short-circuit AST operations; both operands must be statically valid. Arithmetic and relational operators require integers; equality accepts compatible integers or Boolean operands; Boolean operations require `bool`. This subset has no unit literal or unit equality operation.
+
+Functions require explicit parameter and return annotations and an explicit return on every structurally reachable exit, including unit functions. Omitted return annotations, though defined as Unit by the broader compatibility contract, are not parsed in this subset. There is no trailing-expression return. Calls may refer to later functions or recurse; checking imposes no entry-point requirement.
+
+Parameters and `let` bindings are immutable; `var` permits reassignment. Each local has an explicit type and initializer and becomes visible only after its initializer is checked. Parameters share the function body's outer scope. Duplicate function names and duplicate bindings within one scope are errors. Nested blocks and branch bodies introduce scopes; inner bindings may shadow outer ones with distinct identities. A shadowing initializer can refer to an already-visible outer binding of the same name. Scope exit restores outer visibility; inner bindings cannot escape their scope. Assignment resolves the visible binding and checks its mutability. Calls resolve local names first and reject a local value used as a callable; functions are not first-class values in this subset.
+
+`if` is a statement, not an expression. Its condition must be `bool`; branch bodies require braces, with optional `else` or `else if`. Neither conditionals nor standalone blocks require a following semicolon. Else-if conditions are evaluated in written order only on the applicable path. Both sides of a conditional must return to eliminate fallthrough; an if without else may fall through. A subsequent reachable return can complete the remaining paths. Structural reachability does not evaluate constant conditions: `if true { return 1; }` alone does not satisfy the return requirement. Unreachable source is still parsed and semantically checked, without an unreachable-code warning in this milestone, but produces no IR instructions and cannot create a reachable exit. Loops, break/continue and matching remain unsupported.
+
+Integer literals use established operand evidence and applicable binding, assignment, argument or return context before defaulting to `i32`, as specified by [compatibility](compatibility.md). Directly signed minimum literals such as `-2147483648` are valid; an out-of-range positive literal inside `-(2147483648)` is not the directly signed exception. Negative unsigned contexts are rejected. For the supported types, implicit widening is limited to `i32 → i64`, `u32 → u64` and `u32 → i64`. Mixed integer arithmetic/comparison may use one operand's existing type through those lossless conversions, never a third type or a destination-driven change to an established operation. Narrowing, signed-to-unsigned conversion, and `i64`/`u64` mixtures are rejected. No general inference, casts, constant folding or arithmetic execution is implemented.
+
+Diagnostics retain byte spans and display filename, line, Unicode-scalar column, source text and an underline. Checking stops at the first lexical, syntax or semantic error. To diagnose excessive recursive syntax before stack exhaustion, the current parser bounds expression nesting/left-associated chains at 128, expression size at 512 nodes, and statement nesting at 64; these are frontend resource limits, not language semantics.
+
+## Ergonomic questions retained from practical programs
+
+Compare notation against binary decoding, collection growth, streaming, configuration parsing, resource completion and callbacks. Investigate field initialization shorthand; exclusive receiver and move notation; repetitive error mapping; Optional extraction/conversion; eager versus lazy validation; reserved-capacity insertion; borrowed-to-owned conversion; completion coordination; scope guards/defer; closure captures; generic callable signatures; lifetime elision; stateful callable completion; and source-owning abstractions. These are questions, not accepted syntax or library APIs.
+
+Prefer readable, composable notation that exposes semantic costs. Grammar convenience must not add hidden copying, stronger capture modes or altered sequencing. Exact syntax decisions should follow concrete parser and diagnostic examples.

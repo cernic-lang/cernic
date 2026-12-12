@@ -1,0 +1,394 @@
+#![cfg(all(
+    target_arch = "x86_64",
+    any(
+        all(target_os = "windows", target_env = "msvc"),
+        all(target_os = "linux", target_env = "gnu")
+    )
+))]
+
+use cernic::{
+    backend::{self, TemporaryDirectory},
+    source::Source,
+};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+fn bounded(mut command: Command) -> Output {
+    // Keep any system-generated core dump beside the isolated test artifact.
+    if command.get_current_dir().is_none() {
+        let parent = Path::new(command.get_program())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        command.current_dir(parent);
+    }
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    let mut child = command.spawn().expect("native process must start");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            #[cfg(windows)]
+            {
+                // Also terminate the generated child of a timed-out 'cernic run'.
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("native process exceeded 30 second timeout");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+fn directory() -> TemporaryDirectory {
+    TemporaryDirectory::new(&std::env::temp_dir()).unwrap()
+}
+fn source_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/native")
+        .join(name)
+}
+fn compile(path: &Path, directory: &Path) -> PathBuf {
+    let source = Source::load(path).unwrap();
+    let ir = cernic::lowering::lower(&cernic::check(&source).unwrap()).unwrap();
+    let output = directory.join(if cfg!(windows) {
+        "native program.exe"
+    } else {
+        "native program"
+    });
+    backend::build(&ir, &source, path, &output, false).unwrap_or_else(|e| {
+        panic!("native compilation/linking unavailable or failed (not skipped): {e}")
+    })
+}
+fn execute_text(text: &str) -> Output {
+    let dir = directory();
+    let path = dir.path().join("source with spaces.cernic");
+    std::fs::write(&path, text).unwrap();
+    bounded(Command::new(compile(&path, dir.path())))
+}
+fn expect_panic(output: Output, message: &str) {
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Cernic panic:"), "{stderr}");
+    assert!(stderr.contains(message), "{stderr}");
+    assert!(stderr.contains(".cernic:"), "{stderr}");
+    #[cfg(windows)]
+    assert_eq!(output.status.code().map(|c| c as u32), Some(0xE043434E));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(output.status.signal(), Some(6)); // SIGABRT on Linux.
+    }
+}
+fn cli(dir: &Path, args: &[&std::ffi::OsStr]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cernic"));
+    command.current_dir(dir).args(args);
+    command
+}
+
+#[test]
+fn native_programs_cover_calls_recursion_units_scopes_control_flow_and_integers() {
+    for (name, code) in [
+        ("basic.cernic", 42),
+        ("unit.cernic", 0),
+        ("control.cernic", 42),
+        ("integers.cernic", 42),
+        ("short_circuit.cernic", 42),
+    ] {
+        let dir = directory();
+        let executable = compile(&source_path(name), dir.path());
+        let output = bounded(Command::new(&executable));
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{name}");
+        // Direct launch uses only the executable and system runtime, not cernic.
+        let bytes = std::fs::read(executable).unwrap();
+        assert!(if cfg!(windows) {
+            bytes.starts_with(b"MZ")
+        } else {
+            bytes.starts_with(b"\x7fELF")
+        });
+    }
+}
+
+#[test]
+fn native_overflow_underflow_zero_and_negation_checks_all_integer_widths() {
+    for (ty, min, max, is_signed) in [
+        ("i32", "-2147483648", "2147483647", true),
+        ("i64", "-9223372036854775808", "9223372036854775807", true),
+        ("u32", "0", "4294967295", false),
+        ("u64", "0", "18446744073709551615", false),
+    ] {
+        for (op, a, b, message) in [
+            ("+", max, "1", "addition overflow"),
+            ("-", min, "1", "subtraction overflow"),
+            ("*", max, "2", "multiplication overflow"),
+            ("/", "42", "0", "division by zero"),
+            ("%", "42", "0", "remainder by zero"),
+        ] {
+            let text = format!(
+                "fn calculate(a: {ty}, b: {ty}) -> {ty} {{ return a {op} b; }} fn main() -> i32 {{ let result: {ty} = calculate({a}, {b}); return 0; }}"
+            );
+            expect_panic(execute_text(&text), message);
+        }
+        if is_signed {
+            for (expression, message) in [
+                ("a / b", "signed division overflow"),
+                ("-a", "negation overflow"),
+                ("a * b", "multiplication overflow"),
+            ] {
+                let text = format!(
+                    "fn calculate(a: {ty}, b: {ty}) -> {ty} {{ return {expression}; }} fn main() -> i32 {{ let result: {ty} = calculate({min}, -1); return 0; }}"
+                );
+                expect_panic(execute_text(&text), message);
+            }
+            let text = format!(
+                "fn remainder(a: {ty}, b: {ty}) -> {ty} {{ return a % b; }} fn main() -> i32 {{ if remainder({min}, -1) == 0 {{ return 42; }} return 1; }}"
+            );
+            assert_eq!(
+                execute_text(&text).status.code(),
+                Some(42),
+                "MIN % -1 for {ty}"
+            );
+        }
+    }
+}
+
+#[test]
+fn intermediate_overflow_occurs_before_widening() {
+    expect_panic(
+        execute_text(
+            "fn f(a: i32, b: i64) -> i64 { return (a + a) + b; } fn main() -> i32 { let value: i64 = f(2147483647, 0); return 0; }",
+        ),
+        "addition overflow",
+    );
+}
+
+#[test]
+fn required_short_circuit_paths_execute_and_arguments_keep_written_order() {
+    for expression in [
+        "true && dangerous()",
+        "false || dangerous()",
+        "true && (false || dangerous())",
+    ] {
+        let text = format!(
+            "fn dangerous() -> bool {{ let x: i32 = 1; let zero: i32 = 0; let bad: i32 = x / zero; return true; }} fn main() -> i32 {{ let result: bool = {expression}; return 0; }}"
+        );
+        expect_panic(execute_text(&text), "division by zero");
+    }
+    let dir = directory();
+    expect_panic(
+        bounded(Command::new(compile(
+            &source_path("argument_order.cernic"),
+            dir.path(),
+        ))),
+        "division by zero",
+    );
+    // Erasing a unit ABI payload must not erase evaluation of its argument.
+    expect_panic(
+        execute_text(
+            "fn dangerous() -> unit { let z: i32 = 0; let v: i32 = 1 / z; return; } fn sink(x: unit) -> i32 { return 42; } fn main() -> i32 { return sink(dangerous()); }",
+        ),
+        "division by zero",
+    );
+}
+
+#[test]
+fn build_cli_handles_default_names_spaces_object_only_and_run_status() {
+    let dir = directory();
+    let input = dir.path().join("hello world.v1.cernic");
+    std::fs::write(&input, "fn main() -> i32 { return 42; }").unwrap();
+    let output = bounded(cli(dir.path(), &["build".as_ref(), input.as_os_str()]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let executable = dir.path().join(if cfg!(windows) {
+        "hello world.v1.exe"
+    } else {
+        "hello world.v1"
+    });
+    assert_eq!(bounded(Command::new(&executable)).status.code(), Some(42));
+    let explicit = dir.path().join("another program.exe");
+    assert!(
+        bounded(cli(
+            dir.path(),
+            &[
+                "build".as_ref(),
+                input.as_os_str(),
+                "-o".as_ref(),
+                explicit.as_os_str()
+            ]
+        ))
+        .status
+        .success()
+    );
+    let run = bounded(cli(dir.path(), &["run".as_ref(), input.as_os_str()]));
+    assert_eq!(run.status.code(), Some(42));
+    assert!(run.stdout.is_empty() && run.stderr.is_empty());
+    for code in [1, 255, 256, -1] {
+        std::fs::write(&input, format!("fn main() -> i32 {{ return {code}; }}")).unwrap();
+        let result = bounded(cli(dir.path(), &["run".as_ref(), input.as_os_str()]));
+        assert_eq!(
+            result.status.code(),
+            Some(if cfg!(windows) { code } else { code & 255 })
+        );
+        assert!(result.stderr.is_empty());
+    }
+    let panic_run = bounded(cli(
+        dir.path(),
+        &[
+            "run".as_ref(),
+            source_path("panic_division.cernic").as_os_str(),
+        ],
+    ));
+    assert!(String::from_utf8_lossy(&panic_run.stderr).contains("Cernic panic: division by zero"));
+    assert!(!panic_run.status.success());
+    std::fs::write(&input, "fn helper() -> unit { return; }").unwrap();
+    let object = bounded(cli(
+        dir.path(),
+        &[
+            "build".as_ref(),
+            input.as_os_str(),
+            "--emit".as_ref(),
+            "obj".as_ref(),
+        ],
+    ));
+    assert!(
+        object.status.success(),
+        "{}",
+        String::from_utf8_lossy(&object.stderr)
+    );
+    let object_path = dir
+        .path()
+        .join(format!("hello world.v1.{}", backend::object_suffix()));
+    let bytes = std::fs::read(object_path).unwrap();
+    assert!(if cfg!(windows) {
+        bytes.starts_with(&[0x64, 0x86])
+    } else {
+        bytes.starts_with(b"\x7fELF")
+    });
+}
+
+#[test]
+fn source_errors_entry_errors_and_output_failures_do_not_publish_artifacts() {
+    let dir = directory();
+    let input = dir.path().join("input.cernic");
+    let output = dir.path().join("old executable.exe");
+    std::fs::write(&output, b"old artifact").unwrap();
+    for text in [
+        "fn helper() -> unit { return; }",
+        "fn main(x: i32) -> i32 { return x; }",
+        "fn main() -> bool { return true; }",
+        "fn main() -> i32 { return missing; }",
+    ] {
+        std::fs::write(&input, text).unwrap();
+        let result = bounded(cli(
+            dir.path(),
+            &[
+                "build".as_ref(),
+                input.as_os_str(),
+                "-o".as_ref(),
+                output.as_os_str(),
+            ],
+        ));
+        assert!(!result.status.success());
+        assert!(!result.stderr.is_empty());
+        assert_eq!(std::fs::read(&output).unwrap(), b"old artifact");
+    }
+    let text = "fn main() -> i32 { return 42; }";
+    std::fs::write(&input, text).unwrap();
+    let alias = dir.path().join(".").join("input.cernic");
+    let result = bounded(cli(
+        dir.path(),
+        &[
+            "build".as_ref(),
+            input.as_os_str(),
+            "-o".as_ref(),
+            alias.as_os_str(),
+        ],
+    ));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("replace the input"));
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), text);
+    let missing = dir.path().join("absent").join("program.exe");
+    assert!(
+        !bounded(cli(
+            dir.path(),
+            &[
+                "build".as_ref(),
+                input.as_os_str(),
+                "-o".as_ref(),
+                missing.as_os_str()
+            ]
+        ))
+        .status
+        .success()
+    );
+    assert!(
+        !bounded(cli(
+            dir.path(),
+            &["build".as_ref(), "absent.cernic".as_ref()]
+        ))
+        .status
+        .success()
+    );
+    assert!(
+        !bounded(cli(
+            dir.path(),
+            &["build".as_ref(), input.as_os_str(), "-o".as_ref()]
+        ))
+        .status
+        .success()
+    );
+    let mut command = cli(
+        dir.path(),
+        &[
+            "build".as_ref(),
+            input.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+        ],
+    );
+    command.env("CERNIC_LINKER", dir.path().join("nonexistent linker.exe"));
+    let result = bounded(command);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot invoke linker"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"old artifact");
+    // A real executable with an incompatible CLI forces a nonzero linker exit.
+    let mut command = cli(
+        dir.path(),
+        &[
+            "build".as_ref(),
+            input.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+        ],
+    );
+    command.env("CERNIC_LINKER", env!("CARGO_BIN_EXE_cernic"));
+    let result = bounded(command);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("linker"));
+    assert!(!result.status.success());
+    assert_eq!(std::fs::read(&output).unwrap(), b"old artifact");
+    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cernic-")
+    }));
+}

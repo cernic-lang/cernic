@@ -1,0 +1,17 @@
+[package]
+name = "cernic"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+cranelift-codegen = "=0.137.1"
+cranelift-frontend = "=0.137.1"
+cranelift-module = "=0.137.1"
+cranelift-object = "=0.137.1"
+cranelift-native = "=0.137.1"
+
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+find-msvc-tools = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"

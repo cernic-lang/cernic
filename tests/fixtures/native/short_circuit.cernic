@@ -1,0 +1,11 @@
+fn dangerous() -> bool { let zero: i32 = 0; let value: i32 = 42 / zero; return value == 42; }
+fn consume(a: bool, b: bool, c: bool) -> bool { return a && b && c; }
+fn main() -> i32 {
+    let a: bool = false && dangerous();
+    let b: bool = true || dangerous();
+    if a || !b { return 1; }
+    if false && dangerous() { return 2; }
+    if !(true || dangerous()) { return 3; }
+    if !consume(true, b || dangerous(), (!a && b) || dangerous()) { return 4; }
+    return 42;
+}

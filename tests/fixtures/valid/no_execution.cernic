@@ -1,0 +1,1 @@
+fn runtime_checks() -> i32 { let max: i32 = 2147483647; let min: i32 = -2147483648; return max + 1 + 1 / 0 + min / -1; }

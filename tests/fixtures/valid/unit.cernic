@@ -1,0 +1,3 @@
+/* UTF-8 comment: café 日本語 */
+fn nothing() -> unit { return; }
+fn caller() -> unit { nothing(); let value: unit = nothing(); return value; }

@@ -1,0 +1,53 @@
+# Rust build output (Cargo.lock is intentionally tracked)
+**/target/
+
+# Generated native code and debugging artifacts
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.so
+*.dylib
+*.dSYM/
+
+# Local compiler output, work areas and attachments
+/work/
+/outputs/
+/.codex-attachments/
+/hello
+/maximum
+
+# Historical deliveries and duplicate workspaces
+/history/local-workspace/
+/cernic-main-v*/
+/cernic-main-v*.zip
+/cernic-type-*-checkpoint-*.zip
+/cernic-lab-*.zip
+/cernic-reconciliation-*.zip
+
+# Editor and OS files
+/.vscode/
+/.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+/.cargo/credentials
+/.cargo/credentials.toml
+/.aws/
+/.ssh/

@@ -1,0 +1,2 @@
+fn first() -> i64 { return later(42); }
+fn later(x: i64) -> i64 { return x; }

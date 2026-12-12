@@ -1,0 +1,8 @@
+[package]
+name = "cernic-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Replaceable LAB-001 semantic type identity experiment"
+
+[dependencies]

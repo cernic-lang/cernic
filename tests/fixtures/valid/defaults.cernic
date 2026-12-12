@@ -1,0 +1,1 @@
+fn defaults() -> bool { return (1 + 2) == 3; }

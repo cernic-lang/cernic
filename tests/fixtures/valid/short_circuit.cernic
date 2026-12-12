@@ -1,0 +1,9 @@
+fn left() -> bool { return true; }
+fn right() -> bool { return false; }
+fn consume(a: bool, b: bool, c: bool) -> bool { return a && b || c; }
+fn example() -> bool {
+    let a: bool = left() && right();
+    let b: bool = left() || (right() && left());
+    if a && b { return consume(left(), a || right(), b && left()); }
+    return (left() == (a || right())) || (a && (b || left()));
+}

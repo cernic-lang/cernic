@@ -1,0 +1,267 @@
+//! Typed primitive IR. Places are semantic locations, not physical stack slots.
+//! Vector positions are unique function/place/block/scope identities. Value IDs
+//! are function-local but each result can only be used in its defining block.
+use crate::{
+    semantic::{Scope, Type},
+    source::Span,
+};
+use std::fmt::{self, Write};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FunctionId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlaceId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValueId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockId(pub usize);
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub functions: Vec<Function>,
+}
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub parameters: Vec<Type>,
+    pub result: Type,
+    pub places: Vec<Place>,
+    pub scopes: Vec<Scope>,
+    pub blocks: Vec<BasicBlock>,
+    pub entry: BlockId,
+    pub span: Span,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceKind {
+    Parameter(usize),
+    Local,
+    Internal,
+}
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub name: Option<String>,
+    pub ty: Type,
+    pub mutable: bool,
+    pub kind: PlaceKind,
+    pub scope: usize,
+    pub span: Span,
+}
+#[derive(Debug, Clone, Default)]
+pub struct BasicBlock {
+    pub instructions: Vec<Instruction>,
+    // A separate, singular terminator makes multiple terminators and
+    // instructions after a terminator unrepresentable in completed IR.
+    pub terminator: Option<Terminator>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Value {
+    pub id: ValueId,
+    pub ty: Type,
+}
+#[derive(Debug, Clone)]
+pub struct Instruction {
+    pub result: Option<Value>,
+    pub kind: InstructionKind,
+    pub scope: usize,
+    pub span: Span,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Constant {
+    Integer(i128),
+    Boolean(bool),
+    Unit,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+#[derive(Debug, Clone)]
+pub enum InstructionKind {
+    /// Incoming ABI-independent argument value, available only at entry.
+    Parameter(usize),
+    Const(Constant),
+    Load(PlaceId),
+    Store {
+        place: PlaceId,
+        value: ValueId,
+    },
+    Widen(ValueId),
+    Unary {
+        op: UnaryOp,
+        value: ValueId,
+    },
+    Binary {
+        op: BinaryOp,
+        left: ValueId,
+        right: ValueId,
+    },
+    Call {
+        function: FunctionId,
+        arguments: Vec<ValueId>,
+    },
+}
+#[derive(Debug, Clone)]
+pub struct Terminator {
+    pub kind: TerminatorKind,
+    pub scope: usize,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum TerminatorKind {
+    Return(Option<ValueId>),
+    Jump(BlockId),
+    Branch {
+        condition: ValueId,
+        then_block: BlockId,
+        else_block: BlockId,
+    },
+}
+impl TerminatorKind {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match *self {
+            Self::Return(_) => vec![],
+            Self::Jump(target) => vec![target],
+            Self::Branch {
+                then_block,
+                else_block,
+                ..
+            } => vec![then_block, else_block],
+        }
+    }
+}
+
+/// Only validated programs are returned by lowering to consumers.
+#[derive(Debug, Clone)]
+pub struct ValidatedProgram(Program);
+impl ValidatedProgram {
+    pub fn new(program: Program) -> Result<Self, crate::ir_validation::ValidationError> {
+        crate::ir_validation::validate(&program)?;
+        Ok(Self(program))
+    }
+    pub fn program(&self) -> &Program {
+        &self.0
+    }
+}
+impl fmt::Display for ValidatedProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (fid, function) in self.functions.iter().enumerate() {
+            write!(f, "fn #{} {}(", fid, function.name)?;
+            for (i, ty) in function.parameters.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "arg{i}: {ty}")?;
+            }
+            writeln!(
+                f,
+                ") -> {} {{ // entry bb{}",
+                function.result, function.entry.0
+            )?;
+            for (id, scope) in function.scopes.iter().enumerate() {
+                writeln!(
+                    f,
+                    "    scope {id}: parent {:?}, {}..{}",
+                    scope.parent, scope.span.start, scope.span.end
+                )?;
+            }
+            for (id, place) in function.places.iter().enumerate() {
+                writeln!(
+                    f,
+                    "    place @{id}: {} {:?} {:?} mutable={} scope={}",
+                    place.ty, place.kind, place.name, place.mutable, place.scope
+                )?;
+            }
+            for (bid, block) in function.blocks.iter().enumerate() {
+                writeln!(f, "  bb{bid}:")?;
+                for instruction in &block.instructions {
+                    write!(f, "    ")?;
+                    if let Some(value) = instruction.result {
+                        write!(f, "%{}: {} = ", value.id.0, value.ty)?;
+                    }
+                    let text = match &instruction.kind {
+                        InstructionKind::Parameter(i) => format!("param {i}"),
+                        InstructionKind::Const(c) => match c {
+                            Constant::Integer(n) => format!("const {n}"),
+                            Constant::Boolean(b) => format!("const {b}"),
+                            Constant::Unit => "const unit".into(),
+                        },
+                        InstructionKind::Load(p) => format!("load @{}", p.0),
+                        InstructionKind::Store { place, value } => {
+                            format!("store @{}, %{}", place.0, value.0)
+                        }
+                        InstructionKind::Widen(v) => format!("widen %{}", v.0),
+                        InstructionKind::Unary { op, value } => {
+                            format!("{op:?} %{}", value.0).to_lowercase()
+                        }
+                        InstructionKind::Binary { op, left, right } => {
+                            format!("{op:?} %{}, %{}", left.0, right.0).to_lowercase()
+                        }
+                        InstructionKind::Call {
+                            function,
+                            arguments,
+                        } => {
+                            let mut text = format!("call #{}(", function.0);
+                            for (i, arg) in arguments.iter().enumerate() {
+                                if i > 0 {
+                                    text.push_str(", ");
+                                }
+                                write!(text, "%{}", arg.0)?;
+                            }
+                            text.push(')');
+                            text
+                        }
+                    };
+                    writeln!(
+                        f,
+                        "{text} // scope {} {}..{}",
+                        instruction.scope, instruction.span.start, instruction.span.end
+                    )?;
+                }
+                if let Some(term) = &block.terminator {
+                    let text = match term.kind {
+                        TerminatorKind::Return(Some(v)) => format!("return %{}", v.0),
+                        TerminatorKind::Return(None) => "return unit".into(),
+                        TerminatorKind::Jump(b) => format!("jump bb{}", b.0),
+                        TerminatorKind::Branch {
+                            condition,
+                            then_block,
+                            else_block,
+                        } => format!(
+                            "branch %{}, bb{}, bb{}",
+                            condition.0, then_block.0, else_block.0
+                        ),
+                    };
+                    writeln!(
+                        f,
+                        "    {text} // scope {} {}..{}",
+                        term.scope, term.span.start, term.span.end
+                    )?;
+                } else {
+                    writeln!(f, "    <missing terminator>")?;
+                }
+            }
+            writeln!(f, "}}")?;
+        }
+        Ok(())
+    }
+}

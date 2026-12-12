@@ -1,0 +1,480 @@
+use crate::{
+    ir,
+    semantic::Type,
+    source::{Source, Span},
+};
+use cranelift_codegen::{
+    ir::{self as cl, AbiParam, InstBuilder, Signature, UserFuncName, condcodes::IntCC, types},
+    settings::{self, Configurable},
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{DataDescription, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::HashMap;
+
+fn machine_type(ty: Type) -> Option<cl::Type> {
+    match ty {
+        Type::I32 | Type::U32 => Some(types::I32),
+        Type::I64 | Type::U64 => Some(types::I64),
+        Type::Bool => Some(types::I8),
+        Type::Unit => None,
+    }
+}
+fn signed(ty: Type) -> bool {
+    matches!(ty, Type::I32 | Type::I64)
+}
+fn signature(module: &ObjectModule, parameters: &[Type], result: Type) -> Signature {
+    let mut sig = module.make_signature();
+    sig.params.extend(
+        parameters
+            .iter()
+            .filter_map(|t| machine_type(*t))
+            .map(AbiParam::new),
+    );
+    sig.returns.extend(machine_type(result).map(AbiParam::new));
+    sig
+}
+struct Runtime {
+    write: FuncId,
+    stop: FuncId,
+    process: Option<FuncId>,
+}
+fn import(
+    module: &mut ObjectModule,
+    name: &str,
+    params: &[cl::Type],
+    results: &[cl::Type],
+) -> Result<FuncId, String> {
+    let mut sig = module.make_signature();
+    sig.params.extend(params.iter().copied().map(AbiParam::new));
+    sig.returns
+        .extend(results.iter().copied().map(AbiParam::new));
+    module
+        .declare_function(name, Linkage::Import, &sig)
+        .map_err(|e| e.to_string())
+}
+fn runtime(module: &mut ObjectModule) -> Result<Runtime, String> {
+    let ptr = module.target_config().pointer_type();
+    if cfg!(windows) {
+        Ok(Runtime {
+            write: import(
+                module,
+                "_write",
+                &[types::I32, ptr, types::I32],
+                &[types::I32],
+            )?,
+            process: Some(import(module, "GetCurrentProcess", &[], &[ptr])?),
+            stop: import(
+                module,
+                "TerminateProcess",
+                &[ptr, types::I32],
+                &[types::I32],
+            )?,
+        })
+    } else {
+        Ok(Runtime {
+            write: import(module, "write", &[types::I32, ptr, ptr], &[ptr])?,
+            process: None,
+            stop: import(module, "abort", &[], &[])?,
+        })
+    }
+}
+fn panic_if(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    runtime: &Runtime,
+    condition: cl::Value,
+    source: &Source,
+    span: Span,
+    message: &str,
+) -> Result<(), String> {
+    let fail = b.create_block();
+    let next = b.create_block();
+    b.ins().brif(condition, fail, &[], next, &[]);
+    b.switch_to_block(fail);
+    b.set_cold_block(fail);
+    let prefix = source.text.get(..span.start).unwrap_or("");
+    let line = prefix.bytes().filter(|c| *c == b'\n').count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    let text = format!(
+        "Cernic panic: {message}\n --> {}:{line}:{column}\n",
+        source.name
+    );
+    let data_id = module
+        .declare_anonymous_data(false, false)
+        .map_err(|e| e.to_string())?;
+    let mut data = DataDescription::new();
+    data.define(text.as_bytes().into());
+    module
+        .define_data(data_id, &data)
+        .map_err(|e| e.to_string())?;
+    let global = module.declare_data_in_func(data_id, b.func);
+    let ptr_ty = module.target_config().pointer_type();
+    let ptr = b.ins().symbol_value(ptr_ty, global);
+    let fd = b.ins().iconst(types::I32, 2);
+    let len = b.ins().iconst(
+        if cfg!(windows) { types::I32 } else { ptr_ty },
+        text.len() as i64,
+    );
+    let write = module.declare_func_in_func(runtime.write, b.func);
+    b.ins().call(write, &[fd, ptr, len]);
+    let stop = module.declare_func_in_func(runtime.stop, b.func);
+    if let Some(process) = runtime.process {
+        let get = module.declare_func_in_func(process, b.func);
+        let call = b.ins().call(get, &[]);
+        let handle = b.inst_results(call)[0];
+        // Explicit process termination, no unwinding or C runtime abort dialog.
+        let code = b.ins().iconst(types::I32, 0xE043434E);
+        b.ins().call(stop, &[handle, code]);
+    } else {
+        b.ins().call(stop, &[]);
+    }
+    // Defensive non-return fallback if an external termination routine returns.
+    b.ins()
+        .trap(cl::TrapCode::user(1).expect("nonzero user trap code"));
+    b.switch_to_block(next);
+    Ok(())
+}
+
+pub fn object(
+    program: &ir::ValidatedProgram,
+    source: &Source,
+    entry: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    super::host()?;
+    let mut flags = settings::builder();
+    flags.set("is_pic", "true").map_err(|e| e.to_string())?;
+    flags.set("opt_level", "none").map_err(|e| e.to_string())?;
+    flags
+        .set("enable_verifier", "true")
+        .map_err(|e| e.to_string())?;
+    let isa = cranelift_native::builder()
+        .map_err(str::to_owned)?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())?;
+    let object = ObjectBuilder::new(isa, "cernic", cranelift_module::default_libcall_names())
+        .map_err(|e| e.to_string())?;
+    let mut module = ObjectModule::new(object);
+    let runtime = runtime(&mut module)?;
+    let mut ids = Vec::new();
+    for (id, f) in program.program().functions.iter().enumerate() {
+        let sig = signature(&module, &f.parameters, f.result);
+        ids.push(
+            module
+                .declare_function(&format!("__cernic_fn_{id}"), Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    for (index, function) in program.program().functions.iter().enumerate() {
+        lower_function(&mut module, &runtime, &ids, ids[index], function, source)?;
+    }
+    if let Some(entry) = entry {
+        if super::executable_entry(program)? != entry {
+            return Err("backend implementation error: inconsistent entry identity".into());
+        }
+        let sig = signature(&module, &[], Type::I32);
+        let wrapper = module
+            .declare_function("main", Linkage::Export, &sig)
+            .map_err(|e| e.to_string())?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, wrapper.as_u32());
+        let mut frontend = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
+        let block = b.create_block();
+        b.switch_to_block(block);
+        let target = module.declare_func_in_func(ids[entry], b.func);
+        let call = b.ins().call(target, &[]);
+        let result = if program.program().functions[entry].result == Type::Unit {
+            b.ins().iconst(types::I32, 0)
+        } else {
+            b.inst_results(call)[0]
+        };
+        b.ins().return_(&[result]);
+        b.seal_all_blocks();
+        b.finalize(module.target_config());
+        cranelift_codegen::verify_function(&ctx.func, module.isa())
+            .map_err(|e| format!("backend verification defect in entry wrapper: {e}"))?;
+        module
+            .define_function(wrapper, &mut ctx)
+            .map_err(|e| format!("backend compilation failed: {e}"))?;
+    }
+    module
+        .finish()
+        .emit()
+        .map_err(|e| format!("object emission failed: {e}"))
+}
+
+fn lower_function(
+    module: &mut ObjectModule,
+    runtime: &Runtime,
+    ids: &[FuncId],
+    id: FuncId,
+    f: &ir::Function,
+    source: &Source,
+) -> Result<(), String> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = signature(module, &f.parameters, f.result);
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let mut frontend = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
+    let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
+    b.append_block_params_for_function_params(blocks[f.entry.0]);
+    let mut machine_index = 0;
+    let parameters: Vec<_> = f
+        .parameters
+        .iter()
+        .map(|t| {
+            if machine_type(*t).is_some() {
+                let i = machine_index;
+                machine_index += 1;
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let variables: Vec<_> = f
+        .places
+        .iter()
+        .map(|p| machine_type(p.ty).map(|t| b.declare_var(t)))
+        .collect();
+    // Entry must be first in machine layout, even for a raw IR with another ID.
+    let order = std::iter::once(f.entry.0).chain((0..f.blocks.len()).filter(|i| *i != f.entry.0));
+    for index in order {
+        b.switch_to_block(blocks[index]);
+        let mut values: HashMap<ir::ValueId, (Type, Option<cl::Value>)> = HashMap::new();
+        for instruction in &f.blocks[index].instructions {
+            b.set_srcloc(cl::SourceLoc::new(
+                u32::try_from(instruction.span.start).unwrap_or(u32::MAX),
+            ));
+            let get = |id: ir::ValueId| {
+                values
+                    .get(&id)
+                    .copied()
+                    .ok_or_else(|| "backend implementation error: missing IR value".to_string())
+            };
+            let payload = |id: ir::ValueId| {
+                get(id)?
+                    .1
+                    .ok_or_else(|| "backend implementation error: unit operand".to_string())
+            };
+            let ty = instruction.result.map(|v| v.ty);
+            let result = match &instruction.kind {
+                ir::InstructionKind::Parameter(i) => {
+                    parameters[*i].map(|i| b.block_params(blocks[f.entry.0])[i])
+                }
+                ir::InstructionKind::Const(constant) => match constant {
+                    ir::Constant::Unit => None,
+                    ir::Constant::Boolean(v) => Some(b.ins().iconst(types::I8, i64::from(*v))),
+                    ir::Constant::Integer(n) => {
+                        // The validator checked representability. Preserve low bits,
+                        // including u64 values above i64::MAX.
+                        Some(b.ins().iconst(
+                            machine_type(ty.expect("constant type")).expect("integer payload"),
+                            *n as u64 as i64,
+                        ))
+                    }
+                },
+                ir::InstructionKind::Load(p) => variables[p.0].map(|v| b.use_var(v)),
+                ir::InstructionKind::Store { place, value } => {
+                    if let Some(var) = variables[place.0] {
+                        b.def_var(var, payload(*value)?);
+                    }
+                    None
+                }
+                ir::InstructionKind::Widen(value) => {
+                    let (from, v) = get(*value)?;
+                    let v = v.ok_or("backend implementation error: unit widening")?;
+                    Some(if signed(from) {
+                        b.ins().sextend(types::I64, v)
+                    } else {
+                        b.ins().uextend(types::I64, v)
+                    })
+                }
+                ir::InstructionKind::Unary { op, value } => {
+                    let v = payload(*value)?;
+                    Some(match op {
+                        ir::UnaryOp::Not => b.ins().bxor_imm_u(v, 1),
+                        ir::UnaryOp::Neg => {
+                            let min = if get(*value)?.0 == Type::I32 {
+                                i32::MIN as i64
+                            } else {
+                                i64::MIN
+                            };
+                            let overflow = b.ins().icmp_imm_s(IntCC::Equal, v, min);
+                            panic_if(
+                                &mut b,
+                                module,
+                                runtime,
+                                overflow,
+                                source,
+                                instruction.span,
+                                "negation overflow",
+                            )?;
+                            b.ins().ineg(v)
+                        }
+                    })
+                }
+                ir::InstructionKind::Binary { op, left, right } => {
+                    let a = payload(*left)?;
+                    let c = payload(*right)?;
+                    let operand_type = get(*left)?.0;
+                    Some(binary(
+                        &mut b,
+                        module,
+                        runtime,
+                        (*op, operand_type, a, c),
+                        source,
+                        instruction.span,
+                    )?)
+                }
+                ir::InstructionKind::Call {
+                    function,
+                    arguments,
+                } => {
+                    let mut args = Vec::new();
+                    for arg in arguments {
+                        if let Some(v) = get(*arg)?.1 {
+                            args.push(v);
+                        }
+                    }
+                    let callee = module.declare_func_in_func(ids[function.0], b.func);
+                    let call = b.ins().call(callee, &args);
+                    b.inst_results(call).first().copied()
+                }
+            };
+            if let Some(value) = instruction.result {
+                values.insert(value.id, (value.ty, result));
+            }
+        }
+        let term = f.blocks[index]
+            .terminator
+            .as_ref()
+            .ok_or("backend implementation error: missing terminator")?;
+        match term.kind {
+            ir::TerminatorKind::Return(value) => {
+                let args: Vec<_> = value.and_then(|v| values[&v].1).into_iter().collect();
+                b.ins().return_(&args);
+            }
+            ir::TerminatorKind::Jump(target) => {
+                b.ins().jump(blocks[target.0], &[]);
+            }
+            ir::TerminatorKind::Branch {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                let value = values[&condition]
+                    .1
+                    .ok_or("backend implementation error: unit branch")?;
+                b.ins()
+                    .brif(value, blocks[then_block.0], &[], blocks[else_block.0], &[]);
+            }
+        }
+    }
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    cranelift_codegen::verify_function(&ctx.func, module.isa())
+        .map_err(|e| format!("backend verification defect in '{}': {e}", f.name))?;
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| format!("backend compilation failed in '{}': {e}", f.name))?;
+    Ok(())
+}
+
+fn binary(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    runtime: &Runtime,
+    operands: (ir::BinaryOp, Type, cl::Value, cl::Value),
+    source: &Source,
+    span: Span,
+) -> Result<cl::Value, String> {
+    use ir::BinaryOp::*;
+    let (op, ty, a, c) = operands;
+    let is_signed = signed(ty);
+    if matches!(op, Add | Sub | Mul) {
+        let (value, overflow) = match (op, is_signed) {
+            (Add, true) => b.ins().sadd_overflow(a, c),
+            (Add, false) => b.ins().uadd_overflow(a, c),
+            (Sub, true) => b.ins().ssub_overflow(a, c),
+            (Sub, false) => b.ins().usub_overflow(a, c),
+            (Mul, true) => b.ins().smul_overflow(a, c),
+            (Mul, false) => b.ins().umul_overflow(a, c),
+            _ => unreachable!(),
+        };
+        let message = match op {
+            Add => "addition overflow",
+            Sub => "subtraction overflow/underflow",
+            _ => "multiplication overflow",
+        };
+        panic_if(b, module, runtime, overflow, source, span, message)?;
+        return Ok(value);
+    }
+    if matches!(op, Div | Rem) {
+        let zero = b.ins().icmp_imm_s(IntCC::Equal, c, 0);
+        panic_if(
+            b,
+            module,
+            runtime,
+            zero,
+            source,
+            span,
+            if op == Div {
+                "division by zero"
+            } else {
+                "remainder by zero"
+            },
+        )?;
+        return Ok(if is_signed {
+            let minus_one = b.ins().icmp_imm_s(IntCC::Equal, c, -1);
+            if op == Div {
+                let minimum = b.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    a,
+                    if ty == Type::I32 {
+                        i32::MIN as i64
+                    } else {
+                        i64::MIN
+                    },
+                );
+                let overflow = b.ins().band(minimum, minus_one);
+                panic_if(
+                    b,
+                    module,
+                    runtime,
+                    overflow,
+                    source,
+                    span,
+                    "signed division overflow",
+                )?;
+                b.ins().sdiv(a, c)
+            } else {
+                // x % -1 == 0 for every signed x. Substitute +1 before srem
+                // so MIN % -1 cannot inherit a hardware division overflow.
+                let one = b.ins().iconst(machine_type(ty).expect("integer"), 1);
+                let safe_divisor = b.ins().select(minus_one, one, c);
+                b.ins().srem(a, safe_divisor)
+            }
+        } else if op == Div {
+            b.ins().udiv(a, c)
+        } else {
+            b.ins().urem(a, c)
+        });
+    }
+    let cc = match (op, is_signed) {
+        (Eq, _) => IntCC::Equal,
+        (Ne, _) => IntCC::NotEqual,
+        (Lt, true) => IntCC::SignedLessThan,
+        (Lt, false) => IntCC::UnsignedLessThan,
+        (Le, true) => IntCC::SignedLessThanOrEqual,
+        (Le, false) => IntCC::UnsignedLessThanOrEqual,
+        (Gt, true) => IntCC::SignedGreaterThan,
+        (Gt, false) => IntCC::UnsignedGreaterThan,
+        (Ge, true) => IntCC::SignedGreaterThanOrEqual,
+        (Ge, false) => IntCC::UnsignedGreaterThanOrEqual,
+        _ => return Err("backend implementation error: unsupported binary operation".into()),
+    };
+    Ok(b.ins().icmp(cc, a, c))
+}

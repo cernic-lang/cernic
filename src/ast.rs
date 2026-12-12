@@ -1,0 +1,101 @@
+use crate::source::Span;
+
+#[derive(Debug, Clone)]
+pub struct Name {
+    pub text: String,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub functions: Vec<Function>,
+}
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: Name,
+    pub parameters: Vec<Parameter>,
+    pub result: Name,
+    pub body: Vec<Statement>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Parameter {
+    pub name: Name,
+    pub ty: Name,
+}
+#[derive(Debug, Clone)]
+pub struct Statement {
+    pub kind: StatementKind,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub statements: Vec<Statement>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum StatementKind {
+    Block(Block),
+    If {
+        condition: Expr,
+        then_block: Block,
+        otherwise: Option<Box<Statement>>,
+    },
+    Binding {
+        mutable: bool,
+        name: Name,
+        ty: Name,
+        value: Expr,
+    },
+    Assign {
+        name: Name,
+        value: Expr,
+    },
+    Call(Expr),
+    Return(Option<Expr>),
+}
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Integer(String),
+    Boolean(bool),
+    Name(Name),
+    Group(Box<Expr>),
+    Call {
+        name: Name,
+        arguments: Vec<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Negate,
+    Not,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    ShortCircuitAnd,
+    ShortCircuitOr,
+}

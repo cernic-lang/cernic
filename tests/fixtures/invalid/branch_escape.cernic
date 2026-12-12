@@ -1,0 +1,1 @@
+fn invalid(b: bool) -> i32 { if b { let x: i32 = 1; } return x; }

@@ -1,0 +1,541 @@
+use crate::{
+    ast::*,
+    diagnostics::{Diagnostic, Phase},
+    source::Span,
+};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Type {
+    I32,
+    I64,
+    U32,
+    U64,
+    Bool,
+    Unit,
+}
+impl Type {
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
+    }
+    fn signed(self) -> bool {
+        matches!(self, Self::I32 | Self::I64)
+    }
+    /// Universally lossless conversions for the supported fixed-width integers.
+    pub fn widens_to(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::I32, Self::I64) | (Self::U32, Self::U64) | (Self::U32, Self::I64)
+        )
+    }
+}
+impl std::fmt::Display for Type {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::Bool => "bool",
+            Self::Unit => "unit",
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Signature {
+    pub name: String,
+    pub parameters: Vec<Type>,
+    pub result: Type,
+    pub declaration: Span,
+}
+#[derive(Debug, Clone)]
+pub struct Local {
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
+    pub declaration: Span,
+    pub scope: usize,
+}
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub parent: Option<usize>,
+    pub span: Span,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Function(usize),
+    Local(usize),
+}
+#[derive(Debug, Clone)]
+pub struct ResolvedUse {
+    pub span: Span,
+    pub target: Resolution,
+}
+#[derive(Debug, Clone)]
+pub struct ExpressionType {
+    pub span: Span,
+    pub ty: Type,
+}
+#[derive(Debug, Clone)]
+pub struct Widening {
+    pub span: Span,
+    pub from: Type,
+    pub to: Type,
+}
+#[derive(Debug, Clone, Default)]
+pub struct FunctionSemantics {
+    pub scopes: Vec<Scope>,
+    /// Parameters first, then locals in declaration order. IDs are function-local.
+    pub locals: Vec<Local>,
+    pub uses: Vec<ResolvedUse>,
+    pub expressions: Vec<ExpressionType>,
+    pub widenings: Vec<Widening>,
+}
+#[derive(Debug, Clone)]
+pub struct CheckedProgram {
+    pub syntax: Program,
+    /// Function IDs are indices in these parallel vectors and syntax.functions.
+    pub signatures: Vec<Signature>,
+    pub functions: Vec<FunctionSemantics>,
+}
+
+fn error(span: Span, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(Phase::Semantic, span, message)
+}
+fn type_name(name: &Name) -> Result<Type, Diagnostic> {
+    Ok(match name.text.as_str() {
+        "i32" => Type::I32,
+        "i64" => Type::I64,
+        "u32" => Type::U32,
+        "u64" => Type::U64,
+        "bool" => Type::Bool,
+        "unit" => Type::Unit,
+        _ => {
+            return Err(error(
+                name.span,
+                format!("unknown or unsupported type '{}'", name.text),
+            ));
+        }
+    })
+}
+
+pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
+    let mut names = HashMap::new();
+    let mut signatures = Vec::new();
+    for function in &syntax.functions {
+        if names
+            .insert(function.name.text.clone(), signatures.len())
+            .is_some()
+        {
+            return Err(error(
+                function.name.span,
+                format!("duplicate function '{}'", function.name.text),
+            ));
+        }
+        signatures.push(Signature {
+            name: function.name.text.clone(),
+            parameters: function
+                .parameters
+                .iter()
+                .map(|p| type_name(&p.ty))
+                .collect::<Result<_, _>>()?,
+            result: type_name(&function.result)?,
+            declaration: function.name.span,
+        });
+    }
+    let mut functions = Vec::new();
+    for (function, signature) in syntax.functions.iter().zip(&signatures) {
+        let mut checker = Checker {
+            signatures: &signatures,
+            names: &names,
+            locals: vec![HashMap::new()],
+            scope: 0,
+            info: FunctionSemantics {
+                scopes: vec![Scope {
+                    parent: None,
+                    span: function.span,
+                }],
+                ..FunctionSemantics::default()
+            },
+        };
+        for (parameter, ty) in function.parameters.iter().zip(&signature.parameters) {
+            checker.declare(&parameter.name, *ty, false)?;
+        }
+        if !checker.statements(&function.body, signature.result)? {
+            return Err(error(
+                function.name.span,
+                "function is missing an explicit return statement on a reachable exit",
+            ));
+        }
+        functions.push(checker.info);
+    }
+    Ok(CheckedProgram {
+        syntax,
+        signatures,
+        functions,
+    })
+}
+
+struct Checker<'a> {
+    signatures: &'a [Signature],
+    names: &'a HashMap<String, usize>,
+    locals: Vec<HashMap<String, usize>>,
+    scope: usize,
+    info: FunctionSemantics,
+}
+impl Checker<'_> {
+    fn statements(
+        &mut self,
+        statements: &[Statement],
+        result_type: Type,
+    ) -> Result<bool, Diagnostic> {
+        let mut returned = false;
+        for statement in statements {
+            // Always check unreachable source; it cannot restore reachable fallthrough.
+            let terminates = self.statement(statement, result_type)?;
+            returned |= terminates;
+        }
+        Ok(returned)
+    }
+    fn block(&mut self, block: &Block, result_type: Type) -> Result<bool, Diagnostic> {
+        let parent = self.scope;
+        self.scope = self.info.scopes.len();
+        self.info.scopes.push(Scope {
+            parent: Some(parent),
+            span: block.span,
+        });
+        self.locals.push(HashMap::new());
+        let result = self.statements(&block.statements, result_type);
+        self.locals.pop();
+        self.scope = parent;
+        result
+    }
+    fn statement(&mut self, statement: &Statement, result_type: Type) -> Result<bool, Diagnostic> {
+        match &statement.kind {
+            StatementKind::Block(block) => return self.block(block, result_type),
+            StatementKind::If {
+                condition,
+                then_block,
+                otherwise,
+            } => {
+                self.expected(condition, Type::Bool, "if condition requires bool")?;
+                let yes = self.block(then_block, result_type)?;
+                let no = if let Some(otherwise) = otherwise {
+                    self.statement(otherwise, result_type)?
+                } else {
+                    false
+                };
+                return Ok(yes && no);
+            }
+            StatementKind::Binding {
+                mutable,
+                name,
+                ty,
+                value,
+            } => {
+                self.unique(name)?;
+                let ty = type_name(ty)?;
+                self.expected(value, ty, "incompatible initializer type")?;
+                self.declare(name, ty, *mutable)?;
+            }
+            StatementKind::Assign { name, value } => {
+                let id = self.local(name)?;
+                let local = &self.info.locals[id];
+                if !local.mutable {
+                    return Err(error(
+                        name.span,
+                        format!("cannot assign to immutable binding '{}'", name.text),
+                    ));
+                }
+                let ty = local.ty;
+                self.info.uses.push(ResolvedUse {
+                    span: name.span,
+                    target: Resolution::Local(id),
+                });
+                self.expected(value, ty, "incompatible assignment type")?;
+            }
+            StatementKind::Call(expr) => {
+                self.expression(expr, None)?;
+            }
+            StatementKind::Return(value) => {
+                if let Some(value) = value {
+                    self.expected(value, result_type, "incompatible return type")?;
+                } else if result_type != Type::Unit {
+                    return Err(error(
+                        statement.span,
+                        format!("expected return value of type {}, found unit", result_type),
+                    ));
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn unique(&self, name: &Name) -> Result<(), Diagnostic> {
+        if self
+            .locals
+            .last()
+            .is_some_and(|scope| scope.contains_key(&name.text))
+        {
+            Err(error(
+                name.span,
+                format!("duplicate declaration '{}'", name.text),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn declare(&mut self, name: &Name, ty: Type, mutable: bool) -> Result<(), Diagnostic> {
+        self.unique(name)?;
+        self.locals
+            .last_mut()
+            .expect("function scope exists")
+            .insert(name.text.clone(), self.info.locals.len());
+        self.info.locals.push(Local {
+            name: name.text.clone(),
+            ty,
+            mutable,
+            declaration: name.span,
+            scope: self.scope,
+        });
+        Ok(())
+    }
+    fn local(&self, name: &Name) -> Result<usize, Diagnostic> {
+        self.locals
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&name.text))
+            .copied()
+            .ok_or_else(|| error(name.span, format!("undefined identifier '{}'", name.text)))
+    }
+    fn function(&self, name: &Name) -> Result<usize, Diagnostic> {
+        if self
+            .locals
+            .iter()
+            .any(|scope| scope.contains_key(&name.text))
+        {
+            return Err(error(
+                name.span,
+                format!(
+                    "'{}' is a local binding, not a callable function",
+                    name.text
+                ),
+            ));
+        }
+        self.names
+            .get(&name.text)
+            .copied()
+            .ok_or_else(|| error(name.span, format!("undefined function '{}'", name.text)))
+    }
+    fn adapt(&mut self, span: Span, from: Type, to: Type, reason: &str) -> Result<(), Diagnostic> {
+        if from == to {
+            return Ok(());
+        }
+        if from.widens_to(to) {
+            self.info.widenings.push(Widening { span, from, to });
+            Ok(())
+        } else {
+            Err(error(
+                span,
+                format!(
+                    "{reason}: expected {to}, found {from}; no implicit conversion is permitted"
+                ),
+            ))
+        }
+    }
+    fn expected(&mut self, expr: &Expr, ty: Type, reason: &str) -> Result<(), Diagnostic> {
+        let actual = self.expression(expr, Some(ty))?;
+        self.adapt(expr.span, actual, ty, reason)
+    }
+    /// Established operands constrain unresolved literals before destination context.
+    /// This does not evaluate expressions or assign default types prematurely.
+    fn established(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Integer(_) => None,
+            ExprKind::Boolean(_) => Some(Type::Bool),
+            ExprKind::Name(name) => Some(self.info.locals[self.local(name)?].ty),
+            ExprKind::Call { name, .. } => Some(self.signatures[self.function(name)?].result),
+            ExprKind::Group(inner) => self.established(inner)?,
+            ExprKind::Unary {
+                op: UnaryOp::Not, ..
+            } => Some(Type::Bool),
+            ExprKind::Unary { operand, .. } => self.established(operand)?,
+            ExprKind::Binary { op, left, right } => {
+                if arithmetic(*op) {
+                    merge(self.established(left)?, self.established(right)?, expr.span)?
+                } else {
+                    Some(Type::Bool)
+                }
+            }
+        })
+    }
+    fn record(&mut self, expr: &Expr, ty: Type) -> Type {
+        self.info.expressions.push(ExpressionType {
+            span: expr.span,
+            ty,
+        });
+        ty
+    }
+    fn expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
+        let ty = match &expr.kind {
+            ExprKind::Integer(digits) => {
+                let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
+                literal(digits, false, ty, expr.span)?;
+                ty
+            }
+            ExprKind::Boolean(_) => Type::Bool,
+            ExprKind::Name(name) => {
+                let id = self.local(name)?;
+                self.info.uses.push(ResolvedUse {
+                    span: name.span,
+                    target: Resolution::Local(id),
+                });
+                self.info.locals[id].ty
+            }
+            ExprKind::Group(inner) => self.expression(inner, context)?,
+            ExprKind::Call { name, arguments } => {
+                let id = self.function(name)?;
+                let signature = &self.signatures[id];
+                if arguments.len() != signature.parameters.len() {
+                    return Err(error(
+                        expr.span,
+                        format!(
+                            "function '{}' expects {} arguments, found {}",
+                            name.text,
+                            signature.parameters.len(),
+                            arguments.len()
+                        ),
+                    ));
+                }
+                let result = signature.result;
+                for (arg, ty) in arguments.iter().zip(signature.parameters.clone()) {
+                    self.expected(arg, ty, "incompatible argument type")?;
+                }
+                self.info.uses.push(ResolvedUse {
+                    span: name.span,
+                    target: Resolution::Function(id),
+                });
+                result
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => {
+                self.expected(operand, Type::Bool, "Boolean negation requires bool")?;
+                Type::Bool
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Negate,
+                operand,
+            } => {
+                let ty = self
+                    .established(operand)?
+                    .or(context.filter(|t| t.is_integer()))
+                    .unwrap_or(Type::I32);
+                if !ty.signed() {
+                    return Err(error(
+                        expr.span,
+                        format!("arithmetic negation requires a signed integer, found {ty}"),
+                    ));
+                }
+                // Only a directly signed literal receives the minimum-value exception.
+                if let ExprKind::Integer(digits) = &operand.kind {
+                    literal(digits, true, ty, expr.span)?;
+                    self.record(operand, ty);
+                } else {
+                    self.expected(operand, ty, "incompatible negation operand")?;
+                }
+                ty
+            }
+            ExprKind::Binary { op, left, right } => {
+                if matches!(op, BinaryOp::ShortCircuitAnd | BinaryOp::ShortCircuitOr) {
+                    // Both branches are statically checked, but AST operators retain laziness.
+                    self.expected(left, Type::Bool, "Boolean operator requires bool")?;
+                    self.expected(right, Type::Bool, "Boolean operator requires bool")?;
+                    Type::Bool
+                } else {
+                    let established =
+                        merge(self.established(left)?, self.established(right)?, expr.span)?;
+                    let operand_ty = established
+                        .or(if arithmetic(*op) {
+                            context.filter(|t| t.is_integer())
+                        } else {
+                            None
+                        })
+                        .unwrap_or(Type::I32);
+                    let equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
+                    if !operand_ty.is_integer() && !(equality && operand_ty == Type::Bool) {
+                        return Err(error(
+                            expr.span,
+                            "operator requires integer operands (equality also accepts bool)",
+                        ));
+                    }
+                    let a = self.expression(left, Some(operand_ty))?;
+                    let b = self.expression(right, Some(operand_ty))?;
+                    self.adapt(left.span, a, operand_ty, "incompatible left operand")?;
+                    self.adapt(right.span, b, operand_ty, "incompatible right operand")?;
+                    if arithmetic(*op) {
+                        operand_ty
+                    } else {
+                        Type::Bool
+                    }
+                }
+            }
+        };
+        Ok(self.record(expr, ty))
+    }
+}
+
+fn arithmetic(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Subtract
+            | BinaryOp::Multiply
+            | BinaryOp::Divide
+            | BinaryOp::Remainder
+    )
+}
+fn merge(a: Option<Type>, b: Option<Type>, span: Span) -> Result<Option<Type>, Diagnostic> {
+    match (a, b) {
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(a), Some(b)) if a.widens_to(b) => Ok(Some(b)),
+        (Some(a), Some(b)) if b.widens_to(a) => Ok(Some(a)),
+        (Some(a), Some(b)) => Err(error(
+            span,
+            format!("incompatible operand types {a} and {b}; no unambiguous lossless widening"),
+        )),
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
+fn literal(digits: &str, negative: bool, ty: Type, span: Span) -> Result<(), Diagnostic> {
+    let max = match (ty, negative) {
+        (Type::I32, false) => i32::MAX as u64,
+        (Type::I32, true) => i32::MAX as u64 + 1,
+        (Type::I64, false) => i64::MAX as u64,
+        (Type::I64, true) => i64::MAX as u64 + 1,
+        (Type::U32, false) => u32::MAX as u64,
+        (Type::U64, false) => u64::MAX,
+        _ => {
+            return Err(error(
+                span,
+                format!("integer literal is not valid for {ty}"),
+            ));
+        }
+    };
+    // Decimal accumulation is checked; arbitrarily long source literals cannot overflow Rust.
+    let magnitude = digits.bytes().try_fold(0u64, |n, d| {
+        n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+    });
+    if magnitude.is_none_or(|n| n > max) {
+        Err(error(
+            span,
+            format!("integer literal is out of range for {ty}"),
+        ))
+    } else {
+        Ok(())
+    }
+}

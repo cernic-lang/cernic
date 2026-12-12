@@ -1,0 +1,62 @@
+# Evaluation, control flow and cleanup
+
+Accepted semantics from EXEC-001/002 and MEM-007, including later error, callable and initialization refinements. Native machine-code execution is required; the backend and lowering architecture remain open. This document owns observable ordering, not a particular pass pipeline.
+
+## Evaluation
+
+Ordinary operands evaluate recursively in written order; precedence determines grouping. Complete a required operand, including checks/conversions, before the next sibling. Evaluate callable/receiver before arguments. Supplied aggregate field expressions evaluate in written order. Place establishment is not a read/copy of its contents: evaluate and validate a destination once, preserving already established partial projections while later projection expressions execute.
+
+Short-circuit Boolean operations, fallback/chaining, conditionals, matching and propagation execute only required runtime paths, once where specified. Ordinary user-defined operators are eager unless a separate language construct says otherwise. Static parsing/name/type requirements remain; optimization does not make invalid source valid. Conditional movement is tracked across CFG joins.
+
+An explicit move commits when evaluated into a pending owner. Invocation transfers owning arguments to the callee. If later argument evaluation fails, abandoned pending owners are cleaned, not restored to source bindings. The callable's own consuming evaluation follows the same rule. Return/propagation targets the immediately enclosing callable even when inlined; closure control targets do not escape to an outer callable or loop.
+
+## Assignment and reservations
+
+Assignment establishes and validates its destination, including bounds, before the RHS. Protect intermediate projections and reserve the established target. Evaluate the complete replacement and adaptations; activate exclusive access; destroy the old initialized value if present; install the replacement **without an intervening recoverable failure**; end the reservation and clean temporaries. Changing an index variable does not retarget that established place. Copyable self-assignment is allowed; self-move conflicts initially. This is the authoritative EXEC-002.10 ordering, replacing earlier illustrative install-before-destroy wording.
+
+Replacement preparation may temporarily retain old and new storage. If it fails recoverably before replacement, it does not replace the protected destination. This is not rollback of earlier independent committed effects; the historical guarantee also qualifies cases where evaluation independently modified or consumed the original. General mutating APIs have their documented basic/strong guarantees. Explicit early destruction and resource-reuse APIs offer control; in-place allocation growth is not guaranteed.
+
+Built-in numeric compound assignment evaluates the destination once, reads its original value before the RHS, performs the checked operation and approved compatibility, and never silently narrows. Custom compound assignment and writable projections remain deferred.
+
+Eligible mutable receivers, invocation-scoped mutable arguments, assignment and built-in compound assignment separate reservation from exclusive activation. Reservation protects identity/validity but grants no mutation. Independent overlapping reservations conflict, as do exclusive access, mutation, movement or invalidation. Compatible reads may coexist during reservation only if no conflicting loan remains at activation. Activate invocation-exclusive permissions together after arguments. Explicit first-class exclusive borrow activates immediately. Parent delegation and disjointness follow [memory](memory.md#places-loans-and-dependency-flow); no runtime lock or copy-in/copy-out is implied.
+
+On recoverable exit, establish the outgoing value, abandon incomplete operations, cancel their reservations, then clean pending owners and exited regions while preserving independent loans and outgoing dependencies. Earlier effects and consumed sources are not undone. Callable storage is protected according to its declared access contract.
+
+## Cleanup regions
+
+| Construct | Lifetime boundary for remaining owners |
+|---|---|
+| Expression statement, initializer, assignment | Completion of expression, initialization or replacement |
+| Ordinary arguments and nested calls | Enclosing full expression unless transferred |
+| Boolean operands, ordinary conditional/loop tests | Operand/test completion before dependent execution |
+| Pattern condition | Scrutinee survives successful branch; failed-match temporary ends before alternative |
+| Match | Scrutinee survives selected arm; guard temporaries end at guard completion; false guard ends tentative bindings |
+| Match arm or explicit block | Exit, after establishing outgoing value |
+| Optional fallback/chaining | Relevant operand/receiver temporaries survive through enclosing expression, respecting nested explicit boundaries |
+| Return | Establish outgoing value before expression and enclosing cleanup |
+
+Borrowed temporaries must survive every use and applicable cleanup. Initially require an explicit owner binding for longer retention; no automatic lifetime extension or static promotion. Cleanup of exited regions proceeds innermost first. Loan expiry and last use are not destruction boundaries. Outgoing borrowed values must remain valid through local cleanup, including guard release.
+
+## Cleanup and destruction
+
+Initialized local bindings are destroyed in reverse declaration order; reassignment does not change their position. Remaining independent temporaries are destroyed in reverse successful establishment order. Completed structs destroy fields in reverse declaration order; tuples/fixed arrays in reverse element order. Dynamic collections document their order. Physical field placement cannot change these semantic orders.
+
+Normal completion, return, break, continue and recoverable error/absence propagation clean live owners in exited regions, unless execution transitions to abort/external termination. Moved/uninitialized values are not destroyed by former owners. Cleanup follows transferred ownership without duplication. Recoverable partial-construction failure cleans only successful components in reverse successful initialization order; the incomplete parent's custom destructor is not invoked. [Sum-type matching](types.md#sum-types-and-matching) retains active-payload and extraction restrictions.
+
+Explicit early destruction consumes ownership, invalidates the binding, requires no ordinary mutation permission and respects loans. A custom destructor receives exclusive lifecycle-specific access independent of binding mutability, runs before automatic destruction of remaining fields and backing-storage release, and can read/modify fields, call functions or allocate temporary resources under ordinary safety rules. Containers need no custom destructor simply to clean fields.
+
+Destructors cannot be called as ordinary methods, resurrect or transfer the entire dying object, return an ordinary value or let references to it escape. Individual field moves are initially restricted; no duplicate cleanup. Ordinary recoverable errors cannot propagate out of automatic destructors. Handling/reporting failure and application-level completion follow [errors](errors.md#failure-guarantees-and-completion). Custom destruction is incompatible with Copy as defined in [memory](memory.md#ownership-copy-and-movement).
+
+## Conditional initialization and cleanup
+
+Ordinary initialized-value operations require sufficient **static initialization evidence** on reachable paths. Conditional initialization must preserve the distinction between initialized and vacant paths. Destroy a value only on paths where it was initialized and still owns a cleanup obligation.
+
+The compiler may use control-flow-specific cleanup paths, static analysis, compiler-generated drop flags or equivalent runtime state when static elimination is unavailable. No universal physical flag, bitmap or generation counter is mandated. Such conditional cleanup state is permitted; it is **not runtime borrow checking**. This clarifies TYPE-011.77/.94 and the MEM/EXEC cleanup contracts without imposing a production representation.
+
+Track use liveness, ownership, destruction and loan liveness separately. Custom destruction conservatively retains relevant dependencies; cleanup edges participate in static safety analysis. Conservative rejection is allowed; an exact solver is not prescribed.
+
+## Optimization and observation
+
+Preserve results, external effects, observable mutation, allocation contracts, resource lifecycle, required intermediate checks/failure ordering, numeric behavior and defined synchronization/foreign contracts. Storage, moves, checks or allocations may be eliminated only when this behavior is preserved; there is no blanket allocator-elision license. Debug/release may differ in diagnostics and performance, not legality or safety semantics. Abort-only panic has no cleanup guarantee.
+
+Dispatch registry mutation respects active access; deferred mutation requests are an initial library strategy, not an aliasing exception. Libraries must specify dispatch order, mutation timing, partial progress, early stopping, retry and acknowledgment where applicable.
