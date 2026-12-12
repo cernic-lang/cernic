@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  primary:
+    name: Primary / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x86-64 MSVC
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            shell: pwsh
+          - platform: Linux x86-64 GNU
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            shell: bash
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      CI_RUST_VERSION: 1.99.1
+      CI_RUST_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.99.1-${{ matrix.target }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Prepare Windows toolchain and native linker
+        if: runner.os == 'Windows'
+        run: ./.github/scripts/prepare-windows.ps1
+      - name: Prepare Linux toolchain and native linker
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/prepare-linux.sh
+      - name: Production formatting
+        run: cargo fmt --all -- --check
+      - name: Production debug tests (including native execution)
+        run: cargo test --locked --all-targets
+      - name: Production Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Production release tests (including native execution)
+        run: cargo test --locked --release --all-targets
+      - name: Windows standalone native smoke tests
+        if: runner.os == 'Windows'
+        run: ./.github/scripts/smoke-windows.ps1
+      - name: Linux standalone native smoke tests
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/smoke-linux.sh
+      - name: Laboratory formatting
+        working-directory: cernic-lab
+        run: cargo fmt --all -- --check
+      - name: Laboratory debug tests
+        working-directory: cernic-lab
+        run: cargo test --locked --all-targets
+      - name: Laboratory Clippy
+        working-directory: cernic-lab
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Laboratory release tests
+        working-directory: cernic-lab
+        run: cargo test --locked --release --all-targets
+
+  msrv:
+    name: Rust 1.97.0 / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x86-64 MSVC
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            shell: pwsh
+          - platform: Linux x86-64 GNU
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            shell: bash
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      CI_RUST_VERSION: 1.97.0
+      CI_RUST_TARGET: ${{ matrix.target }}
+      # Overrides rust-toolchain.toml for every rustup proxy, including Cargo.
+      RUSTUP_TOOLCHAIN: 1.97.0-${{ matrix.target }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Prepare Windows toolchain and native linker
+        if: runner.os == 'Windows'
+        run: ./.github/scripts/prepare-windows.ps1
+      - name: Prepare Linux toolchain and native linker
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/prepare-linux.sh
+      - name: Production minimum Rust tests (including native execution)
+        run: cargo test --locked --all-targets

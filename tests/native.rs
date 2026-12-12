@@ -16,7 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn bounded(mut command: Command) -> Output {
+fn bounded(command: Command) -> Output {
+    bounded_for(command, Duration::from_secs(30))
+}
+
+fn bounded_for(mut command: Command, timeout: Duration) -> Output {
     // Keep any system-generated core dump beside the isolated test artifact.
     if command.get_current_dir().is_none() {
         let parent = Path::new(command.get_program())
@@ -29,8 +33,14 @@ fn bounded(mut command: Command) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // Include the generated executable launched by 'cernic run'.
+        command.process_group(0);
+    }
     let mut child = command.spawn().expect("native process must start");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + timeout;
     loop {
         if child.try_wait().unwrap().is_some() {
             return child.wait_with_output().unwrap();
@@ -45,11 +55,59 @@ fn bounded(mut command: Command) -> Output {
                     .stderr(Stdio::null())
                     .status();
             }
+            #[cfg(target_os = "linux")]
+            {
+                let status = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .status();
+                if !matches!(status, Ok(status) if status.success()) {
+                    eprintln!("failed to kill timed-out native process group: {status:?}");
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
-            panic!("native process exceeded 30 second timeout");
+            panic!("native process exceeded {timeout:?} timeout");
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timeout_terminates_descendant_process() {
+    let dir = directory();
+    let pid_path = dir.path().join("child.pid");
+    let working_dir = dir.path();
+    let result = std::panic::catch_unwind(|| {
+        // Capture only the path: Command is not unwind-safe on Linux.
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(working_dir)
+            .args(["-c", "sleep 60 & echo $! > child.pid; wait"]);
+        bounded_for(command, Duration::from_secs(2))
+    });
+    let panic = result.expect_err("the process must time out");
+    assert_eq!(
+        panic.downcast_ref::<String>().map(String::as_str),
+        Some("native process exceeded 2s timeout"),
+        "only the expected timeout panic may satisfy this regression"
+    );
+    let pid = std::fs::read_to_string(pid_path).expect("descendant must have started");
+    let status_path = format!("/proc/{}/status", pid.trim());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::fs::read_to_string(&status_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Ok(status)
+                if status
+                    .lines()
+                    .any(|line| line.starts_with("State:") && line.contains("Z (zombie)")) =>
+            {
+                break;
+            }
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            status => panic!("timed-out descendant is still running: {status:?}"),
+        }
     }
 }
 fn directory() -> TemporaryDirectory {
