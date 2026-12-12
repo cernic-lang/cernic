@@ -50,6 +50,7 @@ pub fn lower(checked: &CheckedProgram) -> Result<ValidatedProgram, ValidationErr
             current: Some(BlockId(0)),
             scope: 0,
             next_value: 0,
+            loops: Vec::new(),
         };
         for (i, ty) in signature.parameters.iter().enumerate() {
             let span = syntax.parameters[i].name.span;
@@ -107,12 +108,17 @@ impl Records {
         }
     }
 }
+struct LoopContext {
+    continuation: BlockId,
+    exit: Option<BlockId>,
+}
 struct Builder {
     function: Function,
     records: Records,
     current: Option<BlockId>,
     scope: usize,
     next_value: usize,
+    loops: Vec<LoopContext>,
 }
 impl Builder {
     fn block(&mut self) -> BlockId {
@@ -213,6 +219,17 @@ impl Builder {
             .scopes
             .get(&block.span)
             .ok_or_else(|| bug("missing lexical scope"))?;
+        let current = self
+            .current
+            .ok_or_else(|| bug("scope entry after terminator"))?;
+        self.function.blocks[current.0]
+            .instructions
+            .push(Instruction {
+                result: None,
+                kind: InstructionKind::EnterScope(self.scope),
+                scope: self.scope,
+                span: block.span,
+            });
         self.statements(&block.statements)?;
         self.scope = parent;
         Ok(())
@@ -241,6 +258,68 @@ impl Builder {
                 self.terminate(TerminatorKind::Return(value.map(|v| v.id)), statement.span)?;
             }
             ast::StatementKind::Block(block) => self.lexical_block(block)?,
+            ast::StatementKind::While { condition, body } => {
+                let header = self.block();
+                self.terminate(TerminatorKind::Jump(header), statement.span)?;
+                self.current = Some(header);
+                let value = self.expression(condition)?;
+                let body_entry = self.block();
+                let exit = self.block();
+                self.terminate(
+                    TerminatorKind::Branch {
+                        condition: value.id,
+                        then_block: body_entry,
+                        else_block: exit,
+                    },
+                    condition.span,
+                )?;
+                self.loops.push(LoopContext {
+                    continuation: header,
+                    exit: Some(exit),
+                });
+                self.current = Some(body_entry);
+                self.lexical_block(body)?;
+                if self.current.is_some() {
+                    self.terminate(TerminatorKind::Jump(header), body.span)?;
+                }
+                self.loops.pop();
+                self.current = Some(exit);
+            }
+            ast::StatementKind::Loop(body) => {
+                let header = self.block();
+                self.terminate(TerminatorKind::Jump(header), statement.span)?;
+                self.loops.push(LoopContext {
+                    continuation: header,
+                    exit: None,
+                });
+                self.current = Some(header);
+                self.lexical_block(body)?;
+                if self.current.is_some() {
+                    self.terminate(TerminatorKind::Jump(header), body.span)?;
+                }
+                self.current = self
+                    .loops
+                    .pop()
+                    .ok_or_else(|| bug("missing loop context"))?
+                    .exit;
+            }
+            ast::StatementKind::Break | ast::StatementKind::Continue => {
+                let context = self
+                    .loops
+                    .last()
+                    .ok_or_else(|| bug("missing loop target"))?;
+                let target = if matches!(statement.kind, ast::StatementKind::Continue) {
+                    context.continuation
+                } else if let Some(exit) = context.exit {
+                    exit
+                } else {
+                    // Allocate only when a reachable break actually needs an exit.
+                    let exit = self.block();
+                    self.loops.last_mut().expect("loop context exists").exit = Some(exit);
+                    exit
+                };
+                self.terminate(TerminatorKind::Jump(target), statement.span)?;
+            }
             ast::StatementKind::If {
                 condition,
                 then_block,

@@ -1,0 +1,15 @@
+fn choose(n: i32) -> i32 {
+    var i: i32 = 0;
+    var result: i32 = 0;
+    loop {
+        i = i + 1;
+        if i == n { result = 10; break; }
+        if i == 3 { result = 20; break; }
+    }
+    return result;
+}
+fn early(n: i32) -> i32 {
+    while n > 0 { return n; }
+    return 0;
+}
+fn main() -> i32 { return choose(2) + choose(4) + early(5) + early(0); }

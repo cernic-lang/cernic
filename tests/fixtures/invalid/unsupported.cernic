@@ -1,1 +1,1 @@
-fn f() -> unit { while true { return; } }
+fn f() -> unit { for true { return; } }

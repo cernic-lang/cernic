@@ -10,6 +10,14 @@ Short-circuit Boolean operations, fallback/chaining, conditionals, matching and 
 
 An explicit move commits when evaluated into a pending owner. Invocation transfers owning arguments to the callee. If later argument evaluation fails, abandoned pending owners are cleaned, not restored to source bindings. The callable's own consuming evaluation follows the same rule. Return/propagation targets the immediately enclosing callable even when inlined; closure control targets do not escape to an outer callable or loop.
 
+## Loops
+
+`while` evaluates its Boolean condition before each iteration, executes its body only when true and permits zero iterations. Normal body completion and `continue` return to the start of condition evaluation, including all short-circuit operations and calls. Unconditional `loop` starts its body again on normal completion or `continue`; an empty body is valid non-completing execution. Neither construct produces a value or imposes an iteration limit.
+
+`break` exits the innermost loop; `continue` targets only the innermost loop's continuation point. Return exits the enclosing function. These controls cannot cross function boundaries. Loop bodies establish lexical scopes on each dynamic entry. Initializers execute whenever reached, and initialization from an earlier scope instance cannot authorize a read in a fresh instance. Normal completion, break, continue and return leave their applicable scopes; the cleanup contracts below remain authoritative for future resource-bearing values. The current primitive compiler retains scope information but implements no destructors or general resource lifecycle management.
+
+Iteration preserves written evaluation order, short-circuit behavior, numeric conversion rules and checked arithmetic. Panic remains abort-only, including during condition evaluation or the body.
+
 ## Assignment and reservations
 
 Assignment establishes and validates its destination, including bounds, before the RHS. Protect intermediate projections and reserve the established target. Evaluate the complete replacement and adaptations; activate exclusive access; destroy the old initialized value if present; install the replacement **without an intervening recoverable failure**; end the reservation and clean temporaries. Changing an index variable does not retarget that established place. Copyable self-assignment is allowed; self-move conflicts initially. This is the authoritative EXEC-002.10 ordering, replacing earlier illustrative install-before-destroy wording.

@@ -94,6 +94,9 @@ pub enum BinaryOp {
 pub enum InstructionKind {
     /// Incoming ABI-independent argument value, available only at entry.
     Parameter(usize),
+    /// Begin a fresh lexical scope instance; reset its places and descendants.
+    /// Static analysis only, with no runtime storage or cleanup operation.
+    EnterScope(usize),
     Const(Constant),
     Load(PlaceId),
     Store {
@@ -199,6 +202,7 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::EnterScope(scope) => format!("enter_scope {scope}"),
                         InstructionKind::Parameter(i) => format!("param {i}"),
                         InstructionKind::Const(c) => match c {
                             Constant::Integer(n) => format!("const {n}"),

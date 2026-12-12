@@ -1,0 +1,9 @@
+fn work() -> unit {
+    var i: i32 = 0;
+    loop { i = i + 1; if i == 3 { return; } }
+}
+fn main() -> i32 {
+    work();
+    { if true { loop { return 42; } } }
+    return 99;
+}

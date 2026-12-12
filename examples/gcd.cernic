@@ -1,0 +1,11 @@
+fn gcd(a: i32, b: i32) -> i32 {
+    var x: i32 = a;
+    var y: i32 = b;
+    while y != 0 {
+        let remainder: i32 = x % y;
+        x = y;
+        y = remainder;
+    }
+    return x;
+}
+fn main() -> i32 { return gcd(1071, 462); }

@@ -1,0 +1,4 @@
+fn empty() -> i32 { loop {} }
+fn continued() -> unit { loop { continue; break; } }
+fn nested() -> i32 { loop { loop { break; } } }
+fn main() -> i32 { loop {} }

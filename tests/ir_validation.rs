@@ -369,3 +369,92 @@ fn incoming_parameters_and_scope_metadata_are_validated() {
     p.functions[0].places[0].scope = 9;
     rejects(&p, "place scope");
 }
+
+fn enter_scope(scope: usize) -> Instruction {
+    Instruction {
+        result: None,
+        kind: InstructionKind::EnterScope(scope),
+        scope,
+        span: SPAN,
+    }
+}
+
+#[test]
+fn scope_reentry_kills_prior_iteration_and_descendant_initialization() {
+    let mut p = base();
+    let f = &mut p.functions[0];
+    f.scopes.push(Scope {
+        parent: Some(0),
+        span: SPAN,
+    });
+    f.scopes.push(Scope {
+        parent: Some(1),
+        span: SPAN,
+    });
+    f.places[0].scope = 2;
+    f.blocks[0].instructions.push(store(0, 0));
+    f.blocks[0].terminator = term(TerminatorKind::Jump(BlockId(1)));
+    f.blocks.push(BasicBlock {
+        instructions: vec![
+            enter_scope(1),
+            instruction(1, Type::I32, InstructionKind::Load(PlaceId(0))),
+            store(0, 1),
+        ],
+        terminator: term(TerminatorKind::Jump(BlockId(1))),
+    });
+    // Both entry and back edge carry an initialized place, but it belongs to
+    // the prior dynamic scope instance, including descendant scopes.
+    rejects(&p, "uninitialized place");
+    p.functions[0].blocks[1]
+        .instructions
+        .splice(1..1, [constant(2, 7), store(0, 2)]);
+    validate(&p).unwrap();
+    // Entering a child does not invalidate an outer place.
+    p.functions[0].places[0].scope = 0;
+    p.functions[0].blocks[1].instructions.drain(1..3);
+    validate(&p).unwrap();
+    for marker in [enter_scope(0), enter_scope(99)] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[1].instructions[0] = marker;
+        assert!(validate(&bad).is_err());
+    }
+    let mut bad = p.clone();
+    bad.functions[0].blocks[1].instructions[0].result = Some(Value {
+        id: ValueId(99),
+        ty: Type::Unit,
+    });
+    rejects(&bad, "result type/presence");
+    let mut bad = p;
+    bad.functions[0].blocks[1].instructions[0].scope = 2;
+    rejects(&bad, "invalid scope entry");
+}
+
+#[test]
+fn cyclic_joins_zero_iteration_and_unreachable_predecessors() {
+    let mut p = diamond();
+    // Header has entry, back-edge and (later) unreachable predecessors.
+    p.functions[0].blocks[0].terminator = term(TerminatorKind::Jump(BlockId(3)));
+    p.functions[0].blocks[3].terminator = term(TerminatorKind::Jump(BlockId(1)));
+    rejects(&p, "uninitialized place"); // A later iteration cannot justify entry.
+    p.functions[0].blocks[0]
+        .instructions
+        .extend([constant(9, 3), store(0, 9)]);
+    validate(&p).unwrap(); // Unreachable bb2 does not weaken the header.
+    p.functions[0].blocks[2].instructions.clear();
+    validate(&p).unwrap();
+    // Cross-block temporaries remain invalid even across back edges.
+    p.functions[0].blocks[1].instructions = vec![store(0, 3)];
+    rejects(&p, "another block");
+
+    let mut p = diamond();
+    p.functions[0].blocks[2].instructions.clear();
+    p.functions[0].blocks[1].terminator = term(TerminatorKind::Jump(BlockId(0)));
+    // The zero-iteration path bb0 -> bb2 -> bb3 has no initialization.
+    rejects(&p, "uninitialized place");
+    // Entry must stay anchored even when it has a back edge.
+    p.functions[0].blocks[0].instructions.insert(
+        0,
+        instruction(8, Type::I32, InstructionKind::Load(PlaceId(0))),
+    );
+    rejects(&p, "uninitialized place");
+}

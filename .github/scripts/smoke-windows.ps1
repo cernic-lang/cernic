@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-# 42 is the expected program status; check each native command explicitly.
+# Check each expected native process status explicitly.
 $PSNativeCommandUseErrorActionPreference = $false
 cargo build --locked
 if ($LASTEXITCODE -ne 0) { throw "Compiler build failed: $LASTEXITCODE" }
@@ -7,18 +7,19 @@ $compiler = Join-Path $PWD "target/$env:CI_RUST_TARGET/debug/cernic.exe"
 $version = & $compiler --version
 if ($LASTEXITCODE -ne 0) { throw "Version command failed: $LASTEXITCODE" }
 $version
-if ($version -cne 'cernic 0.3.0') { throw "Unexpected compiler version: $version" }
+if ($version -cne 'cernic 0.4.0') { throw "Unexpected compiler version: $version" }
 $output = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $output | Out-Null
 try {
-    foreach ($example in @('hello', 'maximum')) {
+    foreach ($example in @('hello', 'maximum', 'factorial', 'gcd')) {
+        $expected = switch ($example) { 'factorial' { 120 } 'gcd' { 21 } default { 42 } }
         $executable = Join-Path $output "$example.exe"
         & $compiler build "examples/$example.cernic" -o $executable
         if ($LASTEXITCODE -ne 0) { throw "$example compilation failed: $LASTEXITCODE" }
         & $executable
         $status = $LASTEXITCODE
         Write-Output "$example exit status: $status"
-        if ($status -ne 42) { throw "Expected 42, got $status" }
+        if ($status -ne $expected) { throw "Expected $expected, got $status" }
     }
 } finally {
     Remove-Item -LiteralPath $output -Recurse -Force

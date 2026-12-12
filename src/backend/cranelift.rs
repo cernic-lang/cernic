@@ -261,6 +261,9 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                // Validation resets initialization facts; the next stores define
+                // fresh SSA values without allocating new runtime identities.
+                ir::InstructionKind::EnterScope(_) => None,
                 ir::InstructionKind::Parameter(i) => {
                     parameters[*i].map(|i| b.block_params(blocks[f.entry.0])[i])
                 }

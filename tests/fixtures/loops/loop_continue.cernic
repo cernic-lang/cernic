@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    var n: i32 = 0;
+    var total: i32 = 0;
+    while n < 3 {
+        n = n + 1;
+        var i: i32 = 0;
+        loop {
+            i = i + 1;
+            if i < 3 { continue; }
+            total = total + i;
+            break;
+        }
+    }
+    return total;
+}

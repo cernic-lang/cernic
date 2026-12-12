@@ -450,3 +450,41 @@ fn source_errors_entry_errors_and_output_failures_do_not_publish_artifacts() {
             .starts_with(".cernic-")
     }));
 }
+
+#[test]
+fn iterative_programs_execute_with_bounded_processes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (path, expected) in [
+        ("examples/factorial.cernic", 120),
+        ("examples/gcd.cernic", 21),
+        ("examples/hello.cernic", 42),
+        ("examples/maximum.cernic", 42),
+        ("tests/fixtures/loops/sum.cernic", 55),
+        ("tests/fixtures/loops/exits.cernic", 35),
+        ("tests/fixtures/loops/fibonacci.cernic", 55),
+        ("tests/fixtures/loops/continue.cernic", 25),
+        ("tests/fixtures/loops/nested.cernic", 12),
+        ("tests/fixtures/loops/mixed.cernic", 12),
+        ("tests/fixtures/loops/scopes.cernic", 62),
+        ("tests/fixtures/loops/conditions.cernic", 4),
+        ("tests/fixtures/loops/unit_return.cernic", 42),
+        ("tests/fixtures/loops/loop_continue.cernic", 9),
+    ] {
+        let dir = directory();
+        let executable = compile(&root.join(path), dir.path());
+        let output = bounded(Command::new(executable));
+        assert_eq!(output.status.code(), Some(expected), "{path}: {output:?}");
+        assert!(output.stderr.is_empty(), "{path}: {output:?}");
+    }
+}
+
+#[test]
+fn loop_arithmetic_panics_and_noncompleting_functions_compile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/loops");
+    let dir = directory();
+    let executable = compile(&root.join("panic.cernic"), dir.path());
+    expect_panic(bounded(Command::new(executable)), "addition overflow");
+    // Deliberately compile but do not execute infinite programs.
+    let dir = directory();
+    assert!(compile(&root.join("infinite.cernic"), dir.path()).is_file());
+}
