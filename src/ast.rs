@@ -35,6 +35,13 @@ pub struct Block {
 #[derive(Debug, Clone)]
 pub enum StatementKind {
     Block(Block),
+    While {
+        condition: Expr,
+        body: Block,
+    },
+    Loop(Block),
+    Break,
+    Continue,
     If {
         condition: Expr,
         then_block: Block,

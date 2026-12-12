@@ -1,0 +1,12 @@
+fn condition(n: i32) -> bool { return n < 4; }
+fn fail() -> bool { return 1 / 0 == 0; }
+fn main() -> i32 {
+    var i: i32 = 0;
+    while condition(i) && (i < 4 || fail()) {
+        i = i + 1;
+        continue;
+    }
+    while false && fail() { return 99; }
+    while i < 0 { return 98; }
+    return i;
+}

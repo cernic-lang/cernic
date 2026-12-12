@@ -20,9 +20,12 @@ statement  = ("let" | "var") name ":" type "=" expression ";"
            | name "=" expression ";"
            | call ";"
            | "return" [expression] ";"
-           | block | if_statement
+           | block | if_statement | while_statement | loop_statement
+           | "break" ";" | "continue" ";"
 block      = "{" statement* "}"
 if_statement = "if" expression block ["else" (block | if_statement)]
+while_statement = "while" expression block
+loop_statement = "loop" block
 call       = name "(" [expression ("," expression)*] ")"
 primary    = decimal_integer | "true" | "false" | name | call
            | "(" expression ")"
@@ -36,7 +39,13 @@ Functions require explicit parameter and return annotations and an explicit retu
 
 Parameters and `let` bindings are immutable; `var` permits reassignment. Each local has an explicit type and initializer and becomes visible only after its initializer is checked. Parameters share the function body's outer scope. Duplicate function names and duplicate bindings within one scope are errors. Nested blocks and branch bodies introduce scopes; inner bindings may shadow outer ones with distinct identities. A shadowing initializer can refer to an already-visible outer binding of the same name. Scope exit restores outer visibility; inner bindings cannot escape their scope. Assignment resolves the visible binding and checks its mutability. Calls resolve local names first and reject a local value used as a callable; functions are not first-class values in this subset.
 
-`if` is a statement, not an expression. Its condition must be `bool`; branch bodies require braces, with optional `else` or `else if`. Neither conditionals nor standalone blocks require a following semicolon. Else-if conditions are evaluated in written order only on the applicable path. Both sides of a conditional must return to eliminate fallthrough; an if without else may fall through. A subsequent reachable return can complete the remaining paths. Structural reachability does not evaluate constant conditions: `if true { return 1; }` alone does not satisfy the return requirement. Unreachable source is still parsed and semantically checked, without an unreachable-code warning in this milestone, but produces no IR instructions and cannot create a reachable exit. Loops, break/continue and matching remain unsupported.
+`if` is a statement, not an expression. Its condition must be `bool`; branch bodies require braces, with optional `else` or `else if`. Neither conditionals nor standalone blocks require a following semicolon. Else-if conditions are evaluated in written order only on the applicable path. Both sides of a conditional must lack normal completion to eliminate fallthrough; an if without else may fall through. A subsequent reachable return can complete the remaining paths. Structural reachability does not evaluate constant conditions: `if true { return 1; }` alone does not satisfy the return requirement. Unreachable source is still parsed and semantically checked, without an unreachable-code warning in this milestone, but produces no IR instructions and cannot create a reachable exit. Matching remains unsupported.
+
+`while expression { ... }` and `loop { ... }` are statements with braced, lexically scoped bodies. A while condition must be `bool`; no integer-to-Boolean conversion exists. `break;` exits the innermost enclosing loop and `continue;` restarts its condition evaluation (while) or body (loop). Both require semicolons and are invalid outside a loop, including in unreachable source. Labels, break values, value-producing loops and `for` remain unsupported. Nested loops, branches and standalone blocks compose within the existing statement-depth limit.
+
+The current structural analysis conservatively permits zero iterations for every while loop, including `while true`; this does not change its runtime condition semantics. An unconditional loop has reachable normal completion only through a structurally reachable break targeting that loop. Unreachable breaks and inner-loop breaks do not establish outer-loop exits. Return leaves the function; continue does not leave the loop. Non-completing paths need no return value, but reachable normal function completion still requires an explicit return, including for unit functions. This is structural reachability, not constant evaluation or termination analysis.
+
+A loop-local declaration retains one static binding identity and executes its initializer each time control reaches it. Reentry initializes a fresh scope instance, including immutable bindings; it is not assignment to the preceding iteration's value. Duplicate declarations, shadowing, visibility and assignment mutability follow ordinary lexical-block rules. The [execution contract](execution.md#loops) defines iteration ordering and exits.
 
 Integer literals use established operand evidence and applicable binding, assignment, argument or return context before defaulting to `i32`, as specified by [compatibility](compatibility.md). Directly signed minimum literals such as `-2147483648` are valid; an out-of-range positive literal inside `-(2147483648)` is not the directly signed exception. Negative unsigned contexts are rejected. For the supported types, implicit widening is limited to `i32 → i64`, `u32 → u64` and `u32 → i64`. Mixed integer arithmetic/comparison may use one operand's existing type through those lossless conversions, never a third type or a destination-driven change to an established operation. Narrowing, signed-to-unsigned conversion, and `i64`/`u64` mixtures are rejected. No general inference, casts, constant folding or arithmetic execution is implemented.
 

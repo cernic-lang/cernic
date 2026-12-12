@@ -144,6 +144,23 @@ impl Parser<'_> {
                 kind: StatementKind::Block(block),
             });
         }
+        if self.at(Kind::While) || self.at(Kind::Loop) {
+            let conditional = self.take().kind == Kind::While;
+            let condition = if conditional {
+                Some(self.expression(0)?)
+            } else {
+                None
+            };
+            let body = self.block()?;
+            let span = start.through(body.span);
+            return Ok(Statement {
+                kind: match condition {
+                    Some(condition) => StatementKind::While { condition, body },
+                    None => StatementKind::Loop(body),
+                },
+                span,
+            });
+        }
         if self.eat(Kind::If) {
             let condition = self.expression(0)?;
             let then_block = self.block()?;
@@ -178,6 +195,10 @@ impl Parser<'_> {
                 ty,
                 value,
             }
+        } else if self.eat(Kind::Break) {
+            StatementKind::Break
+        } else if self.eat(Kind::Continue) {
+            StatementKind::Continue
         } else if self.eat(Kind::Return) {
             StatementKind::Return(if self.at(Kind::Semi) {
                 None

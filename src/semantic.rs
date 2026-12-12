@@ -151,6 +151,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             names: &names,
             locals: vec![HashMap::new()],
             scope: 0,
+            loop_depth: 0,
             info: FunctionSemantics {
                 scopes: vec![Scope {
                     parent: None,
@@ -162,7 +163,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         for (parameter, ty) in function.parameters.iter().zip(&signature.parameters) {
             checker.declare(&parameter.name, *ty, false)?;
         }
-        if !checker.statements(&function.body, signature.result)? {
+        if checker.statements(&function.body, signature.result)?.normal {
             return Err(error(
                 function.name.span,
                 "function is missing an explicit return statement on a reachable exit",
@@ -177,11 +178,36 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     })
 }
 
+/// Possible structural outcomes. No outcome means non-completing execution.
+#[derive(Clone, Copy, Default)]
+struct Flow {
+    normal: bool,
+    returns: bool,
+    breaks: bool,
+    continues: bool,
+}
+impl Flow {
+    fn normal() -> Self {
+        Self {
+            normal: true,
+            ..Self::default()
+        }
+    }
+    fn union(self, other: Self) -> Self {
+        Self {
+            normal: self.normal || other.normal,
+            returns: self.returns || other.returns,
+            breaks: self.breaks || other.breaks,
+            continues: self.continues || other.continues,
+        }
+    }
+}
 struct Checker<'a> {
     signatures: &'a [Signature],
     names: &'a HashMap<String, usize>,
     locals: Vec<HashMap<String, usize>>,
     scope: usize,
+    loop_depth: usize,
     info: FunctionSemantics,
 }
 impl Checker<'_> {
@@ -189,16 +215,19 @@ impl Checker<'_> {
         &mut self,
         statements: &[Statement],
         result_type: Type,
-    ) -> Result<bool, Diagnostic> {
-        let mut returned = false;
+    ) -> Result<Flow, Diagnostic> {
+        let mut flow = Flow::normal();
         for statement in statements {
-            // Always check unreachable source; it cannot restore reachable fallthrough.
-            let terminates = self.statement(statement, result_type)?;
-            returned |= terminates;
+            // Always check unreachable source, but exclude its outcomes.
+            let next = self.statement(statement, result_type)?;
+            if flow.normal {
+                flow.normal = false;
+                flow = flow.union(next);
+            }
         }
-        Ok(returned)
+        Ok(flow)
     }
-    fn block(&mut self, block: &Block, result_type: Type) -> Result<bool, Diagnostic> {
+    fn block(&mut self, block: &Block, result_type: Type) -> Result<Flow, Diagnostic> {
         let parent = self.scope;
         self.scope = self.info.scopes.len();
         self.info.scopes.push(Scope {
@@ -211,9 +240,48 @@ impl Checker<'_> {
         self.scope = parent;
         result
     }
-    fn statement(&mut self, statement: &Statement, result_type: Type) -> Result<bool, Diagnostic> {
+    fn statement(&mut self, statement: &Statement, result_type: Type) -> Result<Flow, Diagnostic> {
         match &statement.kind {
             StatementKind::Block(block) => return self.block(block, result_type),
+            StatementKind::While { condition, body } => {
+                self.expected(condition, Type::Bool, "while condition requires bool")?;
+                self.loop_depth += 1;
+                let flow = self.block(body, result_type)?;
+                self.loop_depth -= 1;
+                return Ok(Flow {
+                    normal: true,
+                    returns: flow.returns,
+                    ..Flow::default()
+                });
+            }
+            StatementKind::Loop(body) => {
+                self.loop_depth += 1;
+                let flow = self.block(body, result_type)?;
+                self.loop_depth -= 1;
+                return Ok(Flow {
+                    normal: flow.breaks,
+                    returns: flow.returns,
+                    ..Flow::default()
+                });
+            }
+            StatementKind::Break | StatementKind::Continue => {
+                let is_break = matches!(statement.kind, StatementKind::Break);
+                if self.loop_depth == 0 {
+                    return Err(error(
+                        statement.span,
+                        if is_break {
+                            "break outside a loop"
+                        } else {
+                            "continue outside a loop"
+                        },
+                    ));
+                }
+                return Ok(Flow {
+                    breaks: is_break,
+                    continues: !is_break,
+                    ..Flow::default()
+                });
+            }
             StatementKind::If {
                 condition,
                 then_block,
@@ -224,9 +292,9 @@ impl Checker<'_> {
                 let no = if let Some(otherwise) = otherwise {
                     self.statement(otherwise, result_type)?
                 } else {
-                    false
+                    Flow::normal()
                 };
-                return Ok(yes && no);
+                return Ok(yes.union(no));
             }
             StatementKind::Binding {
                 mutable,
@@ -267,10 +335,13 @@ impl Checker<'_> {
                         format!("expected return value of type {}, found unit", result_type),
                     ));
                 }
-                return Ok(true);
+                return Ok(Flow {
+                    returns: true,
+                    ..Flow::default()
+                });
             }
         }
-        Ok(false)
+        Ok(Flow::normal())
     }
 
     fn unique(&self, name: &Name) -> Result<(), Diagnostic> {

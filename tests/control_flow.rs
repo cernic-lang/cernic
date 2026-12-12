@@ -103,7 +103,7 @@ fn unreachable_source_is_checked_but_cannot_restore_fallthrough() {
     }
     for text in [
         "fn f() -> i32 { return 1; { let x: i32 = false; } }",
-        "fn f() -> unit { return; while true {} }",
+        "fn f() -> unit { return; while 1 {} }",
         "fn f() -> i32 { if true { return 1; } }",
     ] {
         assert!(cernic::check(&Source::new("invalid", text)).is_err());

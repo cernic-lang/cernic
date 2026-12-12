@@ -91,6 +91,13 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::EnterScope(scope) => {
+                    require(
+                        *scope > 0 && *scope == instruction.scope,
+                        "invalid scope entry",
+                    )?;
+                    None
+                }
                 InstructionKind::Parameter(i) => {
                     require(bid == f.entry.0, "parameter value outside entry block")?;
                     require(parameters.insert(*i), "duplicate incoming parameter value")?;
@@ -265,9 +272,7 @@ fn definite_initialization(f: &Function) -> Result<(), ValidationError> {
             }
             input[b] = state.clone();
             for instruction in &block.instructions {
-                if let InstructionKind::Store { place, .. } = instruction.kind {
-                    state[place.0] = true;
-                }
+                transfer_initialization(f, instruction, &mut state);
             }
             if output[b] != state {
                 output[b] = state;
@@ -289,10 +294,29 @@ fn definite_initialization(f: &Function) -> Result<(), ValidationError> {
                     state[place.0],
                     &format!("bb{b}: load of uninitialized place @{}", place.0),
                 )?,
-                InstructionKind::Store { place, .. } => state[place.0] = true,
-                _ => {}
+                _ => transfer_initialization(f, instruction, &mut state),
             }
         }
     }
     Ok(())
+}
+
+/// Monotone gen/kill transfer over a finite set: iteration needs no cutoff.
+fn transfer_initialization(f: &Function, instruction: &Instruction, state: &mut [bool]) {
+    match instruction.kind {
+        InstructionKind::Store { place, .. } => state[place.0] = true,
+        InstructionKind::EnterScope(entered) => {
+            for (place, initialized) in f.places.iter().zip(state) {
+                let mut scope = Some(place.scope);
+                while let Some(id) = scope {
+                    if id == entered {
+                        *initialized = false;
+                        break;
+                    }
+                    scope = f.scopes[id].parent;
+                }
+            }
+        }
+        _ => {}
+    }
 }

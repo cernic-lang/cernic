@@ -4,13 +4,15 @@ cargo build --locked
 compiler="$PWD/target/$CI_RUST_TARGET/debug/cernic"
 version=$("$compiler" --version)
 echo "$version"
-test "$version" = 'cernic 0.3.0'
+test "$version" = 'cernic 0.4.0'
 output=$(mktemp -d)
 trap 'rm -rf "$output"' EXIT
-for example in hello maximum; do
+for example in hello maximum factorial gcd; do
+  expected=42
+  case "$example" in factorial) expected=120 ;; gcd) expected=21 ;; esac
   "$compiler" build "examples/$example.cernic" -o "$output/$example"
   status=0
   "$output/$example" || status=$?
   echo "$example exit status: $status"
-  test "$status" -eq 42
+  test "$status" -eq "$expected"
 done

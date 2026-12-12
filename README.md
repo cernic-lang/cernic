@@ -26,7 +26,7 @@ These subject documents are the authoritative homes of the consolidated accepted
 
 ## Existing implementation
 
-The root Cargo package contains the reusable compiler library and the `cernic` executable. Cernic's own implementation forbids unsafe Rust. The native backend uses Cranelift 0.137.1 and, on Windows MSVC, `find-msvc-tools` for toolchain discovery:
+The root Cargo package (v0.4.0) contains the reusable compiler library and the `cernic` executable. Cernic's own implementation forbids unsafe Rust. The native backend uses Cranelift 0.137.1 and, on Windows MSVC, `find-msvc-tools` for toolchain discovery:
 
 ```text
 cargo build
@@ -35,6 +35,8 @@ cargo run -- tokens examples/hello.cernic
 cargo run -- ast examples/hello.cernic
 cargo run -- ir examples/hello.cernic
 cargo run -- ir examples/maximum.cernic
+cargo run -- check examples/factorial.cernic
+cargo run -- ir examples/gcd.cernic
 cargo run -- build examples/hello.cernic
 cargo run -- build examples/maximum.cernic -o maximum.exe
 cargo run -- build examples/hello.cernic --emit obj
@@ -45,7 +47,7 @@ cargo run -- --version
 
 After building, use `target/debug/cernic` directly (`cernic.exe` on Windows), or install with `cargo install --path .` to run `cernic check examples/hello.cernic`.
 
-The [provisional source subset](docs/spec/syntax.md#implemented-frontend-subset) supports typed functions and direct calls, immutable parameters, `let`/`var` bindings, assignment, explicit returns, integer/Boolean expressions, comments, nested lexical blocks with shadowing, and `if`/`else if`/`else` statements. Every reachable function exit requires an explicit return, including unit functions. Integer defaulting and lossless widening follow the accepted [compatibility rules](docs/spec/compatibility.md); narrowing and unsupported mixed operands are rejected. No `main` function is required for checking.
+The [provisional source subset](docs/spec/syntax.md#implemented-frontend-subset) supports typed functions and direct calls, immutable parameters, `let`/`var` bindings, assignment, explicit returns, integer/Boolean expressions, comments, nested lexical blocks with shadowing, and `if`/`else if`/`else`, `while`, `loop`, `break` and `continue` statements. Loops nest, reevaluate conditions and initialize body-local bindings on each entry. Structural reachability accepts non-completing unconditional loops and checks unreachable source. Every reachable function exit requires an explicit return, including unit functions. Integer defaulting and lossless widening follow the accepted [compatibility rules](docs/spec/compatibility.md); narrowing and unsupported mixed operands are rejected. No `main` function is required for checking.
 
 `src/` separates source handling, diagnostics, lexing, parsing, syntax and semantic checking from CLI handling. Checking retains the AST, resolved identities, scope tree, expression types and widening records. `ir.rs`, `lowering.rs` and `ir_validation.rs` define, lower and independently validate a small three-address IR. Branches preserve short-circuit evaluation; internal places carry values across blocks. The [compiler notes](docs/architecture/compiler.md#current-typed-ir) describe the representation and validation boundary. `tests/` includes frontend, control-flow, lowering, malformed-IR and CLI tests with actual source fixtures.
 
@@ -62,7 +64,7 @@ cargo test --locked --release --all-targets
 
 [CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests targeting `main`, and manual dispatch. Its primary matrix uses Windows Server 2025 x86-64 MSVC and Ubuntu 24.04 x86-64 GNU with Rust 1.99.1: production and separate laboratory formatting, debug/release tests and Clippy, plus standalone native example execution. A separate matrix tests production with Rust 1.97.0 and the committed dependency graph on both hosts. All four jobs passed on `main` at `31a41b5` in hosted run #3 (8 minutes 55 seconds), verifying Windows and Linux native execution and Rust 1.97.0 compatibility. See [local reproduction and branch workflow](CONTRIBUTING.md).
 
-The frontend stops at the first error. Unreachable source is still checked but is not lowered. Source-level loops, ownership, general inference, modules, aggregates and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
+The frontend stops at the first error. Unreachable source is still checked but is not lowered. Ownership, general inference, modules, aggregates and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
 
 ## Native builds and execution
 
@@ -73,7 +75,7 @@ The frontend stops at the first error. Unreachable source is still checked but i
 
 Windows GNU, Linux musl, other architectures/OSes and cross-compilation are rejected by the native commands. Frontend commands remain independent of native target support. Cranelift 0.137.1 requires Rust 1.97 or newer. `CERNIC_LINKER` can specify one linker executable path (no shell command or embedded flags): `link.exe` for MSVC or a GCC/Clang compiler driver on Linux. Nothing installs or modifies system toolchains automatically.
 
-Executable builds require a parameterless `main` returning `i32` or `unit`. Both examples produce executables returning 42. Unit main returns zero. The default output is the source stem in the current directory, with `.exe` on Windows; `-o` uses the exact supplied path. `--emit obj` writes COFF `.obj` on Windows or ELF `.o` on Linux without linking, without requiring main, and without an entry wrapper. These objects are inspection/development artifacts, not a stable library ABI; ordinary executable builds generate the platform entry wrapper.
+Executable builds require a parameterless `main` returning `i32` or `unit`. `hello` and `maximum` return 42; `factorial` returns 120 and `gcd` returns 21. Unit main returns zero. The default output is the source stem in the current directory, with `.exe` on Windows; `-o` uses the exact supplied path. `--emit obj` writes COFF `.obj` on Windows or ELF `.o` on Linux without linking, without requiring main, and without an entry wrapper. These objects are inspection/development artifacts, not a stable library ABI; ordinary executable builds generate the platform entry wrapper.
 
 `run` builds in a temporary directory, inherits stdin/stdout/stderr, propagates program status, and removes temporary artifacts after completion. An ordinary nonzero return is not a compiler error. Windows preserves the i32 exit bit pattern; Unix-like exit codes expose only the low eight bits. Unix abnormal termination is reported and mapped to 128 + signal. On Windows Cernic panic status and recognized system-exception statuses are reported separately; an explicit source return with identical bits is indistinguishable by exit status alone. When invoked through `cargo run`, Cargo itself labels any nonzero program status as an error; invoking `cernic run` directly avoids that Cargo message.
 
