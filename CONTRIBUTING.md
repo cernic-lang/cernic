@@ -15,7 +15,7 @@ Use an ADR only for a significant decision whose alternatives and rationale dese
 
 ## Current Rust checks
 
-The root `rust-toolchain.toml` pins development to Rust 1.99.1 with rustfmt and Clippy on the host platform. The production dependency minimum is Rust 1.97.0, as documented in the README; cross-platform compatibility awaits the independent hosted checks below. Retain `Cargo.lock` and use locked dependency resolution for validation.
+The root `rust-toolchain.toml` pins development to Rust 1.99.1 with rustfmt and Clippy on the host platform. The production package declares Rust 1.97 as its minimum; hosted CI verified Rust 1.97.0 on Windows x86-64 MSVC and Linux x86-64 GNU. Retain `Cargo.lock` and use locked dependency resolution for validation.
 
 Run from the repository root for the production compiler:
 
@@ -39,9 +39,9 @@ Use checks appropriate to a documentation-only change: review semantic preservat
 
 ## Continuous integration
 
-The [CI workflow](.github/workflows/ci.yml) uses `windows-2025` (x86-64 MSVC) and `ubuntu-24.04` (x86-64 GNU). `Primary / <platform>` checks production and the separate laboratory with Rust 1.99.1, including debug/release native regressions. `Rust 1.97.0 / <platform>` independently tests production and its locked dependencies without duplicating formatting or Clippy. Hosted Linux execution and minimum-version compatibility await the first successful runs; workflow configuration alone is not verification.
+The [CI workflow](.github/workflows/ci.yml) uses `windows-2025` (x86-64 MSVC) and `ubuntu-24.04` (x86-64 GNU). `Primary / <platform>` checks production and the separate laboratory with Rust 1.99.1, including debug/release native regressions. `Rust 1.97.0 / <platform>` independently tests production and its locked dependencies without duplicating formatting or Clippy. All four jobs passed in hosted run #3 on `main` at `31a41b5`, including native execution on both platforms and minimum-version compatibility.
 
-Each job installs its exact host toolchain with rustup and sets `RUSTUP_TOOLCHAIN`, overriding the development pin. It checks the Rust release/host and native linker prerequisites. Supported native tests fail on missing linkers; they are not skipped. Linux timed-out test processes use a separate process group so cleanup also kills generated descendants; Windows uses `taskkill /T /F`. The Linux cleanup regression itself awaits hosted validation.
+Each job installs its exact host toolchain with rustup and sets `RUSTUP_TOOLCHAIN`, overriding the development pin. It checks the Rust release/host and native linker prerequisites. Supported native tests fail on missing linkers; they are not skipped. Linux timed-out test processes use a separate process group so cleanup also kills generated descendants; Windows uses `taskkill /T /F`. The Linux descendant cleanup regression passed in that hosted run.
 
 Reproduce primary checks using the commands above on either supported host, with MSVC C++ tools and Windows SDK or Linux `cc` and development/startup libraries installed. To reproduce the minimum check from the root:
 
@@ -72,7 +72,7 @@ export CARGO_BUILD_TARGET="$CI_RUST_TARGET"
 bash .github/scripts/smoke-linux.sh
 ```
 
-CI uses only SHA-pinned GitHub-owned checkout with credential persistence disabled and `contents: read`. It requires no secrets or external actions. Four jobs run per invocation, without caching or artifact uploads, with 30-minute primary and 20-minute minimum-version limits; superseded runs are canceled and matrix failures do not cancel the other platform. Observe first-run duration before optimizing usage. Pushes to feature branches alone do not trigger CI; open a pull request, or dispatch manually after the workflow exists on the default branch. Do not weaken Actions policy if a run is blocked.
+CI uses only SHA-pinned GitHub-owned checkout with credential persistence disabled and `contents: read`. It requires no secrets or external actions. Four jobs run per invocation, without caching or artifact uploads, with 30-minute primary and 20-minute minimum-version limits; superseded runs are canceled and matrix failures do not cancel the other platform. Successful run #3 completed in 8 minutes 55 seconds. Pushes to feature branches alone do not trigger CI; open a pull request, or dispatch manually. Do not weaken Actions policy if a run is blocked.
 
 ## Keep the process small
 
