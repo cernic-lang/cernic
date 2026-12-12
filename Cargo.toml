@@ -2,6 +2,7 @@
 name = "cernic"
 version = "0.3.0"
 edition = "2024"
+rust-version = "1.97"
 
 [dependencies]
 cranelift-codegen = "=0.137.1"
