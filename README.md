@@ -47,7 +47,7 @@ The [provisional source subset](docs/spec/syntax.md#implemented-frontend-subset)
 
 `src/` separates source handling, diagnostics, lexing, parsing, syntax and semantic checking from CLI handling. Checking retains the AST, resolved identities, scope tree, expression types and widening records. `ir.rs`, `lowering.rs` and `ir_validation.rs` define, lower and independently validate a small three-address IR. Branches preserve short-circuit evaluation; internal places carry values across blocks. The [compiler notes](docs/architecture/compiler.md#current-typed-ir) describe the representation and validation boundary. `tests/` includes frontend, control-flow, lowering, malformed-IR and CLI tests with actual source fixtures.
 
-The development toolchain is pinned to Rust 1.99.1 with rustfmt and Clippy in `rust-toolchain.toml`, without pinning a host target. The dependency-imposed minimum remains Rust 1.97; the package does not declare a `rust-version`, and the minimum has not been independently tested. The development pin is not a new minimum supported Rust version. Keep `Cargo.lock` in Git.
+The development toolchain is pinned to Rust 1.99.1 with rustfmt and Clippy in `rust-toolchain.toml`, without pinning a host target. The dependency-imposed minimum remains Rust 1.97.0; the package does not declare a `rust-version`, and cross-platform minimum compatibility awaits independent hosted verification. The development pin is not a new minimum supported Rust version. Keep `Cargo.lock` in Git.
 
 Run the compiler checks from the repository root:
 
@@ -57,6 +57,8 @@ cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --release --all-targets
 ```
+
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests targeting `main`, and manual dispatch. Its primary matrix uses Windows Server 2025 x86-64 MSVC and Ubuntu 24.04 x86-64 GNU with Rust 1.99.1: production and separate laboratory formatting, debug/release tests and Clippy, plus standalone native example execution. A separate matrix tests production with Rust 1.97.0 and the committed dependency graph on both hosts. These jobs are ready for their first hosted run; Linux execution and minimum Rust compatibility remain unverified until the corresponding jobs pass. See [local reproduction and branch workflow](CONTRIBUTING.md).
 
 The frontend stops at the first error. Unreachable source is still checked but is not lowered. Source-level loops, ownership, general inference, modules, aggregates and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
 

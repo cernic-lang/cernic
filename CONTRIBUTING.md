@@ -6,16 +6,16 @@ Start with a concrete implementation objective and a small usable slice. Discuss
 
 1. Identify the behavior to add or correct and its authoritative subject document.
 2. Resolve semantic uncertainty explicitly. Record unresolved alternatives in [open questions](docs/open-questions.md) or an issue; do not let existing experimental code silently decide language semantics.
-3. Implement the smallest coherent slice. Preserve operator changes and avoid unrelated refactoring.
+3. Create a short-lived feature branch from synchronized `main` and implement the smallest coherent slice. Preserve operator changes and avoid unrelated refactoring.
 4. Add named executable tests for positive, negative, boundary and interaction behavior where relevant. An ordinary defect normally needs a regression test and a fix, not a new finding/reconciliation document.
 5. Update the rule in its existing home. Link to that rule from other documents instead of restating it. Mark provisional grammar, implementation choices and unsupported capabilities clearly.
-6. Review the diff, run relevant checks, and commit with a concrete explanation of behavior and validation. Never rewrite shared history to erase failed approaches or accepted decisions.
+6. Review the diff, run relevant checks, and commit with a concrete explanation of behavior and validation. Open a pull request targeting `main` and review the CI results before merging. Never rewrite shared history to erase failed approaches or accepted decisions.
 
 Use an ADR only for a significant decision whose alternatives and rationale deserve durable explanation. Create it when needed; there is no empty ADR catalog or new required numbering series. Source revisions and test names provide routine traceability.
 
 ## Current Rust checks
 
-The root `rust-toolchain.toml` pins development to Rust 1.99.1 with rustfmt and Clippy on the host platform. The production dependency minimum is Rust 1.97, as documented in the README; this lower toolchain has not been independently verified. Retain `Cargo.lock` and use locked dependency resolution for validation.
+The root `rust-toolchain.toml` pins development to Rust 1.99.1 with rustfmt and Clippy on the host platform. The production dependency minimum is Rust 1.97.0, as documented in the README; cross-platform compatibility awaits the independent hosted checks below. Retain `Cargo.lock` and use locked dependency resolution for validation.
 
 Run from the repository root for the production compiler:
 
@@ -36,6 +36,43 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Use checks appropriate to a documentation-only change: review semantic preservation and internal links; do not add mirrored tests for prose. Report commands actually run and meaningful limitations. Keep generated build output out of Git. The production checks exercise the implemented source subset; the laboratory commands are not proof of source-language conformance.
+
+## Continuous integration
+
+The [CI workflow](.github/workflows/ci.yml) uses `windows-2025` (x86-64 MSVC) and `ubuntu-24.04` (x86-64 GNU). `Primary / <platform>` checks production and the separate laboratory with Rust 1.99.1, including debug/release native regressions. `Rust 1.97.0 / <platform>` independently tests production and its locked dependencies without duplicating formatting or Clippy. Hosted Linux execution and minimum-version compatibility await the first successful runs; workflow configuration alone is not verification.
+
+Each job installs its exact host toolchain with rustup and sets `RUSTUP_TOOLCHAIN`, overriding the development pin. It checks the Rust release/host and native linker prerequisites. Supported native tests fail on missing linkers; they are not skipped. Linux timed-out test processes use a separate process group so cleanup also kills generated descendants; Windows uses `taskkill /T /F`. The Linux cleanup regression itself awaits hosted validation.
+
+Reproduce primary checks using the commands above on either supported host, with MSVC C++ tools and Windows SDK or Linux `cc` and development/startup libraries installed. To reproduce the minimum check from the root:
+
+```text
+rustup toolchain install 1.97.0 --profile minimal
+rustc +1.97.0 -vV
+cargo +1.97.0 --version
+cargo +1.97.0 test --locked --all-targets
+```
+
+Do not regenerate lockfiles or change the documented minimum to hide failures. Minimum-version discrepancies require operator review.
+
+The primary smoke scripts build the compiler, check `cernic 0.3.0`, compile both examples into temporary directories and directly execute each output, requiring exit status 42. To run the same Windows smoke check in PowerShell:
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = '1.99.1-x86_64-pc-windows-msvc'
+$env:CI_RUST_TARGET = 'x86_64-pc-windows-msvc'
+$env:CARGO_BUILD_TARGET = $env:CI_RUST_TARGET
+./.github/scripts/smoke-windows.ps1
+```
+
+On Linux, use Bash:
+
+```bash
+export RUSTUP_TOOLCHAIN=1.99.1-x86_64-unknown-linux-gnu
+export CI_RUST_TARGET=x86_64-unknown-linux-gnu
+export CARGO_BUILD_TARGET="$CI_RUST_TARGET"
+bash .github/scripts/smoke-linux.sh
+```
+
+CI uses only SHA-pinned GitHub-owned checkout with credential persistence disabled and `contents: read`. It requires no secrets or external actions. Four jobs run per invocation, without caching or artifact uploads, with 30-minute primary and 20-minute minimum-version limits; superseded runs are canceled and matrix failures do not cancel the other platform. Observe first-run duration before optimizing usage. Pushes to feature branches alone do not trigger CI; open a pull request, or dispatch manually after the workflow exists on the default branch. Do not weaken Actions policy if a run is blocked.
 
 ## Keep the process small
 
