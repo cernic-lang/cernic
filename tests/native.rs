@@ -77,12 +77,21 @@ fn bounded_for(mut command: Command, timeout: Duration) -> Output {
 fn timeout_terminates_descendant_process() {
     let dir = directory();
     let pid_path = dir.path().join("child.pid");
-    let mut command = Command::new("/bin/sh");
-    command
-        .current_dir(dir.path())
-        .args(["-c", "sleep 60 & echo $! > child.pid; wait"]);
-    let result = std::panic::catch_unwind(|| bounded_for(command, Duration::from_secs(2)));
-    assert!(result.is_err(), "the process must time out");
+    let working_dir = dir.path();
+    let result = std::panic::catch_unwind(|| {
+        // Capture only the path: Command is not unwind-safe on Linux.
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(working_dir)
+            .args(["-c", "sleep 60 & echo $! > child.pid; wait"]);
+        bounded_for(command, Duration::from_secs(2))
+    });
+    let panic = result.expect_err("the process must time out");
+    assert_eq!(
+        panic.downcast_ref::<String>().map(String::as_str),
+        Some("native process exceeded 2s timeout"),
+        "only the expected timeout panic may satisfy this regression"
+    );
     let pid = std::fs::read_to_string(pid_path).expect("descendant must have started");
     let status_path = format!("/proc/{}/status", pid.trim());
     let deadline = Instant::now() + Duration::from_secs(2);
