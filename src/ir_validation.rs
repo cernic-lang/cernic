@@ -48,7 +48,7 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
         for (name, ty) in &structure.fields {
             require(fields.insert(name), "duplicate field")?;
             require(
-                !matches!(ty, Type::Struct(_)),
+                !matches!(ty, Type::Struct(_)) && ty.referent().is_none(),
                 "unsupported aggregate field type",
             )?;
         }
@@ -77,10 +77,14 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
         .chain(std::iter::once(&f.result))
         .chain(f.places.iter().map(|p| &p.ty))
     {
-        if let Type::Struct(id) = ty {
-            require(*id < program.structs.len(), "invalid nominal type")?;
+        if let Type::Struct(id) = ty.referent().unwrap_or(*ty) {
+            require(id < program.structs.len(), "invalid nominal type")?;
         }
     }
+    require(
+        f.result.referent().is_none(),
+        "borrowed return types are unsupported",
+    )?;
     require(!f.scopes.is_empty(), "missing function scope")?;
     for (id, scope) in f.scopes.iter().enumerate() {
         require(
@@ -153,11 +157,64 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::Borrow { place, mutable } => {
+                    let ty = place_type(*place)?;
+                    require(
+                        f.places[place.0].kind != PlaceKind::Receiver,
+                        "cannot borrow destructor receiver",
+                    )?;
+                    require(
+                        !*mutable || f.places[place.0].mutable,
+                        "exclusive borrow requires mutable owner",
+                    )?;
+                    Some(ty.reference(*mutable).ok_or_else(|| {
+                        ValidationError("cannot borrow reference descriptor storage".into())
+                    })?)
+                }
+                InstructionKind::Reborrow { parent, mutable } => {
+                    let Type::Reference {
+                        mutable: permission,
+                        to,
+                    } = place_type(*parent)?
+                    else {
+                        return Err(ValidationError("reborrow requires reference".into()));
+                    };
+                    require(
+                        !*mutable || permission,
+                        "cannot derive exclusive access from shared reference",
+                    )?;
+                    to.ty().reference(*mutable)
+                }
+                InstructionKind::ReadRef { reference, field } => Some(reference_target(
+                    program,
+                    place_type(*reference)?,
+                    *field,
+                    false,
+                )?),
+                InstructionKind::ProtectRef(p) => {
+                    require(
+                        matches!(place_type(*p)?, Type::Reference { mutable: true, .. }),
+                        "borrowed mutation requires exclusive reference",
+                    )?;
+                    None
+                }
+                InstructionKind::WriteRef {
+                    reference,
+                    field,
+                    value,
+                } => {
+                    require(
+                        reference_target(program, place_type(*reference)?, *field, true)?
+                            == value_type(*value)?,
+                        "borrowed write type mismatch",
+                    )?;
+                    None
+                }
                 InstructionKind::EndExpression => {
                     require(
                         values
                             .iter()
-                            .all(|(v, t)| !matches!(t, Type::Struct(_)) || consumed.contains(v)),
+                            .all(|(v, t)| t.is_copy() || consumed.contains(v)),
                         "outstanding owned intermediate at full-expression boundary",
                     )?;
                     None
@@ -206,9 +263,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         });
                         require(
                             values.iter().all(|(v, t)| {
-                                !matches!(t, Type::Struct(_))
-                                    || consumed.contains(v)
-                                    || outgoing == Some(*v)
+                                t.is_copy() || consumed.contains(v) || outgoing == Some(*v)
                             }),
                             "outstanding owned intermediate at scope exit",
                         )?;
@@ -244,7 +299,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 }
                 InstructionKind::Load(p) => {
                     let ty = place_type(*p)?;
-                    require(!matches!(ty, Type::Struct(_)), "cannot copy non-Copy owner")?;
+                    require(ty.is_copy(), "cannot copy non-Copy owner")?;
                     Some(ty)
                 }
                 InstructionKind::Move(p) => {
@@ -378,7 +433,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 _ => vec![],
             };
             for operand in operands {
-                if matches!(value_type(operand)?, Type::Struct(_)) {
+                if !value_type(operand)?.is_copy() {
                     require(consumed.insert(operand), "owned temporary consumed twice")?;
                 }
             }
@@ -407,7 +462,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 };
                 require(ty == f.result, "return type mismatch")?;
                 if let Some(v) = value
-                    && matches!(ty, Type::Struct(_))
+                    && !ty.is_copy()
                 {
                     require(consumed.insert(v), "owned temporary consumed twice")?;
                 }
@@ -419,7 +474,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             TerminatorKind::Jump(_) => {}
         }
         for (value, ty) in &values {
-            if matches!(ty, Type::Struct(_)) {
+            if !ty.is_copy() {
                 require(
                     consumed.contains(value),
                     "owned temporary has no transfer or destruction",
@@ -440,7 +495,39 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
-    crate::binding_analysis::analyze(f, Some(&program.structs))
-        .map(|_| ())
-        .map_err(|d| ValidationError(d.message))
+    let facts = crate::binding_analysis::analyze(f, Some(&program.structs))
+        .map_err(|d| ValidationError(d.message))?;
+    crate::loan_analysis::analyze(f, &facts).map_err(|d| ValidationError(d.message))
+}
+
+fn reference_target(
+    program: &Program,
+    ty: Type,
+    field: Option<usize>,
+    write: bool,
+) -> Result<Type, ValidationError> {
+    let Type::Reference { mutable, to } = ty else {
+        return Err(ValidationError(
+            "dereference requires reference type".into(),
+        ));
+    };
+    require(!write || mutable, "cannot mutate through shared reference")?;
+    let ty = if let Some(field) = field {
+        let Type::Struct(s) = to.ty() else {
+            return Err(ValidationError("borrowed field requires struct".into()));
+        };
+        program
+            .structs
+            .get(s)
+            .and_then(|s| s.fields.get(field))
+            .map(|(_, ty)| *ty)
+            .ok_or_else(|| ValidationError("invalid borrowed field identity".into()))?
+    } else {
+        to.ty()
+    };
+    require(
+        !matches!(ty, Type::Struct(_)),
+        "whole-struct dereference access is unsupported",
+    )?;
+    Ok(ty)
 }

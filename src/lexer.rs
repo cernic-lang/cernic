@@ -5,6 +5,8 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Amp,
+    Mut,
     Drop,
     Ident,
     Integer,
@@ -91,6 +93,7 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                 "fn" => Kind::Fn,
                 "struct" => Kind::Struct,
                 "move" => Kind::Move,
+                "mut" => Kind::Mut,
                 "drop" => Kind::Drop,
                 "let" => Kind::Let,
                 "var" => Kind::Var,
@@ -140,6 +143,7 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                     b'+' => Kind::Plus,
                     b'-' => Kind::Minus,
                     b'*' => Kind::Star,
+                    b'&' => Kind::Amp,
                     b'/' => Kind::Slash,
                     b'%' => Kind::Percent,
                     b'!' => Kind::Bang,

@@ -68,6 +68,19 @@ impl Parser<'_> {
             span: token.span,
         })
     }
+    fn type_annotation(&mut self) -> Result<Name, Diagnostic> {
+        if self.at(Kind::Amp) {
+            let start = self.take().span;
+            let mutable = self.eat(Kind::Mut);
+            let base = self.name()?; // References to references are not in this grammar.
+            Ok(Name {
+                text: format!("&{}{}", if mutable { "mut " } else { "" }, base.text),
+                span: start.through(base.span),
+            })
+        } else {
+            self.name()
+        }
+    }
     fn program(mut self) -> Result<Program, Diagnostic> {
         let mut functions = Vec::new();
         let mut structs = Vec::new();
@@ -79,7 +92,7 @@ impl Parser<'_> {
                 while !self.at(Kind::RBrace) {
                     let name = self.name()?;
                     self.expect(Kind::Colon)?;
-                    let ty = self.name()?;
+                    let ty = self.type_annotation()?;
                     fields.push(Parameter { name, ty });
                     if !self.eat(Kind::Comma) {
                         break;
@@ -126,7 +139,7 @@ impl Parser<'_> {
             loop {
                 let name = self.name()?;
                 self.expect(Kind::Colon)?;
-                let ty = self.name()?;
+                let ty = self.type_annotation()?;
                 parameters.push(Parameter { name, ty });
                 if !self.eat(Kind::Comma) {
                     break;
@@ -135,7 +148,7 @@ impl Parser<'_> {
         }
         self.expect(Kind::RParen)?;
         self.expect(Kind::Arrow)?;
-        let result = self.name()?;
+        let result = self.type_annotation()?;
         self.expect(Kind::LBrace)?;
         let mut body = Vec::new();
         while !self.at(Kind::RBrace) {
@@ -229,7 +242,7 @@ impl Parser<'_> {
             let mutable = self.take().kind == Kind::Var;
             let name = self.name()?;
             self.expect(Kind::Colon)?;
-            let ty = self.name()?;
+            let ty = self.type_annotation()?;
             let value = if self.eat(Kind::Eq) {
                 Some(self.expression(0)?)
             } else {
@@ -267,14 +280,21 @@ impl Parser<'_> {
             }
         } else {
             let expr = self.expression(0)?;
-            if !matches!(expr.kind, ExprKind::Call { .. }) {
-                return Err(Diagnostic::new(
-                    Phase::Syntax,
-                    expr.span,
-                    "only direct function calls may be expression statements",
-                ));
+            if self.eat(Kind::Eq) {
+                StatementKind::Write {
+                    target: expr,
+                    value: self.expression(0)?,
+                }
+            } else {
+                if !matches!(expr.kind, ExprKind::Call { .. }) {
+                    return Err(Diagnostic::new(
+                        Phase::Syntax,
+                        expr.span,
+                        "only direct function calls may be expression statements",
+                    ));
+                }
+                StatementKind::Call(expr)
             }
-            StatementKind::Call(expr)
         };
         let end = self.expect(Kind::Semi)?.span;
         Ok(Statement {
@@ -302,6 +322,22 @@ impl Parser<'_> {
     fn expression_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
         let token = self.take();
         let mut left = match token.kind {
+            Kind::Amp | Kind::Star => {
+                let mutable = token.kind == Kind::Amp && self.eat(Kind::Mut);
+                let operand = self.expression(7)?;
+                let span = token.span.through(operand.span);
+                Expr {
+                    kind: if token.kind == Kind::Amp {
+                        ExprKind::Borrow {
+                            mutable,
+                            operand: Box::new(operand),
+                        }
+                    } else {
+                        ExprKind::Deref(Box::new(operand))
+                    },
+                    span,
+                }
+            }
             Kind::Integer => Expr {
                 kind: ExprKind::Integer(self.text[token.span.start..token.span.end].into()),
                 span: token.span,

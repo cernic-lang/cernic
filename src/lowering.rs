@@ -241,7 +241,7 @@ impl Builder {
             .ok_or_else(|| bug("invalid checked place"))?
             .ty;
         self.emit(
-            if matches!(ty, Type::Struct(_)) {
+            if !ty.is_copy() {
                 InstructionKind::Move(place)
             } else {
                 InstructionKind::Load(place)
@@ -315,6 +315,30 @@ impl Builder {
                     let place = self.save(value, expr.span)?;
                     self.effect(InstructionKind::Destroy(place), expr.span)?;
                 }
+                self.effect(InstructionKind::EndExpression, statement.span)?;
+            }
+            ast::StatementKind::Write { target, value } => {
+                let (reference, field) = match &crate::semantic::ungroup(target).kind {
+                    ast::ExprKind::Deref(reference) => (self.records.place(reference.span)?, None),
+                    ast::ExprKind::Field { owner, field } => {
+                        let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
+                        else {
+                            return Err(bug("field resolution"));
+                        };
+                        (self.records.place(owner.span)?, Some(*index))
+                    }
+                    _ => return Err(bug("borrowed assignment target")),
+                };
+                self.effect(InstructionKind::ProtectRef(reference), target.span)?;
+                let value = self.expression(value)?;
+                self.effect(
+                    InstructionKind::WriteRef {
+                        reference,
+                        field,
+                        value: value.id,
+                    },
+                    statement.span,
+                )?;
                 self.effect(InstructionKind::EndExpression, statement.span)?;
             }
             ast::StatementKind::Drop(expr) => {
@@ -439,6 +463,29 @@ impl Builder {
     fn expression(&mut self, expr: &ast::Expr) -> Result<Value, ValidationError> {
         let ty = self.records.ty(expr.span)?;
         let value = match &expr.kind {
+            ast::ExprKind::Borrow { mutable, operand } => {
+                let kind =
+                    if let ast::ExprKind::Deref(parent) = &crate::semantic::ungroup(operand).kind {
+                        InstructionKind::Reborrow {
+                            parent: self.records.place(parent.span)?,
+                            mutable: *mutable,
+                        }
+                    } else {
+                        InstructionKind::Borrow {
+                            place: self.records.place(operand.span)?,
+                            mutable: *mutable,
+                        }
+                    };
+                self.emit(kind, ty, expr.span)?
+            }
+            ast::ExprKind::Deref(reference) => self.emit(
+                InstructionKind::ReadRef {
+                    reference: self.records.place(reference.span)?,
+                    field: None,
+                },
+                ty,
+                expr.span,
+            )?,
             ast::ExprKind::Move(operand) => self.emit(
                 InstructionKind::Move(self.records.place(operand.span)?),
                 ty,
@@ -475,7 +522,15 @@ impl Builder {
                 else {
                     return Err(bug("field resolution"));
                 };
-                self.emit(InstructionKind::Field { owner, field }, ty, expr.span)?
+                let kind = if self.function.places[owner.0].ty.referent().is_some() {
+                    InstructionKind::ReadRef {
+                        reference: owner,
+                        field: Some(field),
+                    }
+                } else {
+                    InstructionKind::Field { owner, field }
+                };
+                self.emit(kind, ty, expr.span)?
             }
             ast::ExprKind::Integer(digits) => {
                 let n = digits

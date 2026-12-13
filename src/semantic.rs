@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
+    Reference { mutable: bool, to: Referent },
     I32,
     I64,
     U32,
@@ -15,7 +16,57 @@ pub enum Type {
     Unit,
     Struct(usize),
 }
+/// A reference cannot itself be a referent in this milestone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Referent {
+    I32,
+    I64,
+    U32,
+    U64,
+    Bool,
+    Unit,
+    Struct(usize),
+}
+impl Referent {
+    pub fn ty(self) -> Type {
+        match self {
+            Self::I32 => Type::I32,
+            Self::I64 => Type::I64,
+            Self::U32 => Type::U32,
+            Self::U64 => Type::U64,
+            Self::Bool => Type::Bool,
+            Self::Unit => Type::Unit,
+            Self::Struct(s) => Type::Struct(s),
+        }
+    }
+}
 impl Type {
+    pub fn reference(self, mutable: bool) -> Option<Self> {
+        let to = match self {
+            Self::I32 => Referent::I32,
+            Self::I64 => Referent::I64,
+            Self::U32 => Referent::U32,
+            Self::U64 => Referent::U64,
+            Self::Bool => Referent::Bool,
+            Self::Unit => Referent::Unit,
+            Self::Struct(s) => Referent::Struct(s),
+            Self::Reference { .. } => return None,
+        };
+        Some(Self::Reference { mutable, to })
+    }
+    pub fn referent(self) -> Option<Self> {
+        if let Self::Reference { to, .. } = self {
+            Some(to.ty())
+        } else {
+            None
+        }
+    }
+    pub fn is_copy(self) -> bool {
+        !matches!(
+            self,
+            Self::Struct(_) | Self::Reference { mutable: true, .. }
+        )
+    }
     pub fn is_integer(self) -> bool {
         matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
     }
@@ -32,6 +83,9 @@ impl Type {
 }
 impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::Reference { mutable, to } = self {
+            return write!(f, "&{}{}", if *mutable { "mut " } else { "" }, to.ty());
+        }
         if let Self::Struct(id) = self {
             return write!(f, "struct#{id}");
         }
@@ -43,6 +97,7 @@ impl std::fmt::Display for Type {
             Self::Bool => "bool",
             Self::Unit => "unit",
             Self::Struct(_) => unreachable!(),
+            Self::Reference { .. } => unreachable!(),
         })
     }
 }
@@ -117,6 +172,20 @@ fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
 fn type_name(name: &Name, structs: &[StructType]) -> Result<Type, Diagnostic> {
+    if let Some(target) = name.text.strip_prefix('&') {
+        let mutable = target.starts_with("mut ");
+        let text = target.strip_prefix("mut ").unwrap_or(target);
+        let ty = type_name(
+            &Name {
+                text: text.into(),
+                span: name.span,
+            },
+            structs,
+        )?;
+        return ty
+            .reference(mutable)
+            .ok_or_else(|| error(name.span, "references to references are unsupported"));
+    }
     Ok(match name.text.as_str() {
         "i32" => Type::I32,
         "i64" => Type::I64,
@@ -164,6 +233,9 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 )
             })?;
             fields.push((field.name.text.clone(), ty));
+            if ty.referent().is_some() {
+                return Err(error(field.ty.span, "reference fields are unsupported"));
+            }
         }
         structs.push(StructType {
             destructor: None,
@@ -192,6 +264,12 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             return Err(error(
                 function.name.span,
                 format!("duplicate function '{}'", function.name.text),
+            ));
+        }
+        if type_name(&function.result, &structs)?.referent().is_some() {
+            return Err(error(
+                function.result.span,
+                "borrowed return types are unsupported",
             ));
         }
         signatures.push(Signature {
@@ -388,6 +466,33 @@ impl Checker<'_> {
                 });
                 self.expected(value, ty, "incompatible assignment type")?;
             }
+            StatementKind::Write { target, value } => {
+                let ty = match &ungroup(target).kind {
+                    ExprKind::Deref(reference) => self.reference_place(reference, true)?.1,
+                    ExprKind::Field { owner, field } => {
+                        self.reference_place(owner, true)?;
+                        let (local, index, ty) = self.field(owner, field)?;
+                        self.info.uses.push(ResolvedUse {
+                            span: field.span,
+                            target: Resolution::Field(local, index),
+                        });
+                        ty
+                    }
+                    _ => {
+                        return Err(error(
+                            target.span,
+                            "assignment requires a local or supported borrowed place",
+                        ));
+                    }
+                };
+                if !ty.is_copy() {
+                    return Err(error(
+                        target.span,
+                        "whole-struct replacement through references is unsupported",
+                    ));
+                }
+                self.expected(value, ty, "incompatible borrowed assignment type")?;
+            }
             StatementKind::Call(expr) => {
                 self.expression(expr, None)?;
             }
@@ -509,6 +614,13 @@ impl Checker<'_> {
     /// This does not evaluate expressions or assign default types prematurely.
     fn established(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
         Ok(match &expr.kind {
+            ExprKind::Borrow { .. } => None,
+            ExprKind::Deref(reference) => {
+                let name = place_name(reference).ok_or_else(|| {
+                    error(reference.span, "dereference requires a reference binding")
+                })?;
+                self.info.locals[self.local(name)?].ty.referent()
+            }
             ExprKind::Construct { name, .. } => Some(type_name(name, self.structs)?),
             ExprKind::Field { owner, field } => Some(self.field(owner, field)?.2),
             ExprKind::Move(operand) => {
@@ -546,7 +658,8 @@ impl Checker<'_> {
             )
         })?;
         let local = self.local(name)?;
-        let Type::Struct(s) = self.info.locals[local].ty else {
+        let ty = self.info.locals[local].ty;
+        let Type::Struct(s) = ty.referent().unwrap_or(ty) else {
             return Err(error(field.span, "field access requires a struct"));
         };
         let index = self.structs[s]
@@ -555,6 +668,29 @@ impl Checker<'_> {
             .position(|(n, _)| n == &field.text)
             .ok_or_else(|| error(field.span, "unknown field"))?;
         Ok((local, index, self.structs[s].fields[index].1))
+    }
+    fn reference_place(
+        &mut self,
+        expr: &Expr,
+        exclusive: bool,
+    ) -> Result<(usize, Type), Diagnostic> {
+        let name = place_name(expr)
+            .ok_or_else(|| error(expr.span, "reference access requires a reference binding"))?;
+        let id = self.local(name)?;
+        let Type::Reference { mutable, to } = self.info.locals[id].ty else {
+            return Err(error(expr.span, "expected reference type"));
+        };
+        if exclusive && !mutable {
+            return Err(error(
+                expr.span,
+                "exclusive access requires an exclusive reference",
+            ));
+        }
+        self.info.uses.push(ResolvedUse {
+            span: expr.span,
+            target: Resolution::Local(id),
+        });
+        Ok((id, to.ty()))
     }
     fn record(&mut self, expr: &Expr, ty: Type) -> Type {
         self.info.expressions.push(ExpressionType {
@@ -565,6 +701,45 @@ impl Checker<'_> {
     }
     fn expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
         let ty = match &expr.kind {
+            ExprKind::Borrow { mutable, operand } => {
+                let base = if let ExprKind::Deref(parent) = &ungroup(operand).kind {
+                    self.reference_place(parent, *mutable)?.1
+                } else {
+                    let name = place_name(operand).ok_or_else(|| error(operand.span, "borrow requires a whole owner; field and temporary borrowing are unsupported"))?;
+                    let id = self.local(name)?;
+                    self.owned_place(id, operand.span)?;
+                    let local = &self.info.locals[id];
+                    if local.ty.referent().is_some() {
+                        return Err(error(
+                            operand.span,
+                            "cannot borrow reference descriptor storage",
+                        ));
+                    }
+                    if *mutable && !local.mutable {
+                        return Err(error(
+                            operand.span,
+                            "exclusive borrow requires a mutable owner",
+                        ));
+                    }
+                    self.info.uses.push(ResolvedUse {
+                        span: operand.span,
+                        target: Resolution::Local(id),
+                    });
+                    local.ty
+                };
+                base.reference(*mutable)
+                    .ok_or_else(|| error(expr.span, "unsupported referent"))?
+            }
+            ExprKind::Deref(reference) => {
+                let ty = self.reference_place(reference, false)?.1;
+                if !ty.is_copy() {
+                    return Err(error(
+                        expr.span,
+                        "cannot extract a non-Copy owner through a reference",
+                    ));
+                }
+                ty
+            }
             ExprKind::Move(operand) => {
                 let name = place_name(operand).ok_or_else(|| {
                     error(
@@ -634,7 +809,7 @@ impl Checker<'_> {
                     target: Resolution::Local(id),
                 });
                 let ty = self.info.locals[id].ty;
-                if matches!(ty, Type::Struct(_)) {
+                if !ty.is_copy() {
                     return Err(error(name.span, "non-Copy owner requires explicit move"));
                 }
                 ty
@@ -791,4 +966,11 @@ pub(crate) fn place_name(expr: &Expr) -> Option<&Name> {
         ExprKind::Group(e) => place_name(e),
         _ => None,
     }
+}
+
+pub(crate) fn ungroup(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Group(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
 }

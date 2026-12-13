@@ -87,6 +87,56 @@ fn execute_text(text: &str) -> Output {
     std::fs::write(&path, text).unwrap();
     bounded(Command::new(compile(&path, dir.path())))
 }
+
+#[test]
+fn local_reference_storage_and_capabilities() {
+    for (source, expected) in [
+        (
+            "fn main() -> i32 { let n: i32 = 42; let a: &i32 = &n; let b: &i32 = &n; return *a + *b; }",
+            84,
+        ),
+        (
+            "fn main() -> i32 { var n: i32 = 10; let r: &mut i32 = &mut n; *r = *r + 32; return n; }",
+            42,
+        ),
+        (
+            "fn main() -> i32 { let n: i32 = 42; let a: &i32 = &n; let b: &i32 = a; drop a; return *b; }",
+            42,
+        ),
+        (
+            "fn main() -> i32 { var n: i32 = 10; let a: &mut i32 = &mut n; let b: &mut i32 = move a; *b = 42; return n; }",
+            42,
+        ),
+        (
+            "fn unit() -> unit { return; } fn main() -> i32 { var n: unit = unit(); let a: &mut unit = &mut n; *a = unit(); let b: unit = *a; return 42; }",
+            42,
+        ),
+        (
+            "fn main() -> i32 { let a: i32 = 20; let b: i32 = 42; var r: &i32; r = &a; let old: i32 = *r; r = &b; return *r; }",
+            42,
+        ),
+    ] {
+        let output = execute_text(source);
+        assert_eq!(
+            output.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn nonlexical_reference_paths_and_loops_execute() {
+    for source in [
+        "fn main() -> i32 { var n: i32 = 10; let r: &i32 = &n; let previous: i32 = *r; n = 32; return previous + n; }",
+        "fn main() -> i32 { var n: i32 = 0; let r: &mut i32 = &mut n; while *r < 42 { *r = *r + 1; } return n; }",
+        "fn choose(flag: bool) -> i32 { let a: i32 = 20; let b: i32 = 22; let r: &i32; if flag { r = &a; } else { r = &b; } return *r; } fn main() -> i32 { return choose(true) + choose(false); }",
+        "fn main() -> i32 { var i: i32 = 0; var total: i32 = 0; while i < 3 { let n: i32 = 14; let r: &i32 = &n; total = total + *r; i = i + 1; continue; } return total; }",
+    ] {
+        assert_eq!(execute_text(source).status.code(), Some(42));
+    }
+}
 fn expect_panic(output: Output, message: &str) {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -506,4 +556,33 @@ fn protected_assignments_survive_short_circuit_rhs_and_loop_reentry() {
     assert_eq!(execute_text(text).status.code(), Some(42));
     let text = "struct P { value: bool } fn make(b: bool) -> P { return P { value: b }; } fn main() -> i32 { var p: P = make(false); p = make(true && (false || true)); if p.value { return 42; } return 1; }";
     assert_eq!(execute_text(text).status.code(), Some(42));
+}
+
+#[test]
+fn borrowed_parameters_struct_layout_and_storage_transfers() {
+    for text in [
+        "fn read(r: &i32) -> i32 { return *r; } fn inc(r: &mut i32) -> unit { *r = *r + 1; return; } fn main() -> i32 { var n: i32 = 41; inc(&mut n); return read(&n); }",
+        "fn sum(a: &i32, b: &i32) -> i32 { return *a + *b; } fn main() -> i32 { let n: i32 = 21; return sum(&n, &n); }",
+        "fn recurse(r: &mut i32, n: i32) -> unit { if n == 0 { return; } *r = *r + 1; recurse(move r, n - 1); return; } fn main() -> i32 { var n: i32 = 0; recurse(&mut n, 42); return n; }",
+        "struct P { x: i32, y: i32 } fn update(r: &mut P) -> unit { r.x = 20; r.y = 22; return; } fn sum(p: P) -> i32 { return p.x + p.y; } fn make() -> P { var p: P = P { x: 1, y: 2 }; update(&mut p); return move p; } fn main() -> i32 { return sum(make()); }",
+        "struct P { a: bool, b: i64, u: unit, c: u32, d: u64, e: i32 } fn unit() -> unit { return; } fn change(r: &mut P) -> unit { r.a = true; r.b = -9223372036854775808; r.u = unit(); r.c = 4294967295; r.d = 18446744073709551615; r.e = 42; return; } fn main() -> i32 { var p: P = P { a: false, b: 0, u: unit(), c: 0, d: 0, e: 0 }; change(&mut p); let r: &P = &p; if !r.a || r.b != -9223372036854775808 || r.c != 4294967295 || r.d != 18446744073709551615 { return 1; } let u: unit = r.u; return p.e; }",
+        "struct Empty { u: unit } fn unit() -> unit { return; } fn change(r: &mut Empty) -> unit { r.u = unit(); return; } fn main() -> i32 { var p: Empty = Empty { u: unit() }; change(&mut p); let q: Empty = move p; return 42; }",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
+}
+
+#[test]
+fn reborrows_restore_parents_and_preserve_read_modify_write() {
+    for text in [
+        "fn main() -> i32 { var n: i32 = 10; let p: &mut i32 = &mut n; let c: &mut i32 = &mut *p; *c = 20; *p = 42; return n; }",
+        "fn main() -> i32 { var n: i32 = 10; let p: &mut i32 = &mut n; let a: &i32 = &*p; let b: &i32 = &*p; let c: &i32 = &*a; let previous: i32 = *p + *b + *c; *p = previous + 12; return n; }",
+        "fn inc(r: &mut i32) -> unit { *r = *r + 1; return; } fn main() -> i32 { var n: i32 = 0; let p: &mut i32 = &mut n; while *p < 41 { inc(&mut *p); } *p = *p + 1; return n; }",
+        "fn read(r: &i32) -> i32 { return *r; } fn main() -> i32 { var n: i32 = 10; let p: &mut i32 = &mut n; *p = read(&*p) + 32; return n; }",
+        "fn read(r: &i32) -> i32 { return *r; } fn main() -> i32 { var n: i32 = 10; n = read(&n) + 32; return n; }",
+        "fn main() -> i32 { var b: bool = false; let p: &mut bool = &mut b; *p = *p || (true && true); if b { return 42; } return 1; }",
+        "fn f(flag: bool) -> i32 { var a: i32 = 0; var b: i32 = 0; let p: &mut i32; if flag { p = &mut a; } else { p = &mut b; } let c: &mut i32 = &mut *p; *c = 21; return *p; } fn main() -> i32 { return f(true) + f(false); }",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
 }

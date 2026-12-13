@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    var number: i32 = 10;
+    let reference: &i32 = &number;
+    number = 32;
+    return *reference;
+}

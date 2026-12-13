@@ -9,6 +9,14 @@ const RESOURCE: &str =
     "struct R { id: i32 } drop R(self) { record(self.id); } fn record(id: i32) -> unit { return; }";
 
 #[test]
+fn borrowed_mutation_cleanup_observes_current_payload() {
+    trace(
+        "fn update(r: &mut R) -> unit { r.id = r.id + 10; return; } fn take(r: R) -> R { return move r; } fn f(flag: bool) -> unit { var r: R = R { id: 1 }; update(&mut r); if flag { drop r; } r = R { id: 2 }; update(&mut r); let q: R = take(move r); return; } fn main() -> unit { f(true); f(false); return; }",
+        &[11, 12, 11, 12],
+    );
+}
+
+#[test]
 fn native_source_fixtures() {
     for (source, expected) in [
         (

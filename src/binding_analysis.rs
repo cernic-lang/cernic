@@ -10,9 +10,11 @@ pub(crate) const INITIALIZED: u8 = 4;
 const MOVED: u8 = 8;
 // Independent may facts for protection: joins retain both alternatives.
 // Definitely protected means PROTECTED present and UNPROTECTED absent.
-const PROTECTED: u8 = 16;
+pub(crate) const PROTECTED: u8 = 16;
 const UNPROTECTED: u8 = 32;
-pub(crate) const PROTECTION: u8 = PROTECTED | UNPROTECTED;
+pub(crate) const REF_PROTECTED: u8 = 64;
+const ANY_PROTECTED: u8 = PROTECTED | REF_PROTECTED;
+pub(crate) const PROTECTION: u8 = ANY_PROTECTED | UNPROTECTED;
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
@@ -65,7 +67,12 @@ pub(crate) fn analyze(
                 return Err(error(i.span, "instruction outside its lexical scope"));
             }
             let place = match i.kind {
-                InstructionKind::Declare(p)
+                InstructionKind::Borrow { place: p, .. }
+                | InstructionKind::Reborrow { parent: p, .. }
+                | InstructionKind::ReadRef { reference: p, .. }
+                | InstructionKind::WriteRef { reference: p, .. }
+                | InstructionKind::ProtectRef(p)
+                | InstructionKind::Declare(p)
                 | InstructionKind::Receiver(p)
                 | InstructionKind::Destroy(p)
                 | InstructionKind::Cleanup(p)
@@ -169,7 +176,7 @@ pub(crate) fn analyze(
                 validate_cleanup(f, structs, block, index, &state)?;
             }
             if matches!(i.kind, InstructionKind::ExitScope(_))
-                && state.iter().any(|s| s & PROTECTED != 0)
+                && state.iter().any(|s| s & ANY_PROTECTED != 0)
             {
                 return Err(error(
                     i.span,
@@ -185,6 +192,36 @@ pub(crate) fn analyze(
                 return Err(error(
                     i.span,
                     "destination protection is not established on every incoming path",
+                ));
+            }
+            if let InstructionKind::Store { place, .. }
+            | InstructionKind::Initialize { place, .. }
+            | InstructionKind::Replace { place, .. } = i.kind
+                && state[place.0] & REF_PROTECTED != 0
+            {
+                return Err(error(
+                    i.span,
+                    "cannot replace a protected reference descriptor",
+                ));
+            }
+            if let InstructionKind::WriteRef { reference, .. } = i.kind
+                && state[reference.0] & PROTECTION != REF_PROTECTED
+            {
+                return Err(error(
+                    i.span,
+                    "borrowed write requires definite destination protection",
+                ));
+            }
+            if let InstructionKind::Borrow {
+                place,
+                mutable: true,
+            }
+            | InstructionKind::ProtectRef(place) = i.kind
+                && state[place.0] & ANY_PROTECTED != 0
+            {
+                return Err(error(
+                    i.span,
+                    "cannot exclusively borrow or protect a protected destination",
                 ));
             }
             if let InstructionKind::Protect(p) = i.kind {
@@ -209,7 +246,7 @@ pub(crate) fn analyze(
                 if state[p.0] & INACTIVE != 0 {
                     return Err(error(i.span, "cannot protect inactive place"));
                 }
-                if state[p.0] & PROTECTED != 0 {
+                if state[p.0] & ANY_PROTECTED != 0 {
                     return Err(error(i.span, "assignment destination already protected"));
                 }
             }
@@ -217,7 +254,7 @@ pub(crate) fn analyze(
             | InstructionKind::Destroy(p)
             | InstructionKind::Cleanup(p)
             | InstructionKind::CleanupIf(p) = i.kind
-                && state[p.0] & PROTECTED != 0
+                && state[p.0] & ANY_PROTECTED != 0
             {
                 return Err(error(
                     i.span,
@@ -233,7 +270,12 @@ pub(crate) fn analyze(
                 continue;
             }
             let (p, read, declare) = match i.kind {
-                InstructionKind::Load(p)
+                InstructionKind::Borrow { place: p, .. }
+                | InstructionKind::Reborrow { parent: p, .. }
+                | InstructionKind::ReadRef { reference: p, .. }
+                | InstructionKind::WriteRef { reference: p, .. }
+                | InstructionKind::ProtectRef(p)
+                | InstructionKind::Load(p)
                 | InstructionKind::Destroy(p)
                 | InstructionKind::Cleanup(p)
                 | InstructionKind::CleanupIf(p)
@@ -297,7 +339,7 @@ pub(crate) fn analyze(
             ));
         }
         if matches!(term.kind, TerminatorKind::Return(_))
-            && state.iter().any(|s| s & PROTECTED != 0)
+            && state.iter().any(|s| s & ANY_PROTECTED != 0)
         {
             return Err(error(
                 term.span,
@@ -314,6 +356,7 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
     match i.kind {
         InstructionKind::Declare(p) => state[p.0] = VACANT | UNPROTECTED,
         InstructionKind::Protect(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | PROTECTED,
+        InstructionKind::ProtectRef(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | REF_PROTECTED,
         InstructionKind::Move(p) => state[p.0] = MOVED | (state[p.0] & PROTECTION),
         InstructionKind::Destroy(p) | InstructionKind::Cleanup(p) => {
             state[p.0] = MOVED | (state[p.0] & PROTECTION)
@@ -322,6 +365,9 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
             if state[p.0] & INITIALIZED != 0 {
                 state[p.0] = (state[p.0] & !INITIALIZED) | MOVED;
             }
+        }
+        InstructionKind::WriteRef { reference, .. } => {
+            state[reference.0] = (state[reference.0] & !PROTECTION) | UNPROTECTED
         }
         InstructionKind::Receiver(p) => state[p.0] = INITIALIZED | UNPROTECTED,
         InstructionKind::Store { place, .. }
