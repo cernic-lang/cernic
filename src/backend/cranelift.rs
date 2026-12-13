@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 fn machine_type(ty: Type) -> Option<cl::Type> {
     match ty {
+        Type::Reference { .. } => Some(types::I64), // Supported native hosts are 64-bit.
         Type::I32 | Type::U32 => Some(types::I32),
         Type::I64 | Type::U64 => Some(types::I64),
         Type::Bool => Some(types::I8),
@@ -230,13 +231,70 @@ pub fn object(
         .map_err(|e| format!("object emission failed: {e}"))
 }
 
+// Internal addressable layout, independent of the aggregate return scratch ABI.
+struct Layout {
+    offsets: Vec<i32>,
+    size: u32,
+    align_shift: u8,
+}
+fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, String> {
+    let mut offset = 0u32;
+    let mut alignment = 1u32;
+    let mut offsets = Vec::new();
+    for field in components(ty, structs) {
+        let size = machine_type(field).map_or(0, |t| t.bytes());
+        let align = size.max(1);
+        alignment = alignment.max(align);
+        offset = offset
+            .checked_add(align - 1)
+            .ok_or("addressable layout too large")?
+            & !(align - 1);
+        offsets.push(i32::try_from(offset).map_err(|_| "addressable offset too large")?);
+        offset = offset
+            .checked_add(size)
+            .ok_or("addressable layout too large")?;
+    }
+    let size = offset
+        .max(1)
+        .checked_add(alignment - 1)
+        .ok_or("addressable layout too large")?
+        & !(alignment - 1);
+    i32::try_from(size).map_err(|_| "addressable storage too large")?;
+    Ok(Layout {
+        offsets,
+        size,
+        align_shift: alignment.trailing_zeros() as u8,
+    })
+}
+fn read_fields(
+    b: &mut FunctionBuilder<'_>,
+    slot: Option<cl::StackSlot>,
+    layout: &Layout,
+    vars: &[Option<cranelift_frontend::Variable>],
+    types: &[Type],
+) -> Vec<Option<cl::Value>> {
+    types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            machine_type(*t).map(|ty| {
+                if let Some(slot) = slot {
+                    b.ins().stack_load(types::I64, ty, slot, layout.offsets[i])
+                } else {
+                    b.use_var(vars[i].unwrap())
+                }
+            })
+        })
+        .collect()
+}
+
 // A conditional effect refers to exactly one place's cleanup state. No raw
 // flag identity or arbitrary flag mutation is exposed by the IR.
 fn destroy_place(
     b: &mut FunctionBuilder<'_>,
     module: &mut ObjectModule,
     destructor: FuncId,
-    fields: &[Option<cranelift_frontend::Variable>],
+    fields: impl FnOnce(&mut FunctionBuilder<'_>) -> Vec<Option<cl::Value>>,
     flag: Option<cranelift_frontend::Variable>,
 ) {
     let continuation = flag.map(|flag| {
@@ -247,7 +305,7 @@ fn destroy_place(
         b.switch_to_block(destroy);
         next
     });
-    let args: Vec<_> = fields.iter().flatten().map(|v| b.use_var(*v)).collect();
+    let args: Vec<_> = fields(b).into_iter().flatten().collect();
     let callee = module.declare_func_in_func(destructor, b.func);
     b.ins().call(callee, &args);
     if let Some(next) = continuation {
@@ -304,6 +362,27 @@ fn lower_function(
             }
         })
         .collect();
+    let layouts = f
+        .places
+        .iter()
+        .map(|p| layout(p.ty, structs))
+        .collect::<Result<Vec<_>, _>>()?;
+    let struct_layouts = (0..structs.len())
+        .map(|s| layout(Type::Struct(s), structs))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut slots = vec![None; f.places.len()];
+    for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
+        if let ir::InstructionKind::Borrow { place, .. } = instruction.kind
+            && slots[place.0].is_none()
+        {
+            let layout = &layouts[place.0];
+            slots[place.0] = Some(b.create_sized_stack_slot(cl::StackSlotData::new(
+                cl::StackSlotKind::ExplicitSlot,
+                layout.size,
+                layout.align_shift,
+            )));
+        }
+    }
     let mut flags = vec![None; f.places.len()];
     for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
         let place = match instruction.kind {
@@ -361,7 +440,15 @@ fn lower_function(
                     &mut b,
                     module,
                     ids[destructor],
-                    &aggregate_variables[p.0],
+                    |b| {
+                        read_fields(
+                            b,
+                            slots[p.0],
+                            &layouts[p.0],
+                            &aggregate_variables[p.0],
+                            &components(f.places[p.0].ty, structs),
+                        )
+                    },
                     if conditional { flags[p.0] } else { None },
                 );
             }
@@ -419,10 +506,13 @@ fn lower_function(
                             })
                             .collect()
                     }
-                    ir::InstructionKind::Move(p) => aggregate_variables[p.0]
-                        .iter()
-                        .map(|v| v.map(|v| b.use_var(v)))
-                        .collect(),
+                    ir::InstructionKind::Move(p) => read_fields(
+                        &mut b,
+                        slots[p.0],
+                        &layouts[p.0],
+                        &aggregate_variables[p.0],
+                        &components(ty, structs),
+                    ),
                     ir::InstructionKind::Construct { fields, .. } => {
                         fields.iter().map(|v| values[v].1).collect()
                     }
@@ -484,9 +574,18 @@ fn lower_function(
             | ir::InstructionKind::Replace { place, value, .. } = instruction.kind
                 && let Some(fields) = aggregates.get(&value)
             {
-                for (var, field) in aggregate_variables[place.0].iter().zip(fields) {
-                    if let (Some(var), Some(field)) = (var, field) {
-                        b.def_var(*var, *field);
+                for (index, field) in fields.iter().enumerate() {
+                    if let Some(field) = field {
+                        if let Some(slot) = slots[place.0] {
+                            b.ins().stack_store(
+                                types::I64,
+                                *field,
+                                slot,
+                                layouts[place.0].offsets[index],
+                            );
+                        } else {
+                            b.def_var(aggregate_variables[place.0][index].unwrap(), *field);
+                        }
                     }
                 }
                 continue;
@@ -507,6 +606,46 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                ir::InstructionKind::Borrow { place, .. } => {
+                    Some(b.ins().stack_addr(types::I64, slots[place.0].unwrap(), 0))
+                }
+                ir::InstructionKind::Reborrow { parent, .. } => {
+                    Some(b.use_var(variables[parent.0].unwrap()))
+                }
+                ir::InstructionKind::ReadRef { reference, field } => {
+                    let pointer = b.use_var(variables[reference.0].unwrap());
+                    let offset = if let Some(field) = field {
+                        let Some(Type::Struct(s)) = f.places[reference.0].ty.referent() else {
+                            unreachable!()
+                        };
+                        struct_layouts[s].offsets[*field]
+                    } else {
+                        0
+                    };
+                    machine_type(ty.unwrap())
+                        .map(|ty| b.ins().load(ty, cl::MemFlagsData::new(), pointer, offset))
+                }
+                ir::InstructionKind::WriteRef {
+                    reference,
+                    field,
+                    value,
+                } => {
+                    let pointer = b.use_var(variables[reference.0].unwrap());
+                    let offset = if let Some(field) = field {
+                        let Some(Type::Struct(s)) = f.places[reference.0].ty.referent() else {
+                            unreachable!()
+                        };
+                        struct_layouts[s].offsets[*field]
+                    } else {
+                        0
+                    };
+                    if let Some(value) = get(*value)?.1 {
+                        b.ins()
+                            .store(cl::MemFlagsData::new(), value, pointer, offset);
+                    }
+                    None
+                }
+                ir::InstructionKind::ProtectRef(_) => None,
                 ir::InstructionKind::Receiver(_)
                 | ir::InstructionKind::Destroy(_)
                 | ir::InstructionKind::Cleanup(_)
@@ -563,17 +702,37 @@ fn lower_function(
                     }
                 },
                 ir::InstructionKind::Load(p) | ir::InstructionKind::Move(p) => {
-                    variables[p.0].map(|v| b.use_var(v))
+                    machine_type(f.places[p.0].ty).map(|ty| {
+                        if let Some(slot) = slots[p.0] {
+                            b.ins().stack_load(types::I64, ty, slot, 0)
+                        } else {
+                            b.use_var(variables[p.0].unwrap())
+                        }
+                    })
                 }
                 ir::InstructionKind::Construct { .. } => unreachable!("aggregate handled above"),
-                ir::InstructionKind::Field { owner, field } => {
-                    aggregate_variables[owner.0][*field].map(|v| b.use_var(v))
-                }
+                ir::InstructionKind::Field { owner, field } => aggregate_variables[owner.0][*field]
+                    .map(|v| {
+                        if let Some(slot) = slots[owner.0] {
+                            b.ins().stack_load(
+                                types::I64,
+                                machine_type(ty.unwrap()).unwrap(),
+                                slot,
+                                layouts[owner.0].offsets[*field],
+                            )
+                        } else {
+                            b.use_var(v)
+                        }
+                    }),
                 ir::InstructionKind::Store { place, value }
                 | ir::InstructionKind::Initialize { place, value }
                 | ir::InstructionKind::Replace { place, value, .. } => {
                     if let Some(var) = variables[place.0] {
-                        b.def_var(var, payload(*value)?);
+                        if let Some(slot) = slots[place.0] {
+                            b.ins().stack_store(types::I64, payload(*value)?, slot, 0);
+                        } else {
+                            b.def_var(var, payload(*value)?);
+                        }
                     }
                     None
                 }

@@ -1,0 +1,18 @@
+fn increment(value: &mut i32) -> unit {
+    *value = *value + 1;
+    return;
+}
+
+fn main() -> i32 {
+    var number: i32 = 10;
+    let parent: &mut i32 = &mut number;
+    let child: &mut i32 = &mut *parent;
+    *child = 20;
+
+    // The child's final use has passed; the parent may be used again.
+    while *parent < 41 {
+        increment(&mut *parent);
+    }
+    *parent = *parent + 1;
+    return number;
+}

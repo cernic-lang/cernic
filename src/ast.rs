@@ -64,6 +64,10 @@ pub enum StatementKind {
         name: Name,
         value: Expr,
     },
+    Write {
+        target: Expr,
+        value: Expr,
+    },
     Call(Expr),
     Drop(Expr),
     Return(Option<Expr>),
@@ -75,6 +79,11 @@ pub struct Expr {
 }
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Borrow {
+        mutable: bool,
+        operand: Box<Expr>,
+    },
+    Deref(Box<Expr>),
     Move(Box<Expr>),
     Construct {
         name: Name,

@@ -1,0 +1,20 @@
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn update(point: &mut Point) -> unit {
+    point.x = 20;
+    point.y = 22;
+    return;
+}
+
+fn sum(point: &Point) -> i32 {
+    return point.x + point.y;
+}
+
+fn main() -> i32 {
+    var point: Point = Point { x: 0, y: 0 };
+    update(&mut point);
+    return sum(&point);
+}

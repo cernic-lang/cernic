@@ -16,6 +16,7 @@ pub mod diagnostics;
 pub mod ir;
 pub mod ir_validation;
 pub mod lexer;
+mod loan_analysis;
 pub mod lowering;
 pub mod parser;
 pub mod semantic;
@@ -31,7 +32,8 @@ pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagno
         )
     })?;
     for function in &raw.functions {
-        binding_analysis::analyze(function, None)?;
+        let facts = binding_analysis::analyze(function, None)?;
+        loan_analysis::analyze(function, &facts)?;
     }
     Ok(checked)
 }

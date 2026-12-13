@@ -13,9 +13,11 @@ This is the single active roadmap. Priorities follow usable implementation capab
 
 **Initialization, structs and ownership transfers — implemented in v0.5.0.** Delayed initialization, nominal primitive-field structs, whole-place moves and static binding-state checks execute through the native backend. Declaration activation and explicit scope exits strengthen cyclic IR validation.
 
-**Deterministic destruction and cleanup — implemented in v0.6.0.** Nominal destructors, restricted receivers, explicit early destruction, ownership transfers, normal-exit cleanup and conditional replacement execute through validated cleanup IR. Native trace tests exercise ordering, loops, returns and abort-only panic. No borrowing, partial destruction or general resource ABI is claimed.
+**Deterministic destruction and cleanup — implemented in v0.6.0.** Nominal destructors, restricted receivers, explicit early destruction, ownership transfers, normal-exit cleanup and conditional replacement execute through validated cleanup IR. Native trace tests exercise ordering, loops, returns and abort-only panic. That milestone did not include borrowing, partial destruction or a general resource ABI.
 
-**Next implementation objective:** static borrowing and loan analysis.
+**Static borrowing and loan analysis - implemented in v0.7.0.** Shared/exclusive references, non-lexical liveness, possible origins across cyclic CFGs, borrowed parameters, primitive struct field mutation and explicit reborrowing execute natively. Independent IR validation checks capabilities, ancestry, lifetime invalidation, cleanup and protected destinations. Address-taken owners use coherent stable storage; no runtime loan bookkeeping is required. Whole-place and conservative parent-transfer restrictions remain explicit.
+
+**Recommended next implementation objective:** a small explicit borrowed-return contract for concrete functions, starting with one declared input origin. This would exercise outgoing dependency validation beyond the current no-escape boundary. Review concrete contracts and examples first; this recommendation does not select general lifetime inference or a new compiler architecture.
 
 These priorities overlap. A simple native path may precede the full memory model; it must clearly reject unsupported features and enforce the contracts of its supported subset. No need to finish all type research, reflection or advanced borrowing before executing a primitive program.
 

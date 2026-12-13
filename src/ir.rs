@@ -94,6 +94,24 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    Borrow {
+        place: PlaceId,
+        mutable: bool,
+    },
+    Reborrow {
+        parent: PlaceId,
+        mutable: bool,
+    },
+    ReadRef {
+        reference: PlaceId,
+        field: Option<usize>,
+    },
+    ProtectRef(PlaceId),
+    WriteRef {
+        reference: PlaceId,
+        field: Option<usize>,
+        value: ValueId,
+    },
     /// Full-expression boundary: no pending owned intermediates may remain.
     EndExpression,
     /// Initialize a restricted lifecycle receiver directly from the native input.
@@ -255,6 +273,23 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::Borrow { place, mutable } => {
+                            format!("borrow{} @{}", if *mutable { "_mut" } else { "" }, place.0)
+                        }
+                        InstructionKind::Reborrow { parent, mutable } => format!(
+                            "reborrow{} @{}",
+                            if *mutable { "_mut" } else { "" },
+                            parent.0
+                        ),
+                        InstructionKind::ReadRef { reference, field } => {
+                            format!("read_ref @{} {field:?}", reference.0)
+                        }
+                        InstructionKind::WriteRef {
+                            reference,
+                            field,
+                            value,
+                        } => format!("write_ref @{} {field:?}, %{}", reference.0, value.0),
+                        InstructionKind::ProtectRef(p) => format!("protect_ref @{}", p.0),
                         InstructionKind::EndExpression => "end_expression".into(),
                         InstructionKind::Receiver(p) => format!("receiver @{}", p.0),
                         InstructionKind::Destroy(p) => format!("destroy @{}", p.0),
