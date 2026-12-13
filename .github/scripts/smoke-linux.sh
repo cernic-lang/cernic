@@ -4,10 +4,10 @@ cargo build --locked
 compiler="$PWD/target/$CI_RUST_TARGET/debug/cernic"
 version=$("$compiler" --version)
 echo "$version"
-test "$version" = 'cernic 0.5.0'
+test "$version" = 'cernic 0.6.0'
 output=$(mktemp -d)
 trap 'rm -rf "$output"' EXIT
-for example in hello maximum factorial gcd initialization ownership; do
+for example in hello maximum factorial gcd initialization ownership destruction cleanup; do
   expected=42
   case "$example" in factorial) expected=120 ;; gcd) expected=21 ;; esac
   "$compiler" build "examples/$example.cernic" -o "$output/$example"

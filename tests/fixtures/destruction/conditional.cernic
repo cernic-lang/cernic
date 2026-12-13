@@ -1,0 +1,16 @@
+struct Resource { id: i32 }
+drop Resource(self) { record(self.id); }
+fn record(id: i32) -> unit { return; }
+
+fn exercise(occupied: bool) -> unit {
+    var resource: Resource;
+    if occupied { resource = Resource { id: 1 }; }
+    resource = Resource { id: 2 };
+    return;
+}
+
+fn main() -> unit {
+    exercise(true);
+    exercise(false);
+    return;
+}

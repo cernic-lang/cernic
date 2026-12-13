@@ -2,6 +2,16 @@
 pub mod ast;
 pub mod backend;
 mod binding_analysis;
+mod cleanup;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    any(
+        all(target_os = "windows", target_env = "msvc"),
+        all(target_os = "linux", target_env = "gnu")
+    )
+))]
+mod destruction_tests;
 pub mod diagnostics;
 pub mod ir;
 pub mod ir_validation;
@@ -21,7 +31,7 @@ pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagno
         )
     })?;
     for function in &raw.functions {
-        binding_analysis::analyze(function)?;
+        binding_analysis::analyze(function, None)?;
     }
     Ok(checked)
 }

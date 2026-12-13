@@ -34,6 +34,7 @@ pub struct Function {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaceKind {
+    Receiver,
     Parameter(usize),
     Local,
     Internal,
@@ -93,10 +94,34 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    /// Full-expression boundary: no pending owned intermediates may remain.
+    EndExpression,
+    /// Initialize a restricted lifecycle receiver directly from the native input.
+    Receiver(PlaceId),
+    /// End a whole value lifetime; no storage release or receiver ownership transfer.
+    Destroy(PlaceId),
+    /// Automatic destruction at the immediately following lexical exit/return.
+    Cleanup(PlaceId),
+    /// Test this place's own cleanup flag, destroy only when occupied, clear it.
+    CleanupIf(PlaceId),
+    /// Install into a vacant place (including after move/destruction).
+    Initialize {
+        place: PlaceId,
+        value: ValueId,
+    },
+    /// Atomic exclusive replacement: value is already complete; destroy the old
+    /// owner (conditionally if requested), install value, discharge protection.
+    Replace {
+        place: PlaceId,
+        value: ValueId,
+        conditional: bool,
+    },
+    #[cfg(test)]
+    Trace(ValueId),
     /// Incoming ABI-independent argument value, available only at entry.
     Parameter(usize),
     /// Begin a fresh lexical scope instance; reset its places and descendants.
-    /// Static analysis only, with no runtime storage or cleanup operation.
+    /// Reset associated conditional cleanup state as well as static facts.
     EnterScope(usize),
     ExitScope(usize),
     Declare(PlaceId),
@@ -115,8 +140,8 @@ pub enum InstructionKind {
     Protect(PlaceId),
     Const(Constant),
     Load(PlaceId),
-    /// Install a value. Binding analysis distinguishes initialization/replacement
-    /// from incoming states; this operation does not yet specify resource cleanup.
+    /// Pre-cleanup value installation, also retained for trivial types. Validated
+    /// IR requires Initialize/Replace for owners with custom destruction.
     Store {
         place: PlaceId,
         value: ValueId,
@@ -187,6 +212,9 @@ impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (id, structure) in self.structs.iter().enumerate() {
             writeln!(f, "struct #{id} {} {{", structure.name)?;
+            if let Some(destructor) = structure.destructor {
+                writeln!(f, "    destructor fn #{destructor}")?;
+            }
             for (field, (name, ty)) in structure.fields.iter().enumerate() {
                 writeln!(f, "    field #{field} {name}: {ty}")?;
             }
@@ -227,6 +255,28 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::EndExpression => "end_expression".into(),
+                        InstructionKind::Receiver(p) => format!("receiver @{}", p.0),
+                        InstructionKind::Destroy(p) => format!("destroy @{}", p.0),
+                        InstructionKind::Cleanup(p) => format!("cleanup @{}", p.0),
+                        InstructionKind::CleanupIf(p) => {
+                            format!("cleanup_if flag(@{}) @{}", p.0, p.0)
+                        }
+                        InstructionKind::Replace {
+                            place,
+                            value,
+                            conditional,
+                        } => format!(
+                            "replace{} @{}, %{}",
+                            if *conditional { "_if_occupied" } else { "" },
+                            place.0,
+                            value.0
+                        ),
+                        InstructionKind::Initialize { place, value } => {
+                            format!("initialize @{}, %{}", place.0, value.0)
+                        }
+                        #[cfg(test)]
+                        InstructionKind::Trace(v) => format!("test_trace %{}", v.0),
                         InstructionKind::Construct { nominal, fields } => {
                             format!("construct struct#{nominal} {fields:?}")
                         }

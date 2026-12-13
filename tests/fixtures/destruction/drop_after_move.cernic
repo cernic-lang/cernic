@@ -1,0 +1,8 @@
+struct Resource { id: i32 }
+drop Resource(self) {}
+fn main() -> unit {
+    let original: Resource = Resource { id: 1 };
+    let destination: Resource = move original;
+    drop original;
+    return;
+}

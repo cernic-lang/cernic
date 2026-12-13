@@ -100,6 +100,7 @@ pub struct FunctionSemantics {
 }
 #[derive(Debug, Clone)]
 pub struct StructType {
+    pub destructor: Option<usize>,
     pub name: String,
     pub fields: Vec<(String, Type)>,
 }
@@ -165,13 +166,25 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             fields.push((field.name.text.clone(), ty));
         }
         structs.push(StructType {
+            destructor: None,
             name: declaration.name.text.clone(),
             fields,
         });
     }
     let mut names = HashMap::new();
     let mut signatures = Vec::new();
-    for function in &syntax.functions {
+    for (id, function) in syntax.functions.iter().enumerate() {
+        if let Some(target) = &function.destructor {
+            let Type::Struct(s) = type_name(target, &structs)? else {
+                return Err(error(
+                    target.span,
+                    "destructor requires a nominal struct type",
+                ));
+            };
+            if structs[s].destructor.replace(id).is_some() {
+                return Err(error(target.span, "duplicate destructor declaration"));
+            }
+        }
         if names
             .insert(function.name.text.clone(), signatures.len())
             .is_some()
@@ -195,6 +208,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     let mut functions = Vec::new();
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
+            receiver: function.destructor.is_some(),
             signatures: &signatures,
             structs: &structs,
             names: &names,
@@ -212,7 +226,9 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         for (parameter, ty) in function.parameters.iter().zip(&signature.parameters) {
             checker.declare(&parameter.name, *ty, false)?;
         }
-        if checker.statements(&function.body, signature.result)?.normal {
+        if checker.statements(&function.body, signature.result)?.normal
+            && function.destructor.is_none()
+        {
             return Err(error(
                 function.name.span,
                 "function is missing an explicit return statement on a reachable exit",
@@ -253,6 +269,7 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    receiver: bool,
     structs: &'a [StructType],
     signatures: &'a [Signature],
     names: &'a HashMap<String, usize>,
@@ -362,6 +379,7 @@ impl Checker<'_> {
             }
             StatementKind::Assign { name, value } => {
                 let id = self.local(name)?;
+                self.owned_place(id, name.span)?;
                 let local = &self.info.locals[id];
                 let ty = local.ty;
                 self.info.uses.push(ResolvedUse {
@@ -372,6 +390,16 @@ impl Checker<'_> {
             }
             StatementKind::Call(expr) => {
                 self.expression(expr, None)?;
+            }
+            StatementKind::Drop(expr) => {
+                let name = place_name(expr)
+                    .ok_or_else(|| error(expr.span, "drop requires a whole local or parameter"))?;
+                let id = self.local(name)?;
+                self.owned_place(id, expr.span)?;
+                self.info.uses.push(ResolvedUse {
+                    span: expr.span,
+                    target: Resolution::Local(id),
+                });
             }
             StatementKind::Return(value) => {
                 if let Some(value) = value {
@@ -400,6 +428,16 @@ impl Checker<'_> {
             Err(error(
                 name.span,
                 format!("duplicate declaration '{}'", name.text),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn owned_place(&self, id: usize, span: Span) -> Result<(), Diagnostic> {
+        if self.receiver && id == 0 {
+            Err(error(
+                span,
+                "destructor receiver is not a transferable owned place",
             ))
         } else {
             Ok(())
@@ -535,6 +573,7 @@ impl Checker<'_> {
                     )
                 })?;
                 let local = self.local(name)?;
+                self.owned_place(local, operand.span)?;
                 self.info.uses.push(ResolvedUse {
                     span: operand.span,
                     target: Resolution::Local(local),

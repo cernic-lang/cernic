@@ -11,7 +11,8 @@ A frontend slice should document exactly what it parses and diagnose unsupported
 The initial frontend accepts the following provisional grammar. This is an implementation subset, not a replacement for the accepted semantic contracts or the full future grammar.
 
 ```text
-file       = (function | struct_declaration)* EOF
+file       = (function | struct_declaration | destructor)* EOF
+destructor = "drop" struct_name "(" name ")" block
 struct_declaration = "struct" name "{" field ("," field)* [","] "}"
 field      = name ":" primitive_type
 function   = "fn" name "(" [parameter ("," parameter)*] ")" "->" type
@@ -22,6 +23,7 @@ type       = primitive_type | struct_name
 statement  = ("let" | "var") name ":" type ["=" expression] ";"
            | name "=" expression ";"
            | call ";"
+           | "drop" expression ";"
            | "return" [expression] ";"
            | block | if_statement | while_statement | loop_statement
            | "break" ";" | "continue" ";"
@@ -67,6 +69,16 @@ Top-level `struct Name { field: primitive_type, ... }` declares a nominal non-Co
 `move place` has unary precedence (like `!`) and requires a whole local or parameter, optionally parenthesized. It invalidates the source immediately, even for Copy primitives, and permits immutable owners. Existing non-Copy places require explicit movement; new construction and owned call results transfer directly. Function parameters own transferred arguments, and returning an existing non-Copy owner requires `move`. Arguments evaluate left to right, so a later argument cannot use an earlier moved owner. A whole assignment destination is protected throughout RHS evaluation: both `p = move p` and `p = transform(move p)` are rejected by resolved identity. Copy self-assignment remains valid.
 
 Unreachable source still receives parsing, type, name and structural checks, including Copy eligibility and move operand restrictions. CFG-dependent initialization, move-state and repeated-initialization diagnostics apply only to reachable operations; unreachable operations cannot affect reachable facts. No constant-condition refinement is performed.
+
+## Destruction subset
+
+`drop Resource(self) { ... }` associates one destructor with a nominal primitive-field struct. It may precede or follow the struct. Unknown/primitive targets and duplicate associations are errors. The receiver name is a local name, not special expression syntax. Destructor bodies complete as unit, either by reaching the closing brace or by an explicit unit return. Ordinary functions still require explicit returns.
+
+The receiver has restricted lifecycle access, not owned-parameter semantics: primitive fields may be read and passed to ordinary functions. The complete receiver cannot be copied, moved, returned, passed as an owned argument, assigned or explicitly destroyed. Field moves, field assignment, references and addresses remain unsupported. Ordinary local owners, calls, branches and loops inside destructors follow the usual rules, including cleanup; the receiver is never automatically destroyed again.
+
+`drop place;` accepts a definitely initialized whole local or parameter of any supported type, with optional parentheses. It ends the value lifetime, including for primitives and structs without custom destructors, while preserving binding initialization history. It permits immutable owners; only mutable bindings can subsequently reinitialize. Vacant, moved-from, already destroyed, protected and receiver operands are rejected. Fields and arbitrary temporary expressions are not eligible operands. Destruction during an assignment RHS cannot currently be expressed directly because `drop` is a statement and references are unsupported; the IR independently rejects destruction of protected destinations.
+
+Remaining custom-destructor owners are cleaned at normal scope exits; [execution](execution.md#cleanup-and-destruction) defines ordering, conditional cleanup, replacement and abort behavior. A discarded owned call result is destroyed at its expression-statement boundary. Test recording is not a production source facility: the native test harness instruments an ordinary helper only in test builds.
 
 ## Ergonomic questions retained from practical programs
 
