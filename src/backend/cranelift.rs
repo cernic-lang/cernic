@@ -230,6 +230,32 @@ pub fn object(
         .map_err(|e| format!("object emission failed: {e}"))
 }
 
+// A conditional effect refers to exactly one place's cleanup state. No raw
+// flag identity or arbitrary flag mutation is exposed by the IR.
+fn destroy_place(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    destructor: FuncId,
+    fields: &[Option<cranelift_frontend::Variable>],
+    flag: Option<cranelift_frontend::Variable>,
+) {
+    let continuation = flag.map(|flag| {
+        let occupied = b.use_var(flag);
+        let destroy = b.create_block();
+        let next = b.create_block();
+        b.ins().brif(occupied, destroy, &[], next, &[]);
+        b.switch_to_block(destroy);
+        next
+    });
+    let args: Vec<_> = fields.iter().flatten().map(|v| b.use_var(*v)).collect();
+    let callee = module.declare_func_in_func(destructor, b.func);
+    b.ins().call(callee, &args);
+    if let Some(next) = continuation {
+        b.ins().jump(next, &[]);
+        b.switch_to_block(next);
+    }
+}
+
 fn lower_function(
     module: &mut ObjectModule,
     runtime: &Runtime,
@@ -278,13 +304,102 @@ fn lower_function(
             }
         })
         .collect();
+    let mut flags = vec![None; f.places.len()];
+    for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
+        let place = match instruction.kind {
+            ir::InstructionKind::CleanupIf(p)
+            | ir::InstructionKind::Replace {
+                place: p,
+                conditional: true,
+                ..
+            } => Some(p),
+            _ => None,
+        };
+        if let Some(p) = place
+            && flags[p.0].is_none()
+        {
+            flags[p.0] = Some(b.declare_var(types::I8));
+        }
+    }
     // Entry must be first in machine layout, even for a raw IR with another ID.
     let order = std::iter::once(f.entry.0).chain((0..f.blocks.len()).filter(|i| *i != f.entry.0));
     for index in order {
         b.switch_to_block(blocks[index]);
+        if index == f.entry.0 {
+            for flag in flags.iter().flatten() {
+                let absent = b.ins().iconst(types::I8, 0);
+                b.def_var(*flag, absent);
+            }
+        }
         let mut values: HashMap<ir::ValueId, (Type, Option<cl::Value>)> = HashMap::new();
         let mut aggregates: HashMap<ir::ValueId, Vec<Option<cl::Value>>> = HashMap::new();
         for instruction in &f.blocks[index].instructions {
+            if let ir::InstructionKind::Receiver(p) = instruction.kind {
+                for (offset, var) in
+                    (parameters[0]..).zip(aggregate_variables[p.0].iter().flatten())
+                {
+                    let value = b.block_params(blocks[f.entry.0])[offset];
+                    b.def_var(*var, value);
+                }
+                continue;
+            }
+            let destruction = match instruction.kind {
+                ir::InstructionKind::Destroy(p) | ir::InstructionKind::Cleanup(p) => {
+                    Some((p, false))
+                }
+                ir::InstructionKind::CleanupIf(p) => Some((p, true)),
+                ir::InstructionKind::Replace {
+                    place, conditional, ..
+                } => Some((place, conditional)),
+                _ => None,
+            };
+            if let Some((p, conditional)) = destruction
+                && let Type::Struct(s) = f.places[p.0].ty
+                && let Some(destructor) = structs[s].destructor
+            {
+                destroy_place(
+                    &mut b,
+                    module,
+                    ids[destructor],
+                    &aggregate_variables[p.0],
+                    if conditional { flags[p.0] } else { None },
+                );
+            }
+            let flag_update = match instruction.kind {
+                ir::InstructionKind::Store { place, .. }
+                | ir::InstructionKind::Initialize { place, .. }
+                | ir::InstructionKind::Replace { place, .. } => Some((place, true)),
+                ir::InstructionKind::Move(p)
+                | ir::InstructionKind::Destroy(p)
+                | ir::InstructionKind::Cleanup(p)
+                | ir::InstructionKind::CleanupIf(p)
+                | ir::InstructionKind::Declare(p) => Some((p, false)),
+                _ => None,
+            };
+            if let Some((p, live)) = flag_update
+                && let Some(flag) = flags[p.0]
+            {
+                let value = b.ins().iconst(types::I8, i64::from(live));
+                b.def_var(flag, value);
+            }
+            if let ir::InstructionKind::EnterScope(scope) = instruction.kind {
+                for (p, flag) in f.places.iter().zip(&flags) {
+                    if p.scope == scope
+                        && let Some(flag) = flag
+                    {
+                        let absent = b.ins().iconst(types::I8, 0);
+                        b.def_var(*flag, absent);
+                    }
+                }
+            }
+            if matches!(
+                instruction.kind,
+                ir::InstructionKind::Destroy(_)
+                    | ir::InstructionKind::Cleanup(_)
+                    | ir::InstructionKind::CleanupIf(_)
+            ) {
+                continue;
+            }
             let aggregate_type = instruction
                 .result
                 .map(|v| v.ty)
@@ -364,7 +479,9 @@ fn lower_function(
                 aggregates.insert(instruction.result.unwrap().id, fields);
                 continue;
             }
-            if let ir::InstructionKind::Store { place, value } = instruction.kind
+            if let ir::InstructionKind::Store { place, value }
+            | ir::InstructionKind::Initialize { place, value }
+            | ir::InstructionKind::Replace { place, value, .. } = instruction.kind
                 && let Some(fields) = aggregates.get(&value)
             {
                 for (var, field) in aggregate_variables[place.0].iter().zip(fields) {
@@ -390,9 +507,44 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                ir::InstructionKind::Receiver(_)
+                | ir::InstructionKind::Destroy(_)
+                | ir::InstructionKind::Cleanup(_)
+                | ir::InstructionKind::CleanupIf(_) => unreachable!("handled above"),
+                #[cfg(test)]
+                ir::InstructionKind::Trace(v) => {
+                    // Eight hexadecimal ASCII bytes per executed test helper call.
+                    // This variant and lowering do not exist in production builds.
+                    let slot = b.create_sized_stack_slot(cl::StackSlotData::new(
+                        cl::StackSlotKind::ExplicitSlot,
+                        8,
+                        2,
+                    ));
+                    let ptr_ty = module.target_config().pointer_type();
+                    let event = payload(*v)?;
+                    for digit in 0..8 {
+                        let shifted = b.ins().ushr_imm_u(event, (7 - digit) * 4);
+                        let nibble = b.ins().band_imm_u(shifted, 15);
+                        let letter = b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, nibble, 9);
+                        let number = b.ins().iadd_imm_u(nibble, 48);
+                        let alpha = b.ins().iadd_imm_u(nibble, 87);
+                        let ascii = b.ins().select(letter, alpha, number);
+                        let byte = b.ins().ireduce(types::I8, ascii);
+                        b.ins().stack_store(ptr_ty, byte, slot, digit as i32);
+                    }
+                    let pointer = b.ins().stack_addr(ptr_ty, slot, 0);
+                    let fd = b.ins().iconst(types::I32, 1);
+                    let len = b
+                        .ins()
+                        .iconst(if cfg!(windows) { types::I32 } else { ptr_ty }, 8);
+                    let write = module.declare_func_in_func(runtime.write, b.func);
+                    b.ins().call(write, &[fd, pointer, len]);
+                    None
+                }
                 // Validation resets initialization facts; the next stores define
                 // fresh SSA values without allocating new runtime identities.
-                ir::InstructionKind::EnterScope(_)
+                ir::InstructionKind::EndExpression
+                | ir::InstructionKind::EnterScope(_)
                 | ir::InstructionKind::ExitScope(_)
                 | ir::InstructionKind::Declare(_)
                 | ir::InstructionKind::Protect(_) => None,
@@ -417,7 +569,9 @@ fn lower_function(
                 ir::InstructionKind::Field { owner, field } => {
                     aggregate_variables[owner.0][*field].map(|v| b.use_var(v))
                 }
-                ir::InstructionKind::Store { place, value } => {
+                ir::InstructionKind::Store { place, value }
+                | ir::InstructionKind::Initialize { place, value }
+                | ir::InstructionKind::Replace { place, value, .. } => {
                     if let Some(var) = variables[place.0] {
                         b.def_var(var, payload(*value)?);
                     }

@@ -443,14 +443,52 @@ fn cyclic_joins_zero_iteration_and_unreachable_predecessors() {
     let mut p = diamond();
     p.functions[0].blocks[2].instructions.clear();
     p.functions[0].blocks[1].terminator = term(TerminatorKind::Jump(BlockId(0)));
+    // Keep bb0 as the repeatable loop header, with a separate ABI entry.
+    p.functions[0].entry = BlockId(4);
+    p.functions[0].blocks.push(BasicBlock {
+        instructions: vec![],
+        terminator: term(TerminatorKind::Jump(BlockId(0))),
+    });
     // The zero-iteration path bb0 -> bb2 -> bb3 has no initialization.
     rejects(&p, "uninitialized place");
-    // Entry must stay anchored even when it has a back edge.
+    // The loop header remains anchored by its first incoming path.
     p.functions[0].blocks[0].instructions.insert(
         0,
         instruction(8, Type::I32, InstructionKind::Load(PlaceId(0))),
     );
     rejects(&p, "uninitialized place");
+}
+
+#[test]
+fn unreachable_branch_arms_cannot_target_any_entry_identity() {
+    for entry in [0, 1] {
+        for entry_in_then_arm in [false, true] {
+            let mut p = base();
+            let f = &mut p.functions[0];
+            let entry_block = f.blocks[0].clone();
+            f.blocks = vec![entry_block.clone(), entry_block.clone(), entry_block];
+            f.entry = BlockId(entry);
+            // Even an unreachable predecessor is structurally forbidden, and
+            // the entry need not be bb0. Exercise both conditional successors.
+            f.blocks[1 - entry] = BasicBlock {
+                instructions: vec![instruction(
+                    1,
+                    Type::Bool,
+                    InstructionKind::Const(Constant::Boolean(true)),
+                )],
+                terminator: term(TerminatorKind::Branch {
+                    condition: ValueId(1),
+                    then_block: BlockId(if entry_in_then_arm { entry } else { 2 }),
+                    else_block: BlockId(if entry_in_then_arm { 2 } else { entry }),
+                }),
+            };
+            f.blocks[2] = BasicBlock {
+                instructions: vec![constant(2, 42)],
+                terminator: term(TerminatorKind::Return(Some(ValueId(2)))),
+            };
+            rejects(&p, "entry block cannot have CFG predecessors");
+        }
+    }
 }
 
 fn protection_diamond() -> Program {

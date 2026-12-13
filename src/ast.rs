@@ -17,6 +17,7 @@ pub struct Struct {
 }
 #[derive(Debug, Clone)]
 pub struct Function {
+    pub destructor: Option<Name>,
     pub name: Name,
     pub parameters: Vec<Parameter>,
     pub result: Name,
@@ -64,6 +65,7 @@ pub enum StatementKind {
         value: Expr,
     },
     Call(Expr),
+    Drop(Expr),
     Return(Option<Expr>),
 }
 #[derive(Debug, Clone)]

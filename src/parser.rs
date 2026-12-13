@@ -87,6 +87,30 @@ impl Parser<'_> {
                 }
                 self.expect(Kind::RBrace)?;
                 structs.push(Struct { name, fields });
+            } else if self.at(Kind::Drop) {
+                let start = self.take().span;
+                let target = self.name()?;
+                self.expect(Kind::LParen)?;
+                let receiver = self.name()?;
+                self.expect(Kind::RParen)?;
+                let body = self.block()?;
+                functions.push(Function {
+                    destructor: Some(target.clone()),
+                    name: Name {
+                        text: format!("$drop_{}", target.text),
+                        span: target.span,
+                    },
+                    parameters: vec![Parameter {
+                        name: receiver,
+                        ty: target,
+                    }],
+                    result: Name {
+                        text: "unit".into(),
+                        span: start,
+                    },
+                    span: start.through(body.span),
+                    body: body.statements,
+                });
             } else {
                 functions.push(self.function()?);
             }
@@ -122,6 +146,7 @@ impl Parser<'_> {
         }
         let end = self.take().span;
         Ok(Function {
+            destructor: None,
             name,
             parameters,
             result,
@@ -216,6 +241,8 @@ impl Parser<'_> {
                 ty,
                 value,
             }
+        } else if self.eat(Kind::Drop) {
+            StatementKind::Drop(self.expression(0)?)
         } else if self.eat(Kind::Break) {
             StatementKind::Break
         } else if self.eat(Kind::Continue) {

@@ -1,0 +1,22 @@
+struct Resource { id: i32 }
+
+drop Resource(self) {
+    let id: i32 = self.id;
+}
+
+fn make(id: i32) -> Resource {
+    let temporary: Resource = Resource { id: 1 };
+    return Resource { id: id };
+}
+
+fn main() -> i32 {
+    let result: Resource = make(42);
+    var i: i32 = 0;
+    while i < 3 {
+        let iteration: Resource;
+        if i != 1 { iteration = Resource { id: i }; }
+        i = i + 1;
+        continue;
+    }
+    return result.id;
+}

@@ -4,20 +4,43 @@ use crate::{
     ir::*,
     source::Span,
 };
-const INACTIVE: u8 = 1;
+pub(crate) const INACTIVE: u8 = 1;
 const VACANT: u8 = 2;
-const INITIALIZED: u8 = 4;
+pub(crate) const INITIALIZED: u8 = 4;
 const MOVED: u8 = 8;
 // Independent may facts for protection: joins retain both alternatives.
 // Definitely protected means PROTECTED present and UNPROTECTED absent.
 const PROTECTED: u8 = 16;
 const UNPROTECTED: u8 = 32;
-const PROTECTION: u8 = PROTECTED | UNPROTECTED;
+pub(crate) const PROTECTION: u8 = PROTECTED | UNPROTECTED;
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
 
-pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
+pub(crate) struct Analysis {
+    pub inputs: Vec<Vec<u8>>,
+    pub reachable: Vec<bool>,
+}
+pub(crate) fn needs_drop(
+    ty: crate::semantic::Type,
+    structs: &[crate::semantic::StructType],
+) -> bool {
+    matches!(ty, crate::semantic::Type::Struct(s) if structs[s].destructor.is_some())
+}
+/// Places retain lexical declaration identities; parameter order is explicit in
+/// their kind and does not depend on the physical order of place storage.
+pub(crate) fn cleanup_order(f: &Function, id: usize) -> (u8, usize) {
+    match f.places[id].kind {
+        PlaceKind::Parameter(index) => (0, index),
+        PlaceKind::Receiver => (0, 0),
+        PlaceKind::Local => (1, id),
+        PlaceKind::Internal => (2, id),
+    }
+}
+pub(crate) fn analyze(
+    f: &Function,
+    cleanup: Option<&[crate::semantic::StructType]>,
+) -> Result<Analysis, Diagnostic> {
     // Scope stacks must agree exactly across every reachable CFG edge. Unlike
     // initialization facts, this is a structural invariant, not a lattice join.
     let mut scopes = vec![None; f.blocks.len()];
@@ -43,10 +66,16 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
             }
             let place = match i.kind {
                 InstructionKind::Declare(p)
+                | InstructionKind::Receiver(p)
+                | InstructionKind::Destroy(p)
+                | InstructionKind::Cleanup(p)
+                | InstructionKind::CleanupIf(p)
                 | InstructionKind::Move(p)
                 | InstructionKind::Protect(p)
                 | InstructionKind::Field { owner: p, .. }
                 | InstructionKind::Load(p)
+                | InstructionKind::Replace { place: p, .. }
+                | InstructionKind::Initialize { place: p, .. }
                 | InstructionKind::Store { place: p, .. } => Some(p),
                 _ => None,
             };
@@ -127,7 +156,18 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
             continue;
         }
         let mut state = inputs[b].clone();
-        for i in &block.instructions {
+        for (index, i) in block.instructions.iter().enumerate() {
+            if let InstructionKind::Receiver(p) = i.kind
+                && state[p.0] & !PROTECTION != VACANT
+            {
+                return Err(error(
+                    i.span,
+                    "receiver initialization must occur exactly once",
+                ));
+            }
+            if let Some(structs) = cleanup {
+                validate_cleanup(f, structs, block, index, &state)?;
+            }
             if matches!(i.kind, InstructionKind::ExitScope(_))
                 && state.iter().any(|s| s & PROTECTED != 0)
             {
@@ -136,7 +176,9 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
                     "outstanding destination protection at scope exit",
                 ));
             }
-            if let InstructionKind::Store { place, .. } = i.kind
+            if let InstructionKind::Store { place, .. }
+            | InstructionKind::Initialize { place, .. }
+            | InstructionKind::Replace { place, .. } = i.kind
                 && state[place.0] & PROTECTED != 0
                 && state[place.0] & UNPROTECTED != 0
             {
@@ -147,6 +189,9 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
             }
             if let InstructionKind::Protect(p) = i.kind {
                 match f.places[p.0].kind {
+                    PlaceKind::Receiver => {
+                        return Err(error(i.span, "cannot replace destructor receiver"));
+                    }
                     PlaceKind::Local => {}
                     PlaceKind::Parameter(_) => {
                         return Err(error(
@@ -168,19 +213,35 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
                     return Err(error(i.span, "assignment destination already protected"));
                 }
             }
-            if let InstructionKind::Move(p) = i.kind
+            if let InstructionKind::Move(p)
+            | InstructionKind::Destroy(p)
+            | InstructionKind::Cleanup(p)
+            | InstructionKind::CleanupIf(p) = i.kind
                 && state[p.0] & PROTECTED != 0
             {
                 return Err(error(
                     i.span,
-                    "cannot move protected assignment destination",
+                    if matches!(i.kind, InstructionKind::Move(_)) {
+                        "cannot move protected assignment destination"
+                    } else {
+                        "cannot destroy protected assignment destination"
+                    },
                 ));
+            }
+            if let InstructionKind::CleanupIf(_) = i.kind {
+                transfer(f, i, &mut state);
+                continue;
             }
             let (p, read, declare) = match i.kind {
                 InstructionKind::Load(p)
+                | InstructionKind::Destroy(p)
+                | InstructionKind::Cleanup(p)
+                | InstructionKind::CleanupIf(p)
                 | InstructionKind::Move(p)
                 | InstructionKind::Field { owner: p, .. } => (p, true, false),
-                InstructionKind::Store { place, .. } => (place, false, false),
+                InstructionKind::Store { place, .. }
+                | InstructionKind::Initialize { place, .. }
+                | InstructionKind::Replace { place, .. } => (place, false, false),
                 InstructionKind::Declare(p) => (p, false, true),
                 _ => {
                     transfer(f, i, &mut state);
@@ -201,7 +262,7 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
                 return Err(error(
                     i.span,
                     if state[p.0] & MOVED != 0 {
-                        format!("read of possibly moved-from binding '{name}'")
+                        format!("read of possibly moved-from or destroyed binding '{name}'")
                     } else {
                         format!("read of uninitialized place '{name}'")
                     },
@@ -224,6 +285,17 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
             transfer(f, i, &mut state);
         }
         let term = block.terminator.as_ref().unwrap();
+        if let Some(structs) = cleanup
+            && matches!(term.kind, TerminatorKind::Return(_))
+            && f.places.iter().zip(&state).any(|(p, s)| {
+                p.kind != PlaceKind::Receiver && needs_drop(p.ty, structs) && s & INITIALIZED != 0
+            })
+        {
+            return Err(error(
+                term.span,
+                "outstanding destruction obligation at function return",
+            ));
+        }
         if matches!(term.kind, TerminatorKind::Return(_))
             && state.iter().any(|s| s & PROTECTED != 0)
         {
@@ -233,14 +305,28 @@ pub(crate) fn analyze(f: &Function) -> Result<(), Diagnostic> {
             ));
         }
     }
-    Ok(())
+    Ok(Analysis {
+        inputs,
+        reachable: visited,
+    })
 }
-fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
+pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
     match i.kind {
         InstructionKind::Declare(p) => state[p.0] = VACANT | UNPROTECTED,
         InstructionKind::Protect(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | PROTECTED,
         InstructionKind::Move(p) => state[p.0] = MOVED | (state[p.0] & PROTECTION),
-        InstructionKind::Store { place, .. } => state[place.0] = INITIALIZED | UNPROTECTED,
+        InstructionKind::Destroy(p) | InstructionKind::Cleanup(p) => {
+            state[p.0] = MOVED | (state[p.0] & PROTECTION)
+        }
+        InstructionKind::CleanupIf(p) => {
+            if state[p.0] & INITIALIZED != 0 {
+                state[p.0] = (state[p.0] & !INITIALIZED) | MOVED;
+            }
+        }
+        InstructionKind::Receiver(p) => state[p.0] = INITIALIZED | UNPROTECTED,
+        InstructionKind::Store { place, .. }
+        | InstructionKind::Initialize { place, .. }
+        | InstructionKind::Replace { place, .. } => state[place.0] = INITIALIZED | UNPROTECTED,
         InstructionKind::EnterScope(s) | InstructionKind::ExitScope(s) => {
             for (p, value) in f.places.iter().zip(state) {
                 let mut ancestor = Some(p.scope);
@@ -262,4 +348,122 @@ fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
         }
         _ => {}
     }
+}
+
+fn validate_cleanup(
+    f: &Function,
+    structs: &[crate::semantic::StructType],
+    block: &BasicBlock,
+    index: usize,
+    state: &[u8],
+) -> Result<(), Diagnostic> {
+    let i = &block.instructions[index];
+    match i.kind {
+        InstructionKind::EndExpression => {
+            if f.places.iter().zip(state).any(|(p, s)| {
+                p.kind == PlaceKind::Internal && needs_drop(p.ty, structs) && s & INITIALIZED != 0
+            }) {
+                return Err(error(
+                    i.span,
+                    "outstanding temporary owner at full-expression boundary",
+                ));
+            }
+        }
+        InstructionKind::Store { place, .. } if needs_drop(f.places[place.0].ty, structs) => {
+            return Err(error(
+                i.span,
+                "generic store cannot install a destructible owner",
+            ));
+        }
+        InstructionKind::Initialize { place, .. } if state[place.0] & INITIALIZED != 0 => {
+            return Err(error(i.span, "initialization would overwrite a live owner"));
+        }
+        InstructionKind::Replace {
+            place, conditional, ..
+        } => {
+            if !needs_drop(f.places[place.0].ty, structs) || state[place.0] & INITIALIZED == 0 {
+                return Err(error(
+                    i.span,
+                    "replacement requires an outstanding destruction obligation",
+                ));
+            }
+            if (state[place.0] & !PROTECTION != INITIALIZED) != conditional {
+                return Err(error(
+                    i.span,
+                    "replacement occupancy mode disagrees with incoming paths",
+                ));
+            }
+            if state[place.0] & PROTECTION != PROTECTED {
+                return Err(error(
+                    i.span,
+                    "replacement requires definite destination protection",
+                ));
+            }
+        }
+        InstructionKind::Cleanup(p) | InstructionKind::CleanupIf(p) => {
+            if !needs_drop(f.places[p.0].ty, structs) || f.places[p.0].kind == PlaceKind::Receiver {
+                return Err(error(i.span, "invalid automatic cleanup owner"));
+            }
+            if matches!(i.kind, InstructionKind::CleanupIf(_))
+                && (state[p.0] & INITIALIZED == 0
+                    || state[p.0] & !PROTECTION == INITIALIZED
+                    || state[p.0] & INACTIVE != 0)
+            {
+                return Err(error(
+                    i.span,
+                    "conditional cleanup requires mixed active occupancy",
+                ));
+            }
+            let suffix = &block.instructions[index + 1..];
+            let next = suffix.iter().find(|i| {
+                !matches!(
+                    i.kind,
+                    InstructionKind::Cleanup(_) | InstructionKind::CleanupIf(_)
+                )
+            });
+            let exit = match next {
+                Some(Instruction {
+                    kind: InstructionKind::ExitScope(s),
+                    ..
+                }) => *s,
+                None if matches!(
+                    block.terminator.as_ref().unwrap().kind,
+                    TerminatorKind::Return(_)
+                ) =>
+                {
+                    0
+                }
+                _ => {
+                    return Err(error(
+                        i.span,
+                        "automatic cleanup must immediately precede scope exit or return",
+                    ));
+                }
+            };
+            if f.places[p.0].scope != exit {
+                return Err(error(i.span, "cleanup of a scope that remains active"));
+            }
+            if f.places.iter().enumerate().any(|(id, place)| {
+                place.scope == exit
+                    && cleanup_order(f, id) > cleanup_order(f, p.0)
+                    && place.kind != PlaceKind::Receiver
+                    && needs_drop(place.ty, structs)
+                    && state[id] & INITIALIZED != 0
+            }) {
+                return Err(error(i.span, "cleanup violates reverse declaration order"));
+            }
+        }
+        InstructionKind::ExitScope(scope)
+            if f.places.iter().zip(state).any(|(p, s)| {
+                p.scope == scope && needs_drop(p.ty, structs) && s & INITIALIZED != 0
+            }) =>
+        {
+            return Err(error(
+                i.span,
+                "outstanding destruction obligation at scope exit",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }

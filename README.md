@@ -26,7 +26,7 @@ These subject documents are the authoritative homes of the consolidated accepted
 
 ## Existing implementation
 
-The root Cargo package (v0.5.0) contains the reusable compiler library and the `cernic` executable. Cernic's own implementation forbids unsafe Rust. The native backend uses Cranelift 0.137.1 and, on Windows MSVC, `find-msvc-tools` for toolchain discovery:
+The root Cargo package (v0.6.0) contains the reusable compiler library and the `cernic` executable. Cernic's own implementation forbids unsafe Rust. The native backend uses Cranelift 0.137.1 and, on Windows MSVC, `find-msvc-tools` for toolchain discovery:
 
 ```text
 cargo build
@@ -39,6 +39,8 @@ cargo run -- check examples/factorial.cernic
 cargo run -- ir examples/gcd.cernic
 cargo run -- check examples/initialization.cernic
 cargo run -- ir examples/ownership.cernic
+cargo run -- check examples/destruction.cernic
+cargo run -- ir examples/cleanup.cernic
 cargo run -- build examples/hello.cernic
 cargo run -- build examples/maximum.cernic -o maximum.exe
 cargo run -- build examples/hello.cernic --emit obj
@@ -51,9 +53,12 @@ After building, use `target/debug/cernic` directly (`cernic.exe` on Windows), or
 
 The [provisional source subset](docs/spec/syntax.md#implemented-frontend-subset) supports typed functions and direct calls, immutable parameters, `let`/`var` bindings, assignment, explicit returns, integer/Boolean expressions, comments, nested lexical blocks with shadowing, and `if`/`else if`/`else`, `while`, `loop`, `break` and `continue` statements. Loops nest, reevaluate conditions and initialize body-local bindings on each entry. Structural reachability accepts non-completing unconditional loops and checks unreachable source. Every reachable function exit requires an explicit return, including unit functions. Integer defaulting and lossless widening follow the accepted [compatibility rules](docs/spec/compatibility.md); narrowing and unsupported mixed operands are rejected. No `main` function is required for checking.
 
-Explicitly typed locals may defer initialization. `check` enforces initialization and ownership across reachable branches and loops, including immutable initialization once per dynamic binding instance. Primitive-only nominal structs are non-Copy by default; `move` explicitly transfers existing owners (including primitives), while construction and function results transfer directly. Primitive field reads preserve the enclosing owner. Both new examples, `initialization` and `ownership`, return 42.
+Explicitly typed locals may defer initialization. `check` enforces initialization and ownership across reachable branches and loops, including immutable initialization once per dynamic binding instance. Primitive-only nominal structs are non-Copy by default; `move` explicitly transfers existing owners (including primitives), while construction and function results transfer directly. Primitive field reads preserve the enclosing owner. The `initialization` and `ownership` examples return 42.
 
-`src/` separates source handling, diagnostics, lexing, parsing, syntax and semantic checking from CLI handling. Checking retains the AST, resolved identities, scope tree, expression types and widening records. `ir.rs`, `lowering.rs` and `ir_validation.rs` define, lower and independently validate a small three-address IR. Branches preserve short-circuit evaluation; internal places carry values across blocks. The [compiler notes](docs/architecture/compiler.md#current-typed-ir) describe the representation and validation boundary. `tests/` includes frontend, control-flow, lowering, malformed-IR and CLI tests with actual source fixtures.
+
+Nominal structs may declare `drop Resource(self) { ... }` with a restricted field-reading receiver. `drop resource;` ends a whole value lifetime early. Automatic cleanup follows reverse declaration order on normal scope completion, return, break and continue; owned parameters follow body locals in reverse parameter order. Moves, calls and returns transfer obligations exactly once. Replacement evaluates the new value before destroying the old one, and conditional cleanup uses compiler-generated flags only where occupancy differs across paths. Panic remains abort-only with no unwinding. The `destruction` and `cleanup` examples both return 42; native test-only recording verifies actual destructor execution and ordering.
+
+`src/` separates source handling, diagnostics, lexing, parsing, syntax and semantic checking from CLI handling. Checking retains the AST, resolved identities, scope tree, expression types and widening records. `ir.rs`, `lowering.rs`, `binding_analysis.rs`, `cleanup.rs` and `ir_validation.rs` define, analyze, elaborate and independently validate a small three-address IR. Branches preserve short-circuit evaluation; internal places carry values across blocks. The [compiler notes](docs/architecture/compiler.md#current-typed-ir) describe the representation and validation boundary. `tests/` includes frontend, control-flow, lowering, malformed-IR and CLI tests with actual source fixtures.
 
 The development toolchain is pinned to Rust 1.99.1 with rustfmt and Clippy in `rust-toolchain.toml`, without pinning a host target. The production package declares Rust 1.97 as its minimum supported version; Rust 1.97.0 passed hosted tests on both supported platforms. Keep `Cargo.lock` in Git.
 
@@ -64,18 +69,19 @@ cargo fmt --all -- --check
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --release --all-targets
+cargo +1.97.0 test --locked --all-targets
 ```
 
-[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests targeting `main`, and manual dispatch. Its primary matrix uses Windows Server 2025 x86-64 MSVC and Ubuntu 24.04 x86-64 GNU with Rust 1.99.1: production and separate laboratory formatting, debug/release tests and Clippy, plus standalone native example execution. A separate matrix tests production with Rust 1.97.0 and the committed dependency graph on both hosts. All four jobs passed on `main` at `31a41b5` in hosted run #3 (8 minutes 55 seconds), verifying Windows and Linux native execution and Rust 1.97.0 compatibility. See [local reproduction and branch workflow](CONTRIBUTING.md).
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests targeting `main`, and manual dispatch. Its primary matrix uses Windows Server 2025 x86-64 MSVC and Ubuntu 24.04 x86-64 GNU with Rust 1.99.1: production and separate laboratory formatting, debug/release tests and Clippy, plus standalone native example execution. A separate matrix tests production with Rust 1.97.0 and the committed dependency graph on both hosts. Historical baseline verification: all four jobs passed on `main` at `31a41b5` in hosted run #3 (8 minutes 55 seconds), verifying Windows and Linux native execution and Rust 1.97.0 compatibility. The v0.6 destruction changes require their own hosted run; baseline results do not verify this feature. See [local reproduction and branch workflow](CONTRIBUTING.md).
 
-The frontend stops at the first error. Unreachable source is still checked but is not lowered. General inference, modules, borrowing, nested aggregates, destructors and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
+The frontend stops at the first error. Unreachable source is still checked but is not lowered. General inference, modules, borrowing, nested aggregates and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
 
 ## Native builds and execution
 
 | Host | Toolchain | Status |
 |---|---|---|
-| Windows x86-64 MSVC | Visual Studio C++ Build Tools, Windows SDK and MSVC runtime libraries; discovered automatically | Native compilation and execution verified in hosted CI on Windows Server 2025 with Rust 1.99.1 and 1.97.0 |
-| Linux x86-64 GNU | GCC/Clang-compatible `cc` driver and system development/startup libraries | Native compilation and execution verified in hosted CI on Ubuntu 24.04 with Rust 1.99.1 and 1.97.0 |
+| Windows x86-64 MSVC | Visual Studio C++ Build Tools, Windows SDK and MSVC runtime libraries; discovered automatically | Baseline native compilation and execution verified in hosted CI on Windows Server 2025 with Rust 1.99.1 and 1.97.0 |
+| Linux x86-64 GNU | GCC/Clang-compatible `cc` driver and system development/startup libraries | Baseline native compilation and execution verified in hosted CI on Ubuntu 24.04 with Rust 1.99.1 and 1.97.0 |
 
 Windows GNU, Linux musl, other architectures/OSes and cross-compilation are rejected by the native commands. Frontend commands remain independent of native target support. Cranelift 0.137.1 requires Rust 1.97 or newer. `CERNIC_LINKER` can specify one linker executable path (no shell command or embedded flags): `link.exe` for MSVC or a GCC/Clang compiler driver on Linux. Nothing installs or modifies system toolchains automatically.
 

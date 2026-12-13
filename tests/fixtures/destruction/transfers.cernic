@@ -1,0 +1,20 @@
+struct Resource { id: i32 }
+drop Resource(self) { record(self.id); }
+// Native tests instrument only this ordinary helper, never cleanup sites.
+fn record(id: i32) -> unit { return; }
+
+fn make() -> Resource {
+    let outgoing: Resource = Resource { id: 1 };
+    let remaining: Resource = Resource { id: 2 };
+    return move outgoing;
+}
+
+fn consume(first: Resource, second: Resource) -> unit {
+    let local: Resource = Resource { id: 4 };
+    return;
+}
+
+fn main() -> unit {
+    consume(make(), Resource { id: 3 });
+    return;
+}

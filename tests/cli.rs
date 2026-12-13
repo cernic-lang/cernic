@@ -15,6 +15,9 @@ fn cli(args: &[&str]) -> Output {
 fn successful_commands() {
     for args in [
         vec!["check", "examples/hello.cernic"],
+        vec!["check", "examples/destruction.cernic"],
+        vec!["check", "examples/cleanup.cernic"],
+        vec!["ir", "examples/destruction.cernic"],
         vec!["tokens", "examples/hello.cernic"],
         vec!["ast", "examples/hello.cernic"],
         vec!["ir", "examples/hello.cernic"],
@@ -52,6 +55,11 @@ fn successful_commands() {
 fn invalid_source_usage_and_loading_fail_on_stderr() {
     for args in [
         vec!["check", "tests/fixtures/invalid/initializer.cernic"],
+        vec![
+            "check",
+            "tests/fixtures/destruction/drop_before_initialization.cernic",
+        ],
+        vec!["check", "tests/fixtures/destruction/receiver_move.cernic"],
         vec!["tokens", "tests/fixtures/invalid/comment.cernic"],
         vec!["ast", "tests/fixtures/invalid/eof.cernic"],
         vec!["ir", "tests/fixtures/invalid/return_path.cernic"],
@@ -98,4 +106,22 @@ fn ast_does_not_require_semantic_validity() {
             .status
             .success()
     );
+}
+
+#[test]
+fn check_reports_destruction_errors_as_source_diagnostics() {
+    for name in [
+        "drop_before_initialization",
+        "drop_after_move",
+        "repeated_drop",
+        "immutable_after_drop",
+        "receiver_move",
+    ] {
+        let path = format!("tests/fixtures/destruction/{name}.cernic");
+        let output = cli(&["check", &path]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(".cernic:"), "{error}");
+        assert!(!error.contains("compiler implementation error"), "{error}");
+    }
 }

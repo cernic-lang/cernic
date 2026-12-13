@@ -1,0 +1,5 @@
+struct Resource { id: i32 }
+drop Resource(self) {
+    let invalid: Resource = move self;
+}
+fn main() -> unit { return; }

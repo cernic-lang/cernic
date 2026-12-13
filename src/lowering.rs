@@ -9,7 +9,7 @@ use crate::{
 use std::collections::HashMap;
 
 pub fn lower(checked: &CheckedProgram) -> Result<ValidatedProgram, ValidationError> {
-    ValidatedProgram::new(lower_raw(checked)?)
+    ValidatedProgram::new(crate::cleanup::elaborate(lower_raw(checked)?)?)
 }
 pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationError> {
     let mut functions = Vec::new();
@@ -36,7 +36,11 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
                         ty: local.ty,
                         mutable: local.mutable,
                         kind: if i < signature.parameters.len() {
-                            PlaceKind::Parameter(i)
+                            if syntax.destructor.is_some() {
+                                PlaceKind::Receiver
+                            } else {
+                                PlaceKind::Parameter(i)
+                            }
                         } else {
                             PlaceKind::Local
                         },
@@ -57,10 +61,17 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
         };
         for (i, ty) in signature.parameters.iter().enumerate() {
             let span = syntax.parameters[i].name.span;
+            if syntax.destructor.is_some() {
+                builder.effect(InstructionKind::Receiver(PlaceId(i)), span)?;
+                continue;
+            }
             let value = builder.emit(InstructionKind::Parameter(i), *ty, span)?;
             builder.store(PlaceId(i), value, span)?;
         }
         builder.statements(&syntax.body)?;
+        if builder.current.is_some() && syntax.destructor.is_some() {
+            builder.terminate(TerminatorKind::Return(None), syntax.span)?;
+        }
         if builder.current.is_some() {
             return Err(bug("checked function has reachable fallthrough"));
         }
@@ -289,15 +300,28 @@ impl Builder {
                 if let Some(value) = value {
                     self.store(place, value, name.span)?;
                 }
+                self.effect(InstructionKind::EndExpression, statement.span)?;
             }
             ast::StatementKind::Assign { name, value } => {
                 let place = self.records.place(name.span)?;
                 self.effect(InstructionKind::Protect(place), name.span)?;
                 let value = self.expression(value)?;
                 self.store(place, value, name.span)?;
+                self.effect(InstructionKind::EndExpression, statement.span)?;
             }
             ast::StatementKind::Call(expr) => {
-                self.expression(expr)?;
+                let value = self.expression(expr)?;
+                if matches!(value.ty, Type::Struct(_)) {
+                    let place = self.save(value, expr.span)?;
+                    self.effect(InstructionKind::Destroy(place), expr.span)?;
+                }
+                self.effect(InstructionKind::EndExpression, statement.span)?;
+            }
+            ast::StatementKind::Drop(expr) => {
+                self.effect(
+                    InstructionKind::Destroy(self.records.place(expr.span)?),
+                    statement.span,
+                )?;
             }
             ast::StatementKind::Return(expr) => {
                 let value = expr.as_ref().map(|e| self.expression(e)).transpose()?;

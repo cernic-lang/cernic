@@ -21,7 +21,27 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
     let mut type_names = HashSet::new();
-    for structure in &program.structs {
+    let mut destructors = HashSet::new();
+    for (sid, structure) in program.structs.iter().enumerate() {
+        if let Some(id) = structure.destructor {
+            require(destructors.insert(id), "duplicate destructor association")?;
+            let f = program
+                .functions
+                .get(id)
+                .ok_or_else(|| ValidationError("invalid destructor identity".into()))?;
+            require(
+                f.parameters == [Type::Struct(sid)] && f.result == Type::Unit,
+                "invalid destructor signature",
+            )?;
+            require(
+                f.places
+                    .iter()
+                    .filter(|p| p.kind == PlaceKind::Receiver)
+                    .count()
+                    == 1,
+                "destructor requires restricted receiver",
+            )?;
+        }
         require(type_names.insert(&structure.name), "duplicate nominal type")?;
         require(!structure.fields.is_empty(), "empty struct")?;
         let mut fields = HashSet::new();
@@ -35,6 +55,14 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
     }
     let mut names = HashSet::new();
     for (id, function) in program.functions.iter().enumerate() {
+        require(
+            destructors.contains(&id)
+                || function
+                    .places
+                    .iter()
+                    .all(|p| p.kind != PlaceKind::Receiver),
+            "receiver outside destructor",
+        )?;
         require(names.insert(&function.name), "duplicate function name")?;
         validate_function(program, function)
             .map_err(|e| ValidationError(format!("function #{id} ({}): {e}", function.name)))?;
@@ -79,6 +107,16 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 "invalid parameter place metadata",
             )?;
         }
+        if place.kind == PlaceKind::Receiver {
+            require(
+                f.parameters == [place.ty] && !place.mutable && place.scope == 0,
+                "invalid receiver metadata",
+            )?;
+            require(
+                parameter_places.insert(0),
+                "duplicate receiver/parameter place",
+            )?;
+        }
         if place.kind == PlaceKind::Internal {
             require(
                 place.name.is_none(),
@@ -115,6 +153,39 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::EndExpression => {
+                    require(
+                        values
+                            .iter()
+                            .all(|(v, t)| !matches!(t, Type::Struct(_)) || consumed.contains(v)),
+                        "outstanding owned intermediate at full-expression boundary",
+                    )?;
+                    None
+                }
+                InstructionKind::Receiver(p) => {
+                    place_type(*p)?;
+                    require(
+                        f.places[p.0].kind == PlaceKind::Receiver && bid == f.entry.0,
+                        "invalid receiver initialization",
+                    )?;
+                    require(parameters.insert(0), "duplicate receiver initialization")?;
+                    None
+                }
+                InstructionKind::Destroy(p)
+                | InstructionKind::Cleanup(p)
+                | InstructionKind::CleanupIf(p) => {
+                    place_type(*p)?;
+                    require(
+                        f.places[p.0].kind != PlaceKind::Receiver,
+                        "cannot destroy restricted receiver",
+                    )?;
+                    None
+                }
+                #[cfg(test)]
+                InstructionKind::Trace(v) => {
+                    require(value_type(*v)? == Type::I32, "trace requires i32")?;
+                    None
+                }
                 InstructionKind::Declare(p) => {
                     place_type(*p)?;
                     require(
@@ -128,9 +199,27 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         *scope > 0 && *scope == instruction.scope,
                         "invalid scope entry",
                     )?;
+                    if matches!(instruction.kind, InstructionKind::ExitScope(_)) {
+                        let outgoing = block.terminator.as_ref().and_then(|t| match t.kind {
+                            TerminatorKind::Return(v) => v,
+                            _ => None,
+                        });
+                        require(
+                            values.iter().all(|(v, t)| {
+                                !matches!(t, Type::Struct(_))
+                                    || consumed.contains(v)
+                                    || outgoing == Some(*v)
+                            }),
+                            "outstanding owned intermediate at scope exit",
+                        )?;
+                    }
                     None
                 }
                 InstructionKind::Parameter(i) => {
+                    require(
+                        !f.places.iter().any(|p| p.kind == PlaceKind::Receiver),
+                        "receiver is not an owned parameter",
+                    )?;
                     require(bid == f.entry.0, "parameter value outside entry block")?;
                     require(parameters.insert(*i), "duplicate incoming parameter value")?;
                     Some(
@@ -158,7 +247,14 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     require(!matches!(ty, Type::Struct(_)), "cannot copy non-Copy owner")?;
                     Some(ty)
                 }
-                InstructionKind::Move(p) => Some(place_type(*p)?),
+                InstructionKind::Move(p) => {
+                    let ty = place_type(*p)?;
+                    require(
+                        f.places[p.0].kind != PlaceKind::Receiver,
+                        "cannot move restricted receiver",
+                    )?;
+                    Some(ty)
+                }
                 InstructionKind::Protect(p) => {
                     place_type(*p)?;
                     None
@@ -190,7 +286,15 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                             .1,
                     )
                 }
-                InstructionKind::Store { place, value } => {
+                InstructionKind::Store { place, value }
+                | InstructionKind::Initialize { place, value }
+                | InstructionKind::Replace { place, value, .. } => {
+                    require(
+                        f.places
+                            .get(place.0)
+                            .is_none_or(|p| p.kind != PlaceKind::Receiver),
+                        "cannot store to restricted receiver",
+                    )?;
                     require(
                         place_type(*place)? == value_type(*value)?,
                         "store type mismatch",
@@ -246,6 +350,13 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         .get(function.0)
                         .ok_or_else(|| ValidationError("invalid function reference".into()))?;
                     require(
+                        !program
+                            .structs
+                            .iter()
+                            .any(|s| s.destructor == Some(function.0)),
+                        "destructor is not an ordinary callable function",
+                    )?;
+                    require(
                         arguments.len() == callee.parameters.len(),
                         "call argument count mismatch",
                     )?;
@@ -260,7 +371,9 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 "instruction result type/presence mismatch",
             )?;
             let operands: Vec<ValueId> = match &instruction.kind {
-                InstructionKind::Store { value, .. } => vec![*value],
+                InstructionKind::Store { value, .. }
+                | InstructionKind::Initialize { value, .. }
+                | InstructionKind::Replace { value, .. } => vec![*value],
                 InstructionKind::Call { arguments, .. } => arguments.clone(),
                 _ => vec![],
             };
@@ -305,13 +418,29 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             )?,
             TerminatorKind::Jump(_) => {}
         }
+        for (value, ty) in &values {
+            if matches!(ty, Type::Struct(_)) {
+                require(
+                    consumed.contains(value),
+                    "owned temporary has no transfer or destruction",
+                )?;
+            }
+        }
         for successor in term.kind.successors() {
             require(successor.0 < f.blocks.len(), "invalid successor block")?;
+            // ABI inputs belong to one invocation, not to a repeatable CFG
+            // iteration. Check every edge, including unreachable predecessors.
+            require(
+                successor != f.entry,
+                "entry block cannot have CFG predecessors",
+            )?;
         }
     }
     require(
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
-    crate::binding_analysis::analyze(f).map_err(|d| ValidationError(d.message))
+    crate::binding_analysis::analyze(f, Some(&program.structs))
+        .map(|_| ())
+        .map_err(|d| ValidationError(d.message))
 }

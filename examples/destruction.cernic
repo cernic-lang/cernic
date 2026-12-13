@@ -1,0 +1,12 @@
+struct Resource { id: i32 }
+
+drop Resource(self) {
+    let id: i32 = self.id;
+}
+
+fn main() -> i32 {
+    var resource: Resource = Resource { id: 1 };
+    resource = Resource { id: 2 };
+    drop resource;
+    return 42;
+}
