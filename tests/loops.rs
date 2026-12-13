@@ -234,8 +234,8 @@ fn nested_break_continue_and_short_circuit_back_edges_target_exact_entries() {
         })
         .collect();
     assert_eq!(controls.len(), 3);
-    assert!(controls.contains(&("continue;", BlockId(loop_header), 2)));
-    assert!(controls.contains(&("continue;", condition_entry, 1)));
+    assert!(controls.contains(&("continue;", BlockId(loop_header), 1)));
+    assert!(controls.contains(&("continue;", condition_entry, 0)));
     let exit = controls.iter().find(|(s, _, _)| *s == "break;").unwrap().1;
     assert_ne!(exit, condition_entry);
     assert_ne!(exit, BlockId(loop_header));

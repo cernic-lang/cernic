@@ -9,6 +9,9 @@ use crate::{
 use std::collections::HashMap;
 
 pub fn lower(checked: &CheckedProgram) -> Result<ValidatedProgram, ValidationError> {
+    ValidatedProgram::new(lower_raw(checked)?)
+}
+pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationError> {
     let mut functions = Vec::new();
     for (index, syntax) in checked.syntax.functions.iter().enumerate() {
         let info = checked
@@ -63,7 +66,10 @@ pub fn lower(checked: &CheckedProgram) -> Result<ValidatedProgram, ValidationErr
         }
         functions.push(builder.function);
     }
-    ValidatedProgram::new(Program { functions })
+    Ok(Program {
+        functions,
+        structs: checked.structs.clone(),
+    })
 }
 fn bug(message: &str) -> ValidationError {
     ValidationError(format!("lowering: {message}"))
@@ -110,6 +116,7 @@ impl Records {
 }
 struct LoopContext {
     continuation: BlockId,
+    scope: usize,
     exit: Option<BlockId>,
 }
 struct Builder {
@@ -121,6 +128,27 @@ struct Builder {
     loops: Vec<LoopContext>,
 }
 impl Builder {
+    fn effect(&mut self, kind: InstructionKind, span: Span) -> Result<(), ValidationError> {
+        let block = self.current.ok_or_else(|| bug("effect after terminator"))?;
+        self.function.blocks[block.0]
+            .instructions
+            .push(Instruction {
+                result: None,
+                kind,
+                scope: self.scope,
+                span,
+            });
+        Ok(())
+    }
+    fn leave_to(&mut self, target: usize, span: Span) -> Result<(), ValidationError> {
+        while self.scope != target {
+            self.effect(InstructionKind::ExitScope(self.scope), span)?;
+            self.scope = self.function.scopes[self.scope]
+                .parent
+                .ok_or_else(|| bug("invalid scope exit"))?;
+        }
+        Ok(())
+    }
     fn block(&mut self) -> BlockId {
         let id = BlockId(self.function.blocks.len());
         self.function.blocks.push(BasicBlock::default());
@@ -201,7 +229,15 @@ impl Builder {
             .get(place.0)
             .ok_or_else(|| bug("invalid checked place"))?
             .ty;
-        self.emit(InstructionKind::Load(place), ty, span)
+        self.emit(
+            if matches!(ty, Type::Struct(_)) {
+                InstructionKind::Move(place)
+            } else {
+                InstructionKind::Load(place)
+            },
+            ty,
+            span,
+        )
     }
     fn statements(&mut self, statements: &[ast::Statement]) -> Result<(), ValidationError> {
         for statement in statements {
@@ -231,6 +267,9 @@ impl Builder {
                 span: block.span,
             });
         self.statements(&block.statements)?;
+        if self.current.is_some() {
+            self.leave_to(parent, block.span)?;
+        }
         self.scope = parent;
         Ok(())
     }
@@ -242,20 +281,30 @@ impl Builder {
                     .declarations
                     .get(&name.span)
                     .ok_or_else(|| bug("missing declaration identity"))?;
-                let value = self.expression(value)?;
-                self.store(place, value, statement.span)?;
+                let value = value
+                    .as_ref()
+                    .map(|value| self.expression(value))
+                    .transpose()?;
+                self.effect(InstructionKind::Declare(place), name.span)?;
+                if let Some(value) = value {
+                    self.store(place, value, name.span)?;
+                }
             }
             ast::StatementKind::Assign { name, value } => {
                 let place = self.records.place(name.span)?;
+                self.effect(InstructionKind::Protect(place), name.span)?;
                 let value = self.expression(value)?;
-                self.store(place, value, statement.span)?;
+                self.store(place, value, name.span)?;
             }
             ast::StatementKind::Call(expr) => {
                 self.expression(expr)?;
             }
             ast::StatementKind::Return(expr) => {
                 let value = expr.as_ref().map(|e| self.expression(e)).transpose()?;
+                let scope = self.scope;
+                self.leave_to(0, statement.span)?;
                 self.terminate(TerminatorKind::Return(value.map(|v| v.id)), statement.span)?;
+                self.scope = scope;
             }
             ast::StatementKind::Block(block) => self.lexical_block(block)?,
             ast::StatementKind::While { condition, body } => {
@@ -275,6 +324,7 @@ impl Builder {
                 )?;
                 self.loops.push(LoopContext {
                     continuation: header,
+                    scope: self.scope,
                     exit: Some(exit),
                 });
                 self.current = Some(body_entry);
@@ -290,6 +340,7 @@ impl Builder {
                 self.terminate(TerminatorKind::Jump(header), statement.span)?;
                 self.loops.push(LoopContext {
                     continuation: header,
+                    scope: self.scope,
                     exit: None,
                 });
                 self.current = Some(header);
@@ -308,6 +359,7 @@ impl Builder {
                     .loops
                     .last()
                     .ok_or_else(|| bug("missing loop target"))?;
+                let exit_scope = context.scope;
                 let target = if matches!(statement.kind, ast::StatementKind::Continue) {
                     context.continuation
                 } else if let Some(exit) = context.exit {
@@ -318,7 +370,10 @@ impl Builder {
                     self.loops.last_mut().expect("loop context exists").exit = Some(exit);
                     exit
                 };
+                let scope = self.scope;
+                self.leave_to(exit_scope, statement.span)?;
                 self.terminate(TerminatorKind::Jump(target), statement.span)?;
+                self.scope = scope;
             }
             ast::StatementKind::If {
                 condition,
@@ -360,6 +415,44 @@ impl Builder {
     fn expression(&mut self, expr: &ast::Expr) -> Result<Value, ValidationError> {
         let ty = self.records.ty(expr.span)?;
         let value = match &expr.kind {
+            ast::ExprKind::Move(operand) => self.emit(
+                InstructionKind::Move(self.records.place(operand.span)?),
+                ty,
+                expr.span,
+            )?,
+            ast::ExprKind::Construct { fields, .. } => {
+                let Type::Struct(nominal) = ty else {
+                    return Err(bug("constructor type"));
+                };
+                let mut saved = Vec::new();
+                for (field, expr) in fields {
+                    let Some(Resolution::Field(_, index)) =
+                        self.records.uses.get(&field.span).copied()
+                    else {
+                        return Err(bug("field resolution"));
+                    };
+                    let value = self.expression(expr)?;
+                    saved.push((index, self.save(value, expr.span)?, expr.span));
+                }
+                saved.sort_by_key(|(index, _, _)| *index);
+                let fields = saved
+                    .into_iter()
+                    .map(|(_, p, span)| self.load(p, span).map(|v| v.id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.emit(
+                    InstructionKind::Construct { nominal, fields },
+                    ty,
+                    expr.span,
+                )?
+            }
+            ast::ExprKind::Field { owner, field } => {
+                let owner = self.records.place(owner.span)?;
+                let Some(Resolution::Field(_, field)) = self.records.uses.get(&field.span).copied()
+                else {
+                    return Err(bug("field resolution"));
+                };
+                self.emit(InstructionKind::Field { owner, field }, ty, expr.span)?
+            }
             ast::ExprKind::Integer(digits) => {
                 let n = digits
                     .parse::<i128>()

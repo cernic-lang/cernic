@@ -70,10 +70,28 @@ impl Parser<'_> {
     }
     fn program(mut self) -> Result<Program, Diagnostic> {
         let mut functions = Vec::new();
+        let mut structs = Vec::new();
         while !self.at(Kind::Eof) {
-            functions.push(self.function()?);
+            if self.eat(Kind::Struct) {
+                let name = self.name()?;
+                self.expect(Kind::LBrace)?;
+                let mut fields = Vec::new();
+                while !self.at(Kind::RBrace) {
+                    let name = self.name()?;
+                    self.expect(Kind::Colon)?;
+                    let ty = self.name()?;
+                    fields.push(Parameter { name, ty });
+                    if !self.eat(Kind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Kind::RBrace)?;
+                structs.push(Struct { name, fields });
+            } else {
+                functions.push(self.function()?);
+            }
         }
-        Ok(Program { functions })
+        Ok(Program { functions, structs })
     }
     fn function(&mut self) -> Result<Function, Diagnostic> {
         let start = self.expect(Kind::Fn)?.span;
@@ -187,8 +205,11 @@ impl Parser<'_> {
             let name = self.name()?;
             self.expect(Kind::Colon)?;
             let ty = self.name()?;
-            self.expect(Kind::Eq)?;
-            let value = self.expression(0)?;
+            let value = if self.eat(Kind::Eq) {
+                Some(self.expression(0)?)
+            } else {
+                None
+            };
             StatementKind::Binding {
                 mutable,
                 name,
@@ -267,7 +288,29 @@ impl Parser<'_> {
                     text: self.text[token.span.start..token.span.end].into(),
                     span: token.span,
                 };
-                if self.eat(Kind::LParen) {
+                if self.at(Kind::LBrace)
+                    && self
+                        .tokens
+                        .get(self.pos + 2)
+                        .is_some_and(|t| t.kind == Kind::Colon)
+                {
+                    self.take();
+                    let mut fields = Vec::new();
+                    while !self.at(Kind::RBrace) {
+                        let field = self.name()?;
+                        self.expect(Kind::Colon)?;
+                        let value = self.expression(0)?;
+                        fields.push((field, value));
+                        if !self.eat(Kind::Comma) {
+                            break;
+                        }
+                    }
+                    let end = self.expect(Kind::RBrace)?.span;
+                    Expr {
+                        span: token.span.through(end),
+                        kind: ExprKind::Construct { name, fields },
+                    }
+                } else if self.eat(Kind::LParen) {
                     let mut arguments = Vec::new();
                     if !self.at(Kind::RParen) {
                         loop {
@@ -297,6 +340,14 @@ impl Parser<'_> {
                     span: token.span.through(end),
                 }
             }
+            Kind::Move => {
+                let operand = self.expression(7)?;
+                let span = token.span.through(operand.span);
+                Expr {
+                    kind: ExprKind::Move(Box::new(operand)),
+                    span,
+                }
+            }
             Kind::Minus | Kind::Bang => {
                 let operand = self.expression(7)?;
                 let span = token.span.through(operand.span);
@@ -320,6 +371,17 @@ impl Parser<'_> {
                 ));
             }
         };
+        if self.eat(Kind::Dot) {
+            let field = self.name()?;
+            let span = left.span.through(field.span);
+            left = Expr {
+                kind: ExprKind::Field {
+                    owner: Box::new(left),
+                    field,
+                },
+                span,
+            };
+        }
         let mut chain = 0;
         while let Some((op, precedence)) = binary(self.current().kind) {
             if precedence < min {

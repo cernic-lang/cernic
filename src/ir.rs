@@ -19,6 +19,7 @@ pub struct BlockId(pub usize);
 #[derive(Debug, Clone)]
 pub struct Program {
     pub functions: Vec<Function>,
+    pub structs: Vec<crate::semantic::StructType>,
 }
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -97,8 +98,25 @@ pub enum InstructionKind {
     /// Begin a fresh lexical scope instance; reset its places and descendants.
     /// Static analysis only, with no runtime storage or cleanup operation.
     EnterScope(usize),
+    ExitScope(usize),
+    Declare(PlaceId),
+    Construct {
+        nominal: usize,
+        fields: Vec<ValueId>,
+    },
+    Field {
+        owner: PlaceId,
+        field: usize,
+    },
+    Move(PlaceId),
+    /// Protect a user-local assignment destination until its installation.
+    /// Establishment must be fresh on every path; installation requires definite
+    /// protection and discharges it. Parameters/internal places cannot be protected.
+    Protect(PlaceId),
     Const(Constant),
     Load(PlaceId),
+    /// Install a value. Binding analysis distinguishes initialization/replacement
+    /// from incoming states; this operation does not yet specify resource cleanup.
     Store {
         place: PlaceId,
         value: ValueId,
@@ -167,6 +185,13 @@ impl fmt::Display for ValidatedProgram {
 }
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (id, structure) in self.structs.iter().enumerate() {
+            writeln!(f, "struct #{id} {} {{", structure.name)?;
+            for (field, (name, ty)) in structure.fields.iter().enumerate() {
+                writeln!(f, "    field #{field} {name}: {ty}")?;
+            }
+            writeln!(f, "}}")?;
+        }
         for (fid, function) in self.functions.iter().enumerate() {
             write!(f, "fn #{} {}(", fid, function.name)?;
             for (i, ty) in function.parameters.iter().enumerate() {
@@ -202,6 +227,16 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::Construct { nominal, fields } => {
+                            format!("construct struct#{nominal} {fields:?}")
+                        }
+                        InstructionKind::Field { owner, field } => {
+                            format!("field @{}.{}", owner.0, field)
+                        }
+                        InstructionKind::Protect(p) => format!("protect @{}", p.0),
+                        InstructionKind::Move(p) => format!("move @{}", p.0),
+                        InstructionKind::Declare(p) => format!("declare @{}", p.0),
+                        InstructionKind::ExitScope(scope) => format!("exit_scope {scope}"),
                         InstructionKind::EnterScope(scope) => format!("enter_scope {scope}"),
                         InstructionKind::Parameter(i) => format!("param {i}"),
                         InstructionKind::Const(c) => match c {

@@ -1,1 +1,1 @@
-fn f() -> unit { let x: i32; return; }
+fn f() -> i32 { let x: i32; return x; }

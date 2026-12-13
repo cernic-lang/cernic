@@ -13,6 +13,7 @@ pub enum Type {
     U64,
     Bool,
     Unit,
+    Struct(usize),
 }
 impl Type {
     pub fn is_integer(self) -> bool {
@@ -31,6 +32,9 @@ impl Type {
 }
 impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::Struct(id) = self {
+            return write!(f, "struct#{id}");
+        }
         f.write_str(match self {
             Self::I32 => "i32",
             Self::I64 => "i64",
@@ -38,6 +42,7 @@ impl std::fmt::Display for Type {
             Self::U64 => "u64",
             Self::Bool => "bool",
             Self::Unit => "unit",
+            Self::Struct(_) => unreachable!(),
         })
     }
 }
@@ -66,6 +71,7 @@ pub struct Scope {
 pub enum Resolution {
     Function(usize),
     Local(usize),
+    Field(usize, usize),
 }
 #[derive(Debug, Clone)]
 pub struct ResolvedUse {
@@ -93,7 +99,13 @@ pub struct FunctionSemantics {
     pub widenings: Vec<Widening>,
 }
 #[derive(Debug, Clone)]
+pub struct StructType {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+#[derive(Debug, Clone)]
 pub struct CheckedProgram {
+    pub structs: Vec<StructType>,
     pub syntax: Program,
     /// Function IDs are indices in these parallel vectors and syntax.functions.
     pub signatures: Vec<Signature>,
@@ -103,7 +115,7 @@ pub struct CheckedProgram {
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
-fn type_name(name: &Name) -> Result<Type, Diagnostic> {
+fn type_name(name: &Name, structs: &[StructType]) -> Result<Type, Diagnostic> {
     Ok(match name.text.as_str() {
         "i32" => Type::I32,
         "i64" => Type::I64,
@@ -111,16 +123,52 @@ fn type_name(name: &Name) -> Result<Type, Diagnostic> {
         "u64" => Type::U64,
         "bool" => Type::Bool,
         "unit" => Type::Unit,
-        _ => {
-            return Err(error(
-                name.span,
-                format!("unknown or unsupported type '{}'", name.text),
-            ));
-        }
+        _ => structs
+            .iter()
+            .position(|s| s.name == name.text)
+            .map(Type::Struct)
+            .ok_or_else(|| {
+                error(
+                    name.span,
+                    format!("unknown or unsupported type '{}'", name.text),
+                )
+            })?,
     })
 }
 
 pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
+    let mut structs = Vec::new();
+    for declaration in &syntax.structs {
+        if type_name(&declaration.name, &structs).is_ok() {
+            return Err(error(
+                declaration.name.span,
+                "duplicate or reserved struct name",
+            ));
+        }
+        if declaration.fields.is_empty() {
+            return Err(error(
+                declaration.name.span,
+                "empty structs are unsupported",
+            ));
+        }
+        let mut fields = Vec::new();
+        for field in &declaration.fields {
+            if fields.iter().any(|(name, _)| name == &field.name.text) {
+                return Err(error(field.name.span, "duplicate field"));
+            }
+            let ty = type_name(&field.ty, &[]).map_err(|_| {
+                error(
+                    field.ty.span,
+                    "unsupported field type: fields must be primitive",
+                )
+            })?;
+            fields.push((field.name.text.clone(), ty));
+        }
+        structs.push(StructType {
+            name: declaration.name.text.clone(),
+            fields,
+        });
+    }
     let mut names = HashMap::new();
     let mut signatures = Vec::new();
     for function in &syntax.functions {
@@ -138,9 +186,9 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             parameters: function
                 .parameters
                 .iter()
-                .map(|p| type_name(&p.ty))
+                .map(|p| type_name(&p.ty, &structs))
                 .collect::<Result<_, _>>()?,
-            result: type_name(&function.result)?,
+            result: type_name(&function.result, &structs)?,
             declaration: function.name.span,
         });
     }
@@ -148,6 +196,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
             signatures: &signatures,
+            structs: &structs,
             names: &names,
             locals: vec![HashMap::new()],
             scope: 0,
@@ -172,6 +221,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         functions.push(checker.info);
     }
     Ok(CheckedProgram {
+        structs,
         syntax,
         signatures,
         functions,
@@ -203,6 +253,7 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    structs: &'a [StructType],
     signatures: &'a [Signature],
     names: &'a HashMap<String, usize>,
     locals: Vec<HashMap<String, usize>>,
@@ -303,19 +354,15 @@ impl Checker<'_> {
                 value,
             } => {
                 self.unique(name)?;
-                let ty = type_name(ty)?;
-                self.expected(value, ty, "incompatible initializer type")?;
+                let ty = type_name(ty, self.structs)?;
+                if let Some(value) = value {
+                    self.expected(value, ty, "incompatible initializer type")?;
+                }
                 self.declare(name, ty, *mutable)?;
             }
             StatementKind::Assign { name, value } => {
                 let id = self.local(name)?;
                 let local = &self.info.locals[id];
-                if !local.mutable {
-                    return Err(error(
-                        name.span,
-                        format!("cannot assign to immutable binding '{}'", name.text),
-                    ));
-                }
                 let ty = local.ty;
                 self.info.uses.push(ResolvedUse {
                     span: name.span,
@@ -424,6 +471,17 @@ impl Checker<'_> {
     /// This does not evaluate expressions or assign default types prematurely.
     fn established(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
         Ok(match &expr.kind {
+            ExprKind::Construct { name, .. } => Some(type_name(name, self.structs)?),
+            ExprKind::Field { owner, field } => Some(self.field(owner, field)?.2),
+            ExprKind::Move(operand) => {
+                let name = place_name(operand).ok_or_else(|| {
+                    error(
+                        operand.span,
+                        "move requires a whole local or parameter place",
+                    )
+                })?;
+                Some(self.info.locals[self.local(name)?].ty)
+            }
             ExprKind::Integer(_) => None,
             ExprKind::Boolean(_) => Some(Type::Bool),
             ExprKind::Name(name) => Some(self.info.locals[self.local(name)?].ty),
@@ -442,6 +500,24 @@ impl Checker<'_> {
             }
         })
     }
+    fn field(&self, owner: &Expr, field: &Name) -> Result<(usize, usize, Type), Diagnostic> {
+        let name = place_name(owner).ok_or_else(|| {
+            error(
+                owner.span,
+                "field access requires a local or parameter owner",
+            )
+        })?;
+        let local = self.local(name)?;
+        let Type::Struct(s) = self.info.locals[local].ty else {
+            return Err(error(field.span, "field access requires a struct"));
+        };
+        let index = self.structs[s]
+            .fields
+            .iter()
+            .position(|(n, _)| n == &field.text)
+            .ok_or_else(|| error(field.span, "unknown field"))?;
+        Ok((local, index, self.structs[s].fields[index].1))
+    }
     fn record(&mut self, expr: &Expr, ty: Type) -> Type {
         self.info.expressions.push(ExpressionType {
             span: expr.span,
@@ -451,6 +527,61 @@ impl Checker<'_> {
     }
     fn expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
         let ty = match &expr.kind {
+            ExprKind::Move(operand) => {
+                let name = place_name(operand).ok_or_else(|| {
+                    error(
+                        operand.span,
+                        "move requires a whole local or parameter place",
+                    )
+                })?;
+                let local = self.local(name)?;
+                self.info.uses.push(ResolvedUse {
+                    span: operand.span,
+                    target: Resolution::Local(local),
+                });
+                self.info.locals[local].ty
+            }
+            ExprKind::Construct { name, fields } => {
+                let Type::Struct(s) = type_name(name, self.structs)? else {
+                    return Err(error(name.span, "construction requires a struct type"));
+                };
+                let mut seen = std::collections::HashSet::new();
+                for (field, value) in fields {
+                    let index = self.structs[s]
+                        .fields
+                        .iter()
+                        .position(|(n, _)| n == &field.text)
+                        .ok_or_else(|| error(field.span, "unknown initializer field"))?;
+                    if !seen.insert(index) {
+                        return Err(error(field.span, "duplicate initializer field"));
+                    }
+                    self.expected(
+                        value,
+                        self.structs[s].fields[index].1,
+                        "incompatible field initializer",
+                    )?;
+                    self.info.uses.push(ResolvedUse {
+                        span: field.span,
+                        target: Resolution::Field(s, index),
+                    });
+                }
+                if seen.len() != self.structs[s].fields.len() {
+                    return Err(error(expr.span, "missing initializer field"));
+                }
+                Type::Struct(s)
+            }
+            ExprKind::Field { owner, field } => {
+                let (local, index, ty) = self.field(owner, field)?;
+                self.info.uses.push(ResolvedUse {
+                    span: owner.span,
+                    target: Resolution::Local(local),
+                });
+                self.info.uses.push(ResolvedUse {
+                    span: field.span,
+                    target: Resolution::Field(local, index),
+                });
+                ty
+            }
             ExprKind::Integer(digits) => {
                 let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
                 literal(digits, false, ty, expr.span)?;
@@ -463,7 +594,11 @@ impl Checker<'_> {
                     span: name.span,
                     target: Resolution::Local(id),
                 });
-                self.info.locals[id].ty
+                let ty = self.info.locals[id].ty;
+                if matches!(ty, Type::Struct(_)) {
+                    return Err(error(name.span, "non-Copy owner requires explicit move"));
+                }
+                ty
             }
             ExprKind::Group(inner) => self.expression(inner, context)?,
             ExprKind::Call { name, arguments } => {
@@ -608,5 +743,13 @@ fn literal(digits: &str, negative: bool, ty: Type, span: Span) -> Result<(), Dia
         ))
     } else {
         Ok(())
+    }
+}
+
+pub(crate) fn place_name(expr: &Expr) -> Option<&Name> {
+    match &expr.kind {
+        ExprKind::Name(n) => Some(n),
+        ExprKind::Group(e) => place_name(e),
+        _ => None,
     }
 }

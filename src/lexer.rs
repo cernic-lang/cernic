@@ -10,6 +10,9 @@ pub enum Kind {
     True,
     False,
     Fn,
+    Struct,
+    Move,
+    Dot,
     Let,
     Var,
     Return,
@@ -85,6 +88,8 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             match &text[start..i] {
                 "fn" => Kind::Fn,
+                "struct" => Kind::Struct,
+                "move" => Kind::Move,
                 "let" => Kind::Let,
                 "var" => Kind::Var,
                 "return" => Kind::Return,
@@ -127,6 +132,7 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                     b'{' => Kind::LBrace,
                     b'}' => Kind::RBrace,
                     b':' => Kind::Colon,
+                    b'.' => Kind::Dot,
                     b';' => Kind::Semi,
                     b',' => Kind::Comma,
                     b'+' => Kind::Plus,

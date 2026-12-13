@@ -11,12 +11,15 @@ A frontend slice should document exactly what it parses and diagnose unsupported
 The initial frontend accepts the following provisional grammar. This is an implementation subset, not a replacement for the accepted semantic contracts or the full future grammar.
 
 ```text
-file       = function* EOF
+file       = (function | struct_declaration)* EOF
+struct_declaration = "struct" name "{" field ("," field)* [","] "}"
+field      = name ":" primitive_type
 function   = "fn" name "(" [parameter ("," parameter)*] ")" "->" type
              "{" statement* "}"
 parameter  = name ":" type
-type       = "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
-statement  = ("let" | "var") name ":" type "=" expression ";"
+primitive_type = "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+type       = primitive_type | struct_name
+statement  = ("let" | "var") name ":" type ["=" expression] ";"
            | name "=" expression ";"
            | call ";"
            | "return" [expression] ";"
@@ -37,7 +40,7 @@ Expression precedence, highest first: calls/parentheses; unary `-` and `!`; `* /
 
 Functions require explicit parameter and return annotations and an explicit return on every structurally reachable exit, including unit functions. Omitted return annotations, though defined as Unit by the broader compatibility contract, are not parsed in this subset. There is no trailing-expression return. Calls may refer to later functions or recurse; checking imposes no entry-point requirement.
 
-Parameters and `let` bindings are immutable; `var` permits reassignment. Each local has an explicit type and initializer and becomes visible only after its initializer is checked. Parameters share the function body's outer scope. Duplicate function names and duplicate bindings within one scope are errors. Nested blocks and branch bodies introduce scopes; inner bindings may shadow outer ones with distinct identities. A shadowing initializer can refer to an already-visible outer binding of the same name. Scope exit restores outer visibility; inner bindings cannot escape their scope. Assignment resolves the visible binding and checks its mutability. Calls resolve local names first and reject a local value used as a callable; functions are not first-class values in this subset.
+Parameters and `let` bindings are immutable; `var` permits reassignment. Each local has an explicit type and optional initializer; it becomes visible after its declaration, with an initializer checked before introducing the new binding. Parameters share the function body's outer scope. Duplicate function names and duplicate bindings within one scope are errors. Nested blocks and branch bodies introduce scopes; inner bindings may shadow outer ones with distinct identities. A shadowing initializer can refer to an already-visible outer binding of the same name. Scope exit restores outer visibility; inner bindings cannot escape their scope. Assignment resolves the visible binding; CFG analysis checks initialization history and mutability. Calls resolve local names first and reject a local value used as a callable; functions are not first-class values in this subset.
 
 `if` is a statement, not an expression. Its condition must be `bool`; branch bodies require braces, with optional `else` or `else if`. Neither conditionals nor standalone blocks require a following semicolon. Else-if conditions are evaluated in written order only on the applicable path. Both sides of a conditional must lack normal completion to eliminate fallthrough; an if without else may fall through. A subsequent reachable return can complete the remaining paths. Structural reachability does not evaluate constant conditions: `if true { return 1; }` alone does not satisfy the return requirement. Unreachable source is still parsed and semantically checked, without an unreachable-code warning in this milestone, but produces no IR instructions and cannot create a reachable exit. Matching remains unsupported.
 
@@ -50,6 +53,20 @@ A loop-local declaration retains one static binding identity and executes its in
 Integer literals use established operand evidence and applicable binding, assignment, argument or return context before defaulting to `i32`, as specified by [compatibility](compatibility.md). Directly signed minimum literals such as `-2147483648` are valid; an out-of-range positive literal inside `-(2147483648)` is not the directly signed exception. Negative unsigned contexts are rejected. For the supported types, implicit widening is limited to `i32 → i64`, `u32 → u64` and `u32 → i64`. Mixed integer arithmetic/comparison may use one operand's existing type through those lossless conversions, never a third type or a destination-driven change to an established operation. Narrowing, signed-to-unsigned conversion, and `i64`/`u64` mixtures are rejected. No general inference, casts, constant folding or arithmetic execution is implemented.
 
 Diagnostics retain byte spans and display filename, line, Unicode-scalar column, source text and an underline. Checking stops at the first lexical, syntax or semantic error. To diagnose excessive recursive syntax before stack exhaustion, the current parser bounds expression nesting/left-associated chains at 128, expression size at 512 nodes, and statement nesting at 64; these are frontend resource limits, not language semantics.
+
+## Initialization and ownership subset
+
+`let x: T;` and `var x: T;` declare active bindings without values. Assignment completes initial construction only after evaluating the RHS. Reads require definite initialization. Immutable bindings can initialize once per dynamic instance, including mutually exclusive branch initializations; moving out does not restore eligibility. Mutable bindings can initialize, replace, or reinitialize, including when incoming paths disagree about current value existence. An unused vacant binding may leave scope. New loop-body entries reset binding history; outer bindings retain it across iterations.
+
+Top-level `struct Name { field: primitive_type, ... }` declares a nominal non-Copy type with at least one uniquely named primitive field, allowing a trailing comma. Type names form a separate namespace from function/local names; primitive type names cannot be redeclared. All declarations in a file share the current module boundary. Nested/recursive structs, Copy opt-in and empty structs are unsupported. Structs can appear in local, parameter and return annotations.
+
+`Name { field: expression, ... }` constructs a complete new owner. Every field must occur exactly once; expressions evaluate in written order with field type context and existing widening rules. A name followed by `{ identifier :` starts construction; otherwise a brace starts the enclosing statement body. This narrow lookahead disambiguates conditions without changing expression precedence. Empty construction is not supported because empty structs are excluded.
+
+`owner.field` reads a primitive field without consuming the owner. The owner must be an initialized local or parameter, optionally parenthesized. Temporary projections, nested projections, field assignment, field moves and aggregate equality are unsupported.
+
+`move place` has unary precedence (like `!`) and requires a whole local or parameter, optionally parenthesized. It invalidates the source immediately, even for Copy primitives, and permits immutable owners. Existing non-Copy places require explicit movement; new construction and owned call results transfer directly. Function parameters own transferred arguments, and returning an existing non-Copy owner requires `move`. Arguments evaluate left to right, so a later argument cannot use an earlier moved owner. A whole assignment destination is protected throughout RHS evaluation: both `p = move p` and `p = transform(move p)` are rejected by resolved identity. Copy self-assignment remains valid.
+
+Unreachable source still receives parsing, type, name and structural checks, including Copy eligibility and move operand restrictions. CFG-dependent initialization, move-state and repeated-initialization diagnostics apply only to reachable operations; unreachable operations cannot affect reachable facts. No constant-condition refinement is performed.
 
 ## Ergonomic questions retained from practical programs
 

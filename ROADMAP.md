@@ -11,7 +11,9 @@ This is the single active roadmap. Priorities follow usable implementation capab
 
 **Loops and cyclic control flow — implemented in v0.4.0.** Conditional `while`, unconditional `loop`, innermost `break`/`continue`, loop-local scopes and structural non-completion lower to native cyclic control flow. Scope-entry initialization resets extend the independent fixed-point validator. Native regressions exercise iteration, short-circuit conditions and checked arithmetic.
 
-**Next implementation objective:** explicit initialization and ownership transfers, building on the existing scope and control-flow information.
+**Initialization, structs and ownership transfers — implemented in v0.5.0.** Delayed initialization, nominal primitive-field structs, whole-place moves and static binding-state checks execute through the native backend. Declaration activation and explicit scope exits strengthen cyclic IR validation.
+
+**Next implementation objective:** deterministic destruction and cleanup.
 
 These priorities overlap. A simple native path may precede the full memory model; it must clearly reject unsupported features and enforce the contracts of its supported subset. No need to finish all type research, reflection or advanced borrowing before executing a primitive program.
 

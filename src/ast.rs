@@ -8,6 +8,12 @@ pub struct Name {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub functions: Vec<Function>,
+    pub structs: Vec<Struct>,
+}
+#[derive(Debug, Clone)]
+pub struct Struct {
+    pub name: Name,
+    pub fields: Vec<Parameter>,
 }
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -51,7 +57,7 @@ pub enum StatementKind {
         mutable: bool,
         name: Name,
         ty: Name,
-        value: Expr,
+        value: Option<Expr>,
     },
     Assign {
         name: Name,
@@ -67,6 +73,15 @@ pub struct Expr {
 }
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Move(Box<Expr>),
+    Construct {
+        name: Name,
+        fields: Vec<(Name, Expr)>,
+    },
+    Field {
+        owner: Box<Expr>,
+        field: Name,
+    },
     Integer(String),
     Boolean(bool),
     Name(Name),
