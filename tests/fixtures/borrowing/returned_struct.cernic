@@ -1,0 +1,15 @@
+struct Number { empty: unit, wide: u64, value: i32 }
+fn unit() -> unit { return; }
+fn update(number: &mut Number) -> &mut Number from number {
+    { let child: &mut Number = &mut *number; return move child; }
+}
+fn take(number: Number) -> Number { return move number; }
+fn main() -> i32 {
+    var number: Number = Number { empty: unit(), wide: 1, value: 0 };
+    let reference: &mut Number = update(&mut number);
+    reference.wide = 18446744073709551615;
+    reference.value = 42;
+    let moved: Number = take(move number);
+    if moved.wide == 18446744073709551615 { return moved.value; }
+    return 1;
+}

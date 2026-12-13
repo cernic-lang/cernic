@@ -52,6 +52,7 @@ fn base() -> Program {
     Program {
         structs: vec![],
         functions: vec![Function {
+            borrowed_return: None,
             name: "f".into(),
             parameters: vec![],
             result: Type::I32,

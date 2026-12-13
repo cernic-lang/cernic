@@ -27,6 +27,7 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
                 name: signature.name.clone(),
                 parameters: signature.parameters.clone(),
                 result: signature.result,
+                borrowed_return: signature.borrowed_return,
                 places: info
                     .locals
                     .iter()

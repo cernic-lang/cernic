@@ -1,0 +1,9 @@
+struct Resource { id: i32 }
+drop Resource(self) {}
+fn view(value: &Resource) -> &Resource from value { return value; }
+fn main() -> i32 {
+    let resource: Resource = Resource { id: 42 };
+    let reference: &Resource = view(&resource);
+    drop resource;
+    return reference.id;
+}

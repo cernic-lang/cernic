@@ -1,0 +1,9 @@
+fn identity(value: &mut i32) -> &mut i32 from value { return move value; }
+fn forward(value: &mut i32) -> &mut i32 from value { return identity(move value); }
+fn main() -> i32 {
+    var number: i32 = 10;
+    let reference: &mut i32 = forward(&mut number);
+    let moved: &mut i32 = move reference;
+    *moved = 42;
+    return number;
+}

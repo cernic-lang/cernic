@@ -1,0 +1,3 @@
+fn invalid(first: &i32, second: &i32) -> &i32 from first {
+    return second;
+}

@@ -57,6 +57,10 @@ Explicit early destruction consumes ownership, invalidates the binding, requires
 
 Destructors cannot be called as ordinary methods, resurrect or transfer the entire dying object, return an ordinary value or let references to it escape. Individual field moves are initially restricted; no duplicate cleanup. Ordinary recoverable errors cannot propagate out of automatic destructors. Handling/reporting failure and application-level completion follow [errors](errors.md#failure-guarantees-and-completion). Custom destruction is incompatible with Copy as defined in [memory](memory.md#ownership-copy-and-movement).
 
+### Borrowed results during cleanup
+
+For the implemented explicit borrowed-return subset, evaluate the return expression and establish its outgoing reference before normal-exit cleanup. Keep that operand live until return: cleanup cannot invalidate its origin or bypass ancestor restrictions. Validated outgoing transfer may end callee-local descriptors while preserving the caller-owned capability; it does not transfer referent destruction obligations or suppress unrelated cleanup. Reverse declaration ordering and conditional cleanup flags are unchanged. A cleanup panic aborts before the caller receives any result. Borrowed-return calls during assignment RHS evaluation obey the existing protected-destination rules, including pending argument dependencies; this adds no two-phase borrowing.
+
 ## Conditional initialization and cleanup
 
 Ordinary initialized-value operations require sufficient **static initialization evidence** on reachable paths. Conditional initialization must preserve the distinction between initialized and vacant paths. Destroy a value only on paths where it was initialized and still owns a cleanup obligation.

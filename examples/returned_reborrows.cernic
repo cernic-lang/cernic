@@ -1,0 +1,14 @@
+fn derive(value: &mut i32) -> &mut i32 from value {
+    let child: &mut i32 = &mut *value;
+    return move child;
+}
+
+fn main() -> i32 {
+    var number: i32 = 10;
+    let parent: &mut i32 = &mut number;
+    let child: &mut i32 = derive(&mut *parent);
+    *child = 20;
+    // The child's final use restores access through the parent.
+    *parent = *parent + 22;
+    return number;
+}

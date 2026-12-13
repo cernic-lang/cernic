@@ -26,6 +26,7 @@ pub struct Function {
     pub name: String,
     pub parameters: Vec<Type>,
     pub result: Type,
+    pub borrowed_return: Option<crate::semantic::BorrowedReturnContract>,
     pub places: Vec<Place>,
     pub scopes: Vec<Scope>,
     pub blocks: Vec<BasicBlock>,
@@ -246,11 +247,11 @@ impl fmt::Display for Program {
                 }
                 write!(f, "arg{i}: {ty}")?;
             }
-            writeln!(
-                f,
-                ") -> {} {{ // entry bb{}",
-                function.result, function.entry.0
-            )?;
+            write!(f, ") -> {}", function.result)?;
+            if let Some(contract) = function.borrowed_return {
+                write!(f, " from arg{}", contract.origin_parameter)?;
+            }
+            writeln!(f, " {{ // entry bb{}", function.entry.0)?;
             for (id, scope) in function.scopes.iter().enumerate() {
                 writeln!(
                     f,

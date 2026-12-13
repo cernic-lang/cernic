@@ -26,7 +26,7 @@ These subject documents are the authoritative homes of the consolidated accepted
 
 ## Existing implementation
 
-The root Cargo package (v0.7.0) contains the reusable compiler library and the `cernic` executable. Cernic's own implementation forbids unsafe Rust. The native backend uses Cranelift 0.137.1 and, on Windows MSVC, `find-msvc-tools` for toolchain discovery:
+The root Cargo package (v0.8.0) contains the reusable compiler library and the `cernic` executable. Cernic's own implementation forbids unsafe Rust. The native backend uses Cranelift 0.137.1 and, on Windows MSVC, `find-msvc-tools` for toolchain discovery:
 
 ```text
 cargo build
@@ -43,6 +43,8 @@ cargo run -- check examples/destruction.cernic
 cargo run -- ir examples/cleanup.cernic
 cargo run -- check examples/borrowing.cernic
 cargo run -- ir examples/reborrowing.cernic
+cargo run -- check examples/borrowed_returns.cernic
+cargo run -- ir examples/returned_reborrows.cernic
 cargo run -- build examples/hello.cernic
 cargo run -- build examples/maximum.cernic -o maximum.exe
 cargo run -- build examples/hello.cernic --emit obj
@@ -62,6 +64,8 @@ Nominal structs may declare `drop Resource(self) { ... }` with a restricted fiel
 
 Shared (`&T`) and exclusive (`&mut T`) references support whole-place borrowing, primitive dereferencing, borrowed function parameters and struct field access/mutation. Shared references copy; exclusive references move or explicitly reborrow with `&mut *parent`. CFG liveness ends loans after their last uses, retains possible origins at joins and keeps ancestors restricted while descendants remain live. Stable native stack storage preserves mutation visibility and destructor payloads without runtime borrow checking. The `borrowing` and `reborrowing` examples return 42. See the [supported subset and conservative limits](docs/spec/memory.md#implemented-static-borrowing-subset).
 
+Concrete functions can return references using a mandatory single-input contract, for example `fn view(value: &i32) -> &i32 from value { return value; }`. Shared returns copy access; exclusive returns require explicit movement of existing descriptors or an explicit reborrow. Each reachable return is checked against the declared origin, and callers retain only that argument's loan and ancestor dependencies. Forward calls, forwarding chains and recursion use declared contracts. Return operands stay live through cleanup; valid outgoing capabilities can survive callee-local descriptor termination. Both `borrowed_returns` and `returned_reborrows` return 42. Native pointers carry no runtime lifetime metadata. See [borrowed-return contracts](docs/spec/memory.md#explicit-borrowed-return-contracts) for the supported boundaries.
+
 `src/` separates source handling, diagnostics, lexing, parsing, syntax and semantic checking from CLI handling. Checking retains the AST, resolved identities, scope tree, expression types and widening records. `ir.rs`, `lowering.rs`, `binding_analysis.rs`, `loan_analysis.rs`, `cleanup.rs` and `ir_validation.rs` define, analyze, elaborate and independently validate a small three-address IR. Branches preserve short-circuit evaluation; internal places carry values across blocks. The [compiler notes](docs/architecture/compiler.md#current-typed-ir) describe the representation and validation boundary. `tests/` includes frontend, control-flow, lowering, malformed-IR and CLI tests with actual source fixtures.
 
 The development toolchain is pinned to Rust 1.99.1 with rustfmt and Clippy in `rust-toolchain.toml`, without pinning a host target. The production package declares Rust 1.97 as its minimum supported version; Rust 1.97.0 passed hosted tests on both supported platforms. Keep `Cargo.lock` in Git.
@@ -76,9 +80,9 @@ cargo test --locked --release --all-targets
 cargo +1.97.0 test --locked --all-targets
 ```
 
-[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests targeting `main`, and manual dispatch. Its primary matrix uses Windows Server 2025 x86-64 MSVC and Ubuntu 24.04 x86-64 GNU with Rust 1.99.1: production and separate laboratory formatting, debug/release tests and Clippy, plus standalone native example execution. A separate matrix tests production with Rust 1.97.0 and the committed dependency graph on both hosts. Historical baseline verification: all four jobs passed on `main` at `31a41b5` in hosted run #3 (8 minutes 55 seconds), verifying Windows and Linux native execution and Rust 1.97.0 compatibility. The v0.7 borrowing changes require their own hosted run; baseline results do not verify this feature. See [local reproduction and branch workflow](CONTRIBUTING.md).
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pull requests targeting `main`, and manual dispatch. Its primary matrix uses Windows Server 2025 x86-64 MSVC and Ubuntu 24.04 x86-64 GNU with Rust 1.99.1: production and separate laboratory formatting, debug/release tests and Clippy, plus standalone native example execution. A separate matrix tests production with Rust 1.97.0 and the committed dependency graph on both hosts. Historical baseline verification: all four jobs passed on `main` at `31a41b5` in hosted run #3 (8 minutes 55 seconds), verifying Windows and Linux native execution and Rust 1.97.0 compatibility. The v0.8 borrowed-return changes require their own hosted run; historical baseline results do not verify this feature. See [local reproduction and branch workflow](CONTRIBUTING.md).
 
-The frontend stops at the first error. Unreachable source is still checked but is not lowered. General inference, modules, borrowed returns, field-sensitive loans, reference-containing aggregates, nested aggregates and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
+The frontend stops at the first error. Unreachable source is still checked but is not lowered. General inference, modules, multiple return origins, field-sensitive loans, reference-containing aggregates, nested aggregates and general FFI remain future work. Textual IR is a development display, not a stable serialization format.
 
 ## Native builds and execution
 

@@ -121,6 +121,7 @@ impl Parser<'_> {
                         text: "unit".into(),
                         span: start,
                     },
+                    return_origin: None,
                     span: start.through(body.span),
                     body: body.statements,
                 });
@@ -141,7 +142,7 @@ impl Parser<'_> {
                 self.expect(Kind::Colon)?;
                 let ty = self.type_annotation()?;
                 parameters.push(Parameter { name, ty });
-                if !self.eat(Kind::Comma) {
+                if !self.eat(Kind::Comma) || self.at(Kind::RParen) {
                     break;
                 }
             }
@@ -149,6 +150,15 @@ impl Parser<'_> {
         self.expect(Kind::RParen)?;
         self.expect(Kind::Arrow)?;
         let result = self.type_annotation()?;
+        // Contextual keyword: existing identifiers named `from` remain valid.
+        let return_origin = if self.at(Kind::Ident)
+            && &self.text[self.current().span.start..self.current().span.end] == "from"
+        {
+            self.take();
+            Some(self.name()?)
+        } else {
+            None
+        };
         self.expect(Kind::LBrace)?;
         let mut body = Vec::new();
         while !self.at(Kind::RBrace) {
@@ -163,6 +173,7 @@ impl Parser<'_> {
             name,
             parameters,
             result,
+            return_origin,
             body,
             span: start.through(end),
         })

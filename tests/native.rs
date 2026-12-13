@@ -586,3 +586,28 @@ fn reborrows_restore_parents_and_preserve_read_modify_write() {
         assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
     }
 }
+
+#[test]
+fn borrowed_returns_execute_native_pointer_convention() {
+    for source in [
+        include_str!("../examples/borrowed_returns.cernic"),
+        include_str!("../examples/returned_reborrows.cernic"),
+        include_str!("fixtures/borrowing/returned_shared.cernic"),
+        include_str!("fixtures/borrowing/returned_exclusive.cernic"),
+        include_str!("fixtures/borrowing/returned_recursion.cernic"),
+        include_str!("fixtures/borrowing/returned_struct.cernic"),
+        "fn view(x: &mut i32) -> &i32 from x { return &*x; } fn main() -> i32 { var n: i32 = 10; let p: &mut i32 = &mut n; let c: &i32 = view(&mut *p); let old: i32 = *c; *p = 32; return old + n; }",
+        "fn unit() -> unit { return; } struct Empty { u: unit } fn e(x: &mut Empty) -> &mut Empty from x { return move x; } fn u(x: &unit) -> &unit from x { return x; } fn main() -> i32 { let zero: unit = unit(); let r: &unit = u(&zero); let value: unit = *r; var empty: Empty = Empty { u: value }; let q: &mut Empty = e(&mut empty); q.u = unit(); return 42; }",
+        "fn f(x: &mut u64) -> &mut u64 from x { return move x; } fn b(x: &bool) -> &bool from x { return x; } fn main() -> i32 { var n: u64 = 0; let r: &mut u64 = f(&mut n); *r = 18446744073709551615; let good: bool = n == 18446744073709551615; let result: &bool = b(&good); if *result { return 42; } return 0; }",
+        "fn f(x: &mut i32) -> &mut i32 from x { return &mut *x; } fn main() -> i32 { var n: i32 = 0; let p: &mut i32 = &mut n; while *p < 42 { let c: &mut i32 = f(&mut *p); *c = *c + 1; } return n; }",
+    ] {
+        let output = execute_text(source);
+        assert_eq!(output.status.code(), Some(42), "{source}\n{output:?}");
+    }
+    for flag in ["true", "false"] {
+        let output = execute_text(&format!(
+            "fn f(x: &i32, flag: bool) -> &i32 from x {{ if flag {{ {{ let c: &i32 = &*x; return c; }} }} return x; }} fn main() -> i32 {{ let a: i32 = 42; let b: i32 = 42; let r: &i32; if {flag} {{ r = f(&a, {flag}); }} else {{ r = f(&b, {flag}); }} return *r; }}"
+        ));
+        assert_eq!(output.status.code(), Some(42));
+    }
+}

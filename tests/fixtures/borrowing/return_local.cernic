@@ -1,0 +1,4 @@
+fn invalid(value: &i32) -> &i32 from value {
+    let local: i32 = 42;
+    return &local;
+}

@@ -58,6 +58,41 @@ fn successful_commands() {
 }
 
 #[test]
+fn borrowed_return_commands_expose_contracts_and_reject_invalid_source() {
+    for example in [
+        "examples/borrowed_returns.cernic",
+        "examples/returned_reborrows.cernic",
+    ] {
+        for command in ["check", "tokens", "ast", "ir"] {
+            let output = cli(&[command, example]);
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            if command == "ast" {
+                assert!(text.contains("return_origin: Some"));
+            }
+            if command == "ir" {
+                assert!(text.contains("from arg0"));
+            }
+        }
+    }
+    for (name, reason) in [
+        ("return_missing_origin", "explicit 'from'"),
+        ("return_local", "local place"),
+        ("return_wrong_input", "parameter #1 ('second')"),
+        ("return_escalation", "exclusive access"),
+        ("return_destroyed_origin", "conflicting access"),
+    ] {
+        let path = format!("tests/fixtures/borrowing/{name}.cernic");
+        let output = cli(&["check", &path]);
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(reason), "{text}");
+        assert!(text.contains(".cernic:"), "{text}");
+        assert!(!text.contains("compiler implementation error"));
+    }
+}
+
+#[test]
 fn invalid_source_usage_and_loading_fail_on_stderr() {
     for args in [
         vec!["check", "tests/fixtures/invalid/initializer.cernic"],

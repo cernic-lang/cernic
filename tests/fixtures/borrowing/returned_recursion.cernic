@@ -1,0 +1,18 @@
+fn shared(value: &i32, depth: i32) -> &i32 from value {
+    if depth == 0 { return value; }
+    return shared(value, depth - 1);
+}
+fn exclusive(value: &mut i32, depth: i32) -> &mut i32 from value {
+    if depth == 0 { return &mut *value; }
+    return mutual(move value, depth - 1);
+}
+fn mutual(value: &mut i32, depth: i32) -> &mut i32 from value {
+    return exclusive(move value, depth);
+}
+fn main() -> i32 {
+    var number: i32 = 10;
+    let reference: &mut i32 = exclusive(&mut number, 5);
+    *reference = 42;
+    let result: &i32 = shared(&number, 5);
+    return *result;
+}
