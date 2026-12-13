@@ -96,10 +96,12 @@ pub enum BinaryOp {
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
     Borrow {
+        field: Option<usize>,
         place: PlaceId,
         mutable: bool,
     },
     Reborrow {
+        field: Option<usize>,
         parent: PlaceId,
         mutable: bool,
     },
@@ -108,6 +110,19 @@ pub enum InstructionKind {
         field: Option<usize>,
     },
     ProtectRef(PlaceId),
+    ProtectField {
+        place: PlaceId,
+        field: usize,
+    },
+    ProtectRefField {
+        reference: PlaceId,
+        field: usize,
+    },
+    WriteField {
+        owner: PlaceId,
+        field: usize,
+        value: ValueId,
+    },
     WriteRef {
         reference: PlaceId,
         field: Option<usize>,
@@ -250,6 +265,9 @@ impl fmt::Display for Program {
             write!(f, ") -> {}", function.result)?;
             if let Some(contract) = function.borrowed_return {
                 write!(f, " from arg{}", contract.origin_parameter)?;
+                if let Some(field) = contract.field {
+                    write!(f, ".field{field}")?;
+                }
             }
             writeln!(f, " {{ // entry bb{}", function.entry.0)?;
             for (id, scope) in function.scopes.iter().enumerate() {
@@ -274,11 +292,23 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
-                        InstructionKind::Borrow { place, mutable } => {
-                            format!("borrow{} @{}", if *mutable { "_mut" } else { "" }, place.0)
+                        InstructionKind::Borrow {
+                            field,
+                            place,
+                            mutable,
+                        } => {
+                            format!(
+                                "borrow{} @{} field={field:?}",
+                                if *mutable { "_mut" } else { "" },
+                                place.0
+                            )
                         }
-                        InstructionKind::Reborrow { parent, mutable } => format!(
-                            "reborrow{} @{}",
+                        InstructionKind::Reborrow {
+                            field,
+                            parent,
+                            mutable,
+                        } => format!(
+                            "reborrow{} @{} field={field:?}",
                             if *mutable { "_mut" } else { "" },
                             parent.0
                         ),
@@ -290,6 +320,17 @@ impl fmt::Display for Program {
                             field,
                             value,
                         } => format!("write_ref @{} {field:?}, %{}", reference.0, value.0),
+                        InstructionKind::ProtectField { place, field } => {
+                            format!("protect_field @{}.field{}", place.0, field)
+                        }
+                        InstructionKind::ProtectRefField { reference, field } => {
+                            format!("protect_ref_field @{}.field{}", reference.0, field)
+                        }
+                        InstructionKind::WriteField {
+                            owner,
+                            field,
+                            value,
+                        } => format!("write_field @{}.field{}, %{}", owner.0, field, value.0),
                         InstructionKind::ProtectRef(p) => format!("protect_ref @{}", p.0),
                         InstructionKind::EndExpression => "end_expression".into(),
                         InstructionKind::Receiver(p) => format!("receiver @{}", p.0),

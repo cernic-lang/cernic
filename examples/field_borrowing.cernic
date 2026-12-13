@@ -1,0 +1,13 @@
+struct Point { x: i32, y: i32 }
+
+fn main() -> i32 {
+    var point: Point = Point { x: 0, y: 0 };
+    let x: &mut i32 = &mut point.x;
+    let y: &mut i32 = &mut point.y;
+    *x = 20;
+    *y = 21;
+
+    let saved_x: &i32 = &point.x;
+    point.y = point.y + 1;
+    return *saved_x + point.y;
+}

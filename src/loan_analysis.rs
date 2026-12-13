@@ -20,9 +20,40 @@ enum Origin {
     Place(usize),
     Parameter(usize),
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Region {
+    root: Origin,
+    field: Option<usize>,
+}
+impl Region {
+    fn overlaps(self, other: Self) -> bool {
+        self.root == other.root
+            && (self.field.is_none() || other.field.is_none() || self.field == other.field)
+    }
+    fn contains(self, other: Self) -> bool {
+        self.root == other.root && (self.field.is_none() || self.field == other.field)
+    }
+    fn project(self, field: Option<usize>) -> Option<Self> {
+        let result = if field.is_some() {
+            Self { field, ..self }
+        } else {
+            self
+        };
+        (field.is_none() || self.field.is_none())
+            .then_some(result)
+            .filter(|r| self.contains(*r))
+    }
+}
+fn overlap(a: &BTreeSet<Region>, b: &BTreeSet<Region>) -> bool {
+    a.iter().any(|a| b.iter().any(|b| a.overlaps(*b)))
+}
+fn projected(regions: &BTreeSet<Region>, field: Option<usize>) -> BTreeSet<Region> {
+    regions.iter().filter_map(|r| r.project(field)).collect()
+}
 struct Loan {
     mutable: bool,
-    origin: Option<Origin>,
+    regions: BTreeSet<Region>,
+    field: Option<usize>,
     parents: Set,
     parent_place: Option<usize>,
     span: Span,
@@ -60,23 +91,29 @@ fn validate_outgoing(
     let contract = f
         .borrowed_return
         .ok_or_else(|| error(span, "borrowed return requires an explicit origin contract"))?;
-    let required = BTreeSet::from([Origin::Parameter(contract.origin_parameter)]);
+    let required = BTreeSet::from([Region {
+        root: Origin::Parameter(contract.origin_parameter),
+        field: contract.field,
+    }]);
     if ids.is_empty() || ids.iter().any(|id| origins(*id, loans) != required) {
         let actual: BTreeSet<_> = ids.iter().flat_map(|id| origins(*id, loans)).collect();
-        let describe = |origin| match origin {
-            Origin::Parameter(p) => {
-                let name = f
-                    .places
-                    .iter()
-                    .find(|place| place.kind == PlaceKind::Parameter(p))
-                    .and_then(|place| place.name.as_deref())
-                    .unwrap_or("unnamed");
-                format!("parameter #{p} ('{name}')")
-            }
-            Origin::Place(p) => format!(
-                "local place #{p} ('{}')",
-                f.places[p].name.as_deref().unwrap_or("internal")
-            ),
+        let describe = |region: Region| {
+            let root = match region.root {
+                Origin::Parameter(p) => {
+                    let name = f
+                        .places
+                        .iter()
+                        .find(|place| place.kind == PlaceKind::Parameter(p))
+                        .and_then(|place| place.name.as_deref())
+                        .unwrap_or("unnamed");
+                    format!("parameter #{p} ('{name}')")
+                }
+                Origin::Place(p) => format!(
+                    "local place #{p} ('{}')",
+                    f.places[p].name.as_deref().unwrap_or("internal")
+                ),
+            };
+            format!("{root} field={:?}", region.field)
         };
         let actual = if actual.is_empty() {
             "unknown origin".into()
@@ -91,7 +128,10 @@ fn validate_outgoing(
             span,
             format!(
                 "borrowed return must derive exclusively from declared origin {}; returned {} derives from {actual}",
-                describe(Origin::Parameter(contract.origin_parameter)),
+                describe(Region {
+                    root: Origin::Parameter(contract.origin_parameter),
+                    field: contract.field
+                }),
                 f.result,
             ),
         ));
@@ -119,6 +159,7 @@ fn backwards(f: &Function, i: &Instruction, live: &mut Live) {
         }
         InstructionKind::ReadRef { reference, .. }
         | InstructionKind::WriteRef { reference, .. }
+        | InstructionKind::ProtectRefField { reference, .. }
         | InstructionKind::ProtectRef(reference)
         | InstructionKind::Reborrow {
             parent: reference, ..
@@ -172,8 +213,8 @@ fn forward(
                     .unwrap_or_default();
                 let id = i.result.unwrap().id.0;
                 if let Some(loan) = loans.get_mut(&id) {
-                    // Explicit attenuation in the callee creates a shared view
-                    // retaining the transferred exclusive capability as ancestor.
+                    // Projection or attenuation creates a derived result with the
+                    // transferred argument capability retained as ancestor.
                     let before = loan.parents.len();
                     loan.parents.extend(input);
                     changed = loan.parents.len() != before;
@@ -189,6 +230,19 @@ fn forward(
         }
         _ => Set::new(),
     };
+    if let Some(value) = i.result
+        && let Some(loan) = loans.get(&value.id.0)
+    {
+        let derived: BTreeSet<_> = loan
+            .parents
+            .iter()
+            .flat_map(|p| projected(&loans[p].regions, loan.field))
+            .collect();
+        let loan = loans.get_mut(&value.id.0).unwrap();
+        let before = loan.regions.len();
+        loan.regions.extend(derived);
+        changed |= before != loan.regions.len();
+    }
     match i.kind {
         InstructionKind::Store { place, value }
         | InstructionKind::Initialize { place, value }
@@ -224,11 +278,8 @@ fn lineage(id: usize, loans: &BTreeMap<usize, Loan>) -> Set {
     }
     result
 }
-fn origins(id: usize, loans: &BTreeMap<usize, Loan>) -> BTreeSet<Origin> {
-    lineage(id, loans)
-        .iter()
-        .filter_map(|id| loans[id].origin)
-        .collect()
+fn origins(id: usize, loans: &BTreeMap<usize, Loan>) -> BTreeSet<Region> {
+    loans[&id].regions.clone()
 }
 fn active(live: &Live, places: &[Set], values: &BTreeMap<usize, Set>) -> Set {
     live.iter()
@@ -256,13 +307,20 @@ fn conflict(span: Span, id: usize, loans: &BTreeMap<usize, Loan>) -> Diagnostic 
 }
 fn owner_access(
     p: usize,
+    field: Option<usize>,
     write: bool,
     active: &Set,
     loans: &BTreeMap<usize, Loan>,
     span: Span,
 ) -> Result<(), Diagnostic> {
     for id in active {
-        if origins(*id, loans).contains(&Origin::Place(p)) && (write || loans[id].mutable) {
+        if origins(*id, loans).iter().any(|r| {
+            r.overlaps(Region {
+                root: Origin::Place(p),
+                field,
+            })
+        }) && (write || loans[id].mutable)
+        {
             return Err(conflict(span, *id, loans));
         }
     }
@@ -270,6 +328,7 @@ fn owner_access(
 }
 fn reference_access(
     access: &Set,
+    field: Option<usize>,
     write: bool,
     active: &Set,
     loans: &BTreeMap<usize, Loan>,
@@ -280,7 +339,14 @@ fn reference_access(
     }
     for id in access {
         let ancestors = lineage(*id, loans);
-        let origin = origins(*id, loans);
+        let available = origins(*id, loans);
+        let origin = projected(&available, field);
+        if available.iter().any(|r| r.project(field).is_none()) {
+            return Err(error(
+                span,
+                "projected access exceeds capability containment",
+            ));
+        }
         if origin.is_empty() {
             return Err(error(span, "reference has no authorized origin"));
         }
@@ -288,7 +354,7 @@ fn reference_access(
             if access.contains(other) || ancestors.contains(other) {
                 continue;
             }
-            if !origin.is_disjoint(&origins(*other, loans)) && (write || loans[other].mutable) {
+            if overlap(&origin, &origins(*other, loans)) && (write || loans[other].mutable) {
                 return Err(conflict(span, *other, loans));
             }
         }
@@ -327,16 +393,30 @@ pub(crate) fn analyze(
         }
         for i in &block.instructions {
             let loan = match i.kind {
-                InstructionKind::Borrow { place, mutable } => Some(Loan {
+                InstructionKind::Borrow {
+                    field,
+                    place,
                     mutable,
-                    origin: Some(Origin::Place(place.0)),
+                } => Some(Loan {
+                    mutable,
+                    regions: [Region {
+                        root: Origin::Place(place.0),
+                        field,
+                    }]
+                    .into(),
+                    field: None,
                     parents: Set::new(),
                     parent_place: None,
                     span: i.span,
                 }),
-                InstructionKind::Reborrow { parent, mutable } => Some(Loan {
+                InstructionKind::Reborrow {
+                    field,
+                    parent,
                     mutable,
-                    origin: None,
+                } => Some(Loan {
+                    mutable,
+                    regions: BTreeSet::new(),
+                    field,
                     parents: Set::new(),
                     parent_place: Some(parent.0),
                     span: i.span,
@@ -344,7 +424,12 @@ pub(crate) fn analyze(
                 InstructionKind::Parameter(p) => match i.result.map(|v| v.ty) {
                     Some(Type::Reference { mutable, .. }) => Some(Loan {
                         mutable,
-                        origin: Some(Origin::Parameter(p)),
+                        regions: [Region {
+                            root: Origin::Parameter(p),
+                            field: None,
+                        }]
+                        .into(),
+                        field: None,
                         parents: Set::new(),
                         parent_place: None,
                         span: i.span,
@@ -355,10 +440,20 @@ pub(crate) fn analyze(
                     let callee = &program.functions[function.0];
                     callee
                         .borrowed_return
-                        .filter(|c| callee.result != callee.parameters[c.origin_parameter])
-                        .map(|_| Loan {
-                            mutable: false,
-                            origin: None,
+                        .filter(|c| {
+                            c.field.is_some()
+                                || matches!(
+                                    (callee.parameters[c.origin_parameter], callee.result),
+                                    (
+                                        Type::Reference { mutable: true, .. },
+                                        Type::Reference { mutable: false, .. }
+                                    )
+                                )
+                        })
+                        .map(|c| Loan {
+                            mutable: matches!(callee.result, Type::Reference { mutable: true, .. }),
+                            regions: BTreeSet::new(),
+                            field: c.field,
                             parents: Set::new(),
                             parent_place: None,
                             span: i.span,
@@ -451,7 +546,7 @@ pub(crate) fn analyze(
         }
         let mut state = inputs[bid].clone();
         let mut values = BTreeMap::new();
-        let mut binding = facts.inputs[bid].clone();
+        let mut protection = facts.protections[bid].clone();
         for (index, i) in block.instructions.iter().enumerate() {
             // A descendant keeps all delegated ancestor permissions active,
             // including an exclusive ancestor of a shared child.
@@ -460,20 +555,30 @@ pub(crate) fn analyze(
                 .flat_map(|id| lineage(*id, &loans))
                 .collect();
             let protected =
-                |access: &BTreeSet<Origin>, discharge: Option<usize>| -> Result<(), Diagnostic> {
-                    for (p, flags) in binding.iter().enumerate() {
-                        let overlaps = flags & binding_analysis::PROTECTED != 0
-                            && access.contains(&Origin::Place(p))
-                            || flags & binding_analysis::REF_PROTECTED != 0
-                                && Some(p) != discharge
-                                && state[p]
+                |access: &BTreeSet<Region>, discharge: Option<usize>| -> Result<(), Diagnostic> {
+                    for (p, alternatives) in protection.iter().enumerate() {
+                        for target in alternatives.iter().flatten() {
+                            if Some(p) == discharge {
+                                continue;
+                            }
+                            let target_regions = if target.borrowed {
+                                state[p]
                                     .iter()
-                                    .any(|id| !access.is_disjoint(&origins(*id, &loans)));
-                        if overlaps {
-                            return Err(error(
-                                i.span,
-                                "exclusive access conflicts with protected destination",
-                            ));
+                                    .flat_map(|id| projected(&origins(*id, &loans), target.field))
+                                    .collect()
+                            } else {
+                                [Region {
+                                    root: Origin::Place(p),
+                                    field: target.field,
+                                }]
+                                .into()
+                            };
+                            if overlap(access, &target_regions) {
+                                return Err(error(
+                                    i.span,
+                                    "exclusive access conflicts with protected destination region",
+                                ));
+                            }
                         }
                     }
                     Ok(())
@@ -481,20 +586,55 @@ pub(crate) fn analyze(
             match &i.kind {
                 InstructionKind::Borrow {
                     place,
+                    field,
                     mutable: true,
-                } => protected(&BTreeSet::from([Origin::Place(place.0)]), None)?,
+                } => protected(
+                    &[Region {
+                        root: Origin::Place(place.0),
+                        field: *field,
+                    }]
+                    .into(),
+                    None,
+                )?,
                 InstructionKind::Reborrow {
                     parent,
+                    field,
                     mutable: true,
+                } => {
+                    for id in &state[parent.0] {
+                        protected(&projected(&origins(*id, &loans), *field), None)?;
+                    }
                 }
-                | InstructionKind::ProtectRef(parent) => {
+                InstructionKind::ProtectRef(parent) => {
                     for id in &state[parent.0] {
                         protected(&origins(*id, &loans), None)?;
                     }
                 }
-                InstructionKind::WriteRef { reference, .. } => {
+                InstructionKind::ProtectRefField { reference, field } => {
                     for id in &state[reference.0] {
-                        protected(&origins(*id, &loans), Some(reference.0))?;
+                        protected(&projected(&origins(*id, &loans), Some(*field)), None)?;
+                    }
+                }
+                InstructionKind::ProtectField { place, field }
+                | InstructionKind::WriteField {
+                    owner: place,
+                    field,
+                    ..
+                } => {
+                    protected(
+                        &[Region {
+                            root: Origin::Place(place.0),
+                            field: Some(*field),
+                        }]
+                        .into(),
+                        Some(place.0),
+                    )?;
+                }
+                InstructionKind::WriteRef {
+                    reference, field, ..
+                } => {
+                    for id in &state[reference.0] {
+                        protected(&projected(&origins(*id, &loans), *field), Some(reference.0))?;
                     }
                 }
                 InstructionKind::Call { arguments, .. } => {
@@ -511,10 +651,16 @@ pub(crate) fn analyze(
                 _ => {}
             }
             match &i.kind {
-                InstructionKind::Borrow { place, mutable } => {
-                    owner_access(place.0, *mutable, &active, &loans, i.span)?
-                }
-                InstructionKind::Reborrow { parent, mutable } => {
+                InstructionKind::Borrow {
+                    field,
+                    place,
+                    mutable,
+                } => owner_access(place.0, *field, *mutable, &active, &loans, i.span)?,
+                InstructionKind::Reborrow {
+                    field,
+                    parent,
+                    mutable,
+                } => {
                     let id = i.result.unwrap().id.0;
                     if loans[&id]
                         .parents
@@ -526,20 +672,35 @@ pub(crate) fn analyze(
                             "conservative restriction: cyclic derived capability",
                         ));
                     }
-                    reference_access(&state[parent.0], *mutable, &active, &loans, i.span)?;
+                    reference_access(&state[parent.0], *field, *mutable, &active, &loans, i.span)?;
                 }
-                InstructionKind::ReadRef { reference, .. }
-                | InstructionKind::ProtectRef(reference) => {
-                    reference_access(&state[reference.0], false, &active, &loans, i.span)?
+                InstructionKind::ReadRef { reference, field } => {
+                    reference_access(&state[reference.0], *field, false, &active, &loans, i.span)?
                 }
-                InstructionKind::WriteRef { reference, .. } => {
-                    reference_access(&state[reference.0], true, &active, &loans, i.span)?
+                InstructionKind::ProtectRef(reference) => {
+                    reference_access(&state[reference.0], None, false, &active, &loans, i.span)?
                 }
-                InstructionKind::Field { owner, .. } => {
-                    owner_access(owner.0, false, &active, &loans, i.span)?
+                InstructionKind::ProtectRefField { reference, field } => reference_access(
+                    &state[reference.0],
+                    Some(*field),
+                    false,
+                    &active,
+                    &loans,
+                    i.span,
+                )?,
+                InstructionKind::WriteRef {
+                    reference, field, ..
+                } => reference_access(&state[reference.0], *field, true, &active, &loans, i.span)?,
+                InstructionKind::Field { owner, field }
+                | InstructionKind::ProtectField {
+                    place: owner,
+                    field,
+                } => owner_access(owner.0, Some(*field), false, &active, &loans, i.span)?,
+                InstructionKind::WriteField { owner, field, .. } => {
+                    owner_access(owner.0, Some(*field), true, &active, &loans, i.span)?
                 }
                 InstructionKind::Load(p) | InstructionKind::Protect(p) if !reference(f, *p) => {
-                    owner_access(p.0, false, &active, &loans, i.span)?
+                    owner_access(p.0, None, false, &active, &loans, i.span)?
                 }
                 InstructionKind::Move(p)
                 | InstructionKind::Destroy(p)
@@ -548,7 +709,7 @@ pub(crate) fn analyze(
                     if reference(f, *p) {
                         end_descriptor(p.0, &active, &loans, i.span)?;
                     } else {
-                        owner_access(p.0, true, &active, &loans, i.span)?;
+                        owner_access(p.0, None, true, &active, &loans, i.span)?;
                     }
                 }
                 InstructionKind::Store { place, .. }
@@ -557,7 +718,7 @@ pub(crate) fn analyze(
                     if reference(f, *place) {
                         end_descriptor(place.0, &active, &loans, i.span)?;
                     } else {
-                        owner_access(place.0, true, &active, &loans, i.span)?;
+                        owner_access(place.0, None, true, &active, &loans, i.span)?;
                     }
                 }
                 InstructionKind::EnterScope(s) | InstructionKind::ExitScope(s) => {
@@ -583,7 +744,7 @@ pub(crate) fn analyze(
                             if reference(f, PlaceId(p)) {
                                 end_descriptor(p, &descriptor_active, &loans, i.span)?;
                             } else {
-                                owner_access(p, true, &active, &loans, i.span)?;
+                                owner_access(p, None, true, &active, &loans, i.span)?;
                             }
                         }
                     }
@@ -596,12 +757,12 @@ pub(crate) fn analyze(
                         .collect();
                     for (index, access) in arguments.iter().enumerate() {
                         let write = access.iter().any(|id| loans[id].mutable);
-                        reference_access(access, write, &active, &loans, i.span)?;
+                        reference_access(access, None, write, &active, &loans, i.span)?;
                         for other in &arguments[..index] {
                             for a in *access {
                                 for b in *other {
                                     if (loans[a].mutable || loans[b].mutable)
-                                        && !origins(*a, &loans).is_disjoint(&origins(*b, &loans))
+                                        && overlap(&origins(*a, &loans), &origins(*b, &loans))
                                     {
                                         return Err(error(
                                             i.span,
@@ -616,7 +777,7 @@ pub(crate) fn analyze(
                 _ => {}
             }
             forward(program, f, i, &mut state, &mut values, &mut loans);
-            binding_analysis::transfer(f, i, &mut binding);
+            binding_analysis::transfer_protection(f, i, &mut protection);
         }
         if let Some(value) = outgoing {
             let ids = values.get(&value.0).cloned().unwrap_or_default();

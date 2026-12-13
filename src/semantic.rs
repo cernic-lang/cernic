@@ -113,6 +113,25 @@ pub struct Signature {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BorrowedReturnContract {
     pub origin_parameter: usize,
+    pub field: Option<usize>,
+}
+
+pub(crate) fn projected_type(
+    ty: Type,
+    field: Option<usize>,
+    structs: &[StructType],
+) -> Result<Type, &'static str> {
+    let Some(field) = field else {
+        return Ok(ty);
+    };
+    let Type::Struct(s) = ty else {
+        return Err("field projection requires a nominal struct");
+    };
+    structs
+        .get(s)
+        .and_then(|s| s.fields.get(field))
+        .map(|(_, ty)| *ty)
+        .ok_or("invalid field identity")
 }
 
 /// Shared by signature resolution and raw IR validation; never infers a contract.
@@ -120,6 +139,7 @@ pub(crate) fn validate_return_contract(
     parameters: &[Type],
     result: Type,
     contract: Option<BorrowedReturnContract>,
+    structs: &[StructType],
 ) -> Result<(), &'static str> {
     let Type::Reference { mutable, to } = result else {
         return if contract.is_some() {
@@ -139,7 +159,7 @@ pub(crate) fn validate_return_contract(
     else {
         return Err("borrowed return origin must be a reference parameter");
     };
-    if *input_to != to {
+    if projected_type(input_to.ty(), contract.field, structs)? != to.ty() {
         return Err("borrowed return referent must match its origin parameter");
     }
     if mutable && !input_mutable {
@@ -312,7 +332,10 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                     .parameters
                     .iter()
                     .position(|p| p.name.text == origin.text)
-                    .map(|origin_parameter| BorrowedReturnContract { origin_parameter })
+                    .map(|origin_parameter| BorrowedReturnContract {
+                        origin_parameter,
+                        field: None,
+                    })
                     .ok_or_else(|| {
                         error(
                             origin.span,
@@ -321,6 +344,24 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                     })
             })
             .transpose()?;
+        let mut borrowed_return = borrowed_return;
+        if let Some(field) = &function.return_field {
+            let contract = borrowed_return.as_mut().unwrap();
+            let input = type_name(&function.parameters[contract.origin_parameter].ty, &structs)?;
+            let Some(Type::Struct(nominal)) = input.referent() else {
+                return Err(error(
+                    field.span,
+                    "projected return requires a borrowed nominal struct input",
+                ));
+            };
+            contract.field = Some(
+                structs[nominal]
+                    .fields
+                    .iter()
+                    .position(|(name, _)| *name == field.text)
+                    .ok_or_else(|| error(field.span, "unknown return origin field"))?,
+            );
+        }
         let signature = Signature {
             name: function.name.text.clone(),
             parameters: function
@@ -332,16 +373,21 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             borrowed_return,
             declaration: function.name.span,
         };
-        validate_return_contract(&signature.parameters, signature.result, borrowed_return)
-            .map_err(|message| {
-                error(
-                    function
-                        .return_origin
-                        .as_ref()
-                        .map_or(function.result.span, |n| n.span),
-                    message,
-                )
-            })?;
+        validate_return_contract(
+            &signature.parameters,
+            signature.result,
+            borrowed_return,
+            &structs,
+        )
+        .map_err(|message| {
+            error(
+                function
+                    .return_origin
+                    .as_ref()
+                    .map_or(function.result.span, |n| n.span),
+                message,
+            )
+        })?;
         signatures.push(signature);
     }
     let mut functions = Vec::new();
@@ -531,8 +577,12 @@ impl Checker<'_> {
                 let ty = match &ungroup(target).kind {
                     ExprKind::Deref(reference) => self.reference_place(reference, true)?.1,
                     ExprKind::Field { owner, field } => {
-                        self.reference_place(owner, true)?;
                         let (local, index, ty) = self.field(owner, field)?;
+                        self.field_permission(local, true, target.span)?;
+                        self.info.uses.push(ResolvedUse {
+                            span: owner.span,
+                            target: Resolution::Local(local),
+                        });
                         self.info.uses.push(ResolvedUse {
                             span: field.span,
                             target: Resolution::Field(local, index),
@@ -712,7 +762,11 @@ impl Checker<'_> {
         })
     }
     fn field(&self, owner: &Expr, field: &Name) -> Result<(usize, usize, Type), Diagnostic> {
-        let name = place_name(owner).ok_or_else(|| {
+        let base = match &ungroup(owner).kind {
+            ExprKind::Deref(base) => base.as_ref(),
+            _ => owner,
+        };
+        let name = place_name(base).ok_or_else(|| {
             error(
                 owner.span,
                 "field access requires a local or parameter owner",
@@ -720,6 +774,9 @@ impl Checker<'_> {
         })?;
         let local = self.local(name)?;
         let ty = self.info.locals[local].ty;
+        if base.span != owner.span && ty.referent().is_none() {
+            return Err(error(owner.span, "expected reference type"));
+        }
         let Type::Struct(s) = ty.referent().unwrap_or(ty) else {
             return Err(error(field.span, "field access requires a struct"));
         };
@@ -729,6 +786,21 @@ impl Checker<'_> {
             .position(|(n, _)| n == &field.text)
             .ok_or_else(|| error(field.span, "unknown field"))?;
         Ok((local, index, self.structs[s].fields[index].1))
+    }
+    fn field_permission(&self, local: usize, mutable: bool, span: Span) -> Result<(), Diagnostic> {
+        self.owned_place(local, span)?;
+        let local = &self.info.locals[local];
+        let allowed = match local.ty {
+            Type::Reference { mutable, .. } => mutable,
+            _ => local.mutable,
+        };
+        if mutable && !allowed {
+            return Err(error(
+                span,
+                "field mutation or exclusive borrow requires a mutable owner or exclusive reference",
+            ));
+        }
+        Ok(())
     }
     fn reference_place(
         &mut self,
@@ -763,10 +835,22 @@ impl Checker<'_> {
     fn expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
         let ty = match &expr.kind {
             ExprKind::Borrow { mutable, operand } => {
-                let base = if let ExprKind::Deref(parent) = &ungroup(operand).kind {
+                let base = if let ExprKind::Field { owner, field } = &ungroup(operand).kind {
+                    let (local, index, ty) = self.field(owner, field)?;
+                    self.field_permission(local, *mutable, operand.span)?;
+                    self.info.uses.push(ResolvedUse {
+                        span: owner.span,
+                        target: Resolution::Local(local),
+                    });
+                    self.info.uses.push(ResolvedUse {
+                        span: field.span,
+                        target: Resolution::Field(local, index),
+                    });
+                    ty
+                } else if let ExprKind::Deref(parent) = &ungroup(operand).kind {
                     self.reference_place(parent, *mutable)?.1
                 } else {
-                    let name = place_name(operand).ok_or_else(|| error(operand.span, "borrow requires a whole owner; field and temporary borrowing are unsupported"))?;
+                    let name = place_name(operand).ok_or_else(|| error(operand.span, "borrow requires a whole owner or supported field; temporary borrowing is unsupported"))?;
                     let id = self.local(name)?;
                     self.owned_place(id, operand.span)?;
                     let local = &self.info.locals[id];

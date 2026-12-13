@@ -13,13 +13,15 @@ const MOVED: u8 = 8;
 pub(crate) const PROTECTED: u8 = 16;
 const UNPROTECTED: u8 = 32;
 pub(crate) const REF_PROTECTED: u8 = 64;
-const ANY_PROTECTED: u8 = PROTECTED | REF_PROTECTED;
+pub(crate) const FIELD_PROTECTED: u8 = 128;
+const ANY_PROTECTED: u8 = PROTECTED | REF_PROTECTED | FIELD_PROTECTED;
 pub(crate) const PROTECTION: u8 = ANY_PROTECTED | UNPROTECTED;
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
 
 pub(crate) struct Analysis {
+    pub protections: Vec<ProtectionState>,
     pub inputs: Vec<Vec<u8>>,
     pub reachable: Vec<bool>,
 }
@@ -72,6 +74,9 @@ pub(crate) fn analyze(
                 | InstructionKind::ReadRef { reference: p, .. }
                 | InstructionKind::WriteRef { reference: p, .. }
                 | InstructionKind::ProtectRef(p)
+                | InstructionKind::ProtectRefField { reference: p, .. }
+                | InstructionKind::ProtectField { place: p, .. }
+                | InstructionKind::WriteField { owner: p, .. }
                 | InstructionKind::Declare(p)
                 | InstructionKind::Receiver(p)
                 | InstructionKind::Destroy(p)
@@ -197,11 +202,27 @@ pub(crate) fn analyze(
             if let InstructionKind::Store { place, .. }
             | InstructionKind::Initialize { place, .. }
             | InstructionKind::Replace { place, .. } = i.kind
-                && state[place.0] & REF_PROTECTED != 0
+                && state[place.0] & (REF_PROTECTED | FIELD_PROTECTED) != 0
             {
                 return Err(error(
                     i.span,
                     "cannot replace a protected reference descriptor",
+                ));
+            }
+            if let InstructionKind::ProtectField { place, .. }
+            | InstructionKind::ProtectRefField {
+                reference: place, ..
+            } = i.kind
+                && state[place.0] & ANY_PROTECTED != 0
+            {
+                return Err(error(i.span, "destination already protected"));
+            }
+            if let InstructionKind::WriteField { owner, .. } = i.kind
+                && state[owner.0] & PROTECTION != FIELD_PROTECTED
+            {
+                return Err(error(
+                    i.span,
+                    "field write requires definite destination protection",
                 ));
             }
             if let InstructionKind::WriteRef { reference, .. } = i.kind
@@ -212,11 +233,7 @@ pub(crate) fn analyze(
                     "borrowed write requires definite destination protection",
                 ));
             }
-            if let InstructionKind::Borrow {
-                place,
-                mutable: true,
-            }
-            | InstructionKind::ProtectRef(place) = i.kind
+            if let InstructionKind::ProtectRef(place) = i.kind
                 && state[place.0] & ANY_PROTECTED != 0
             {
                 return Err(error(
@@ -275,6 +292,9 @@ pub(crate) fn analyze(
                 | InstructionKind::ReadRef { reference: p, .. }
                 | InstructionKind::WriteRef { reference: p, .. }
                 | InstructionKind::ProtectRef(p)
+                | InstructionKind::ProtectRefField { reference: p, .. }
+                | InstructionKind::ProtectField { place: p, .. }
+                | InstructionKind::WriteField { owner: p, .. }
                 | InstructionKind::Load(p)
                 | InstructionKind::Destroy(p)
                 | InstructionKind::Cleanup(p)
@@ -347,7 +367,9 @@ pub(crate) fn analyze(
             ));
         }
     }
+    let protections = analyze_protections(f, &visited)?;
     Ok(Analysis {
+        protections,
         inputs,
         reachable: visited,
     })
@@ -356,7 +378,12 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
     match i.kind {
         InstructionKind::Declare(p) => state[p.0] = VACANT | UNPROTECTED,
         InstructionKind::Protect(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | PROTECTED,
-        InstructionKind::ProtectRef(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | REF_PROTECTED,
+        InstructionKind::ProtectField { place: p, .. } => {
+            state[p.0] = (state[p.0] & !UNPROTECTED) | FIELD_PROTECTED
+        }
+        InstructionKind::ProtectRefField { reference: p, .. } | InstructionKind::ProtectRef(p) => {
+            state[p.0] = (state[p.0] & !UNPROTECTED) | REF_PROTECTED
+        }
         InstructionKind::Move(p) => state[p.0] = MOVED | (state[p.0] & PROTECTION),
         InstructionKind::Destroy(p) | InstructionKind::Cleanup(p) => {
             state[p.0] = MOVED | (state[p.0] & PROTECTION)
@@ -366,7 +393,10 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
                 state[p.0] = (state[p.0] & !INITIALIZED) | MOVED;
             }
         }
-        InstructionKind::WriteRef { reference, .. } => {
+        InstructionKind::WriteField {
+            owner: reference, ..
+        }
+        | InstructionKind::WriteRef { reference, .. } => {
             state[reference.0] = (state[reference.0] & !PROTECTION) | UNPROTECTED
         }
         InstructionKind::Receiver(p) => state[p.0] = INITIALIZED | UNPROTECTED,
@@ -512,4 +542,134 @@ fn validate_cleanup(
         _ => {}
     }
     Ok(())
+}
+
+/// Precise may alternatives complement occupancy flags. None means unprotected;
+/// retaining it at a join prevents possible protection becoming definite.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Protection {
+    pub borrowed: bool,
+    pub field: Option<usize>,
+}
+pub(crate) type ProtectionState = Vec<std::collections::BTreeSet<Option<Protection>>>;
+pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut ProtectionState) {
+    let installation = match i.kind {
+        InstructionKind::Protect(p) => Some((
+            p,
+            Some(Protection {
+                borrowed: false,
+                field: None,
+            }),
+        )),
+        InstructionKind::ProtectRef(p) => Some((
+            p,
+            Some(Protection {
+                borrowed: true,
+                field: None,
+            }),
+        )),
+        InstructionKind::ProtectField { place, field } => Some((
+            place,
+            Some(Protection {
+                borrowed: false,
+                field: Some(field),
+            }),
+        )),
+        InstructionKind::ProtectRefField { reference, field } => Some((
+            reference,
+            Some(Protection {
+                borrowed: true,
+                field: Some(field),
+            }),
+        )),
+        InstructionKind::WriteField { owner: place, .. }
+        | InstructionKind::WriteRef {
+            reference: place, ..
+        }
+        | InstructionKind::Store { place, .. }
+        | InstructionKind::Initialize { place, .. }
+        | InstructionKind::Replace { place, .. } => Some((place, None)),
+        _ => None,
+    };
+    if let Some((p, protection)) = installation {
+        state[p.0] = [protection].into();
+    }
+    if let InstructionKind::EnterScope(s) | InstructionKind::ExitScope(s) = i.kind {
+        for (p, set) in f.places.iter().zip(state) {
+            let mut scope = Some(p.scope);
+            while let Some(id) = scope {
+                if id == s {
+                    *set = [None].into();
+                    break;
+                }
+                scope = f.scopes[id].parent;
+            }
+        }
+    }
+}
+fn analyze_protections(
+    f: &Function,
+    reachable: &[bool],
+) -> Result<Vec<ProtectionState>, Diagnostic> {
+    let mut inputs = vec![vec![std::collections::BTreeSet::new(); f.places.len()]; f.blocks.len()];
+    inputs[f.entry.0] = vec![[None].into(); f.places.len()];
+    loop {
+        let mut changed = false;
+        for (bid, block) in f.blocks.iter().enumerate() {
+            if !reachable[bid] {
+                continue;
+            }
+            let mut state = inputs[bid].clone();
+            for i in &block.instructions {
+                transfer_protection(f, i, &mut state);
+            }
+            for next in block.terminator.as_ref().unwrap().kind.successors() {
+                for (out, incoming) in state.iter().zip(&mut inputs[next.0]) {
+                    let before = incoming.len();
+                    incoming.extend(out);
+                    changed |= before != incoming.len();
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (bid, block) in f.blocks.iter().enumerate() {
+        if !reachable[bid] {
+            continue;
+        }
+        let mut state = inputs[bid].clone();
+        for i in &block.instructions {
+            let discharge = match i.kind {
+                InstructionKind::WriteField { owner, field, .. } => Some((
+                    owner,
+                    Protection {
+                        borrowed: false,
+                        field: Some(field),
+                    },
+                )),
+                InstructionKind::WriteRef {
+                    reference, field, ..
+                } => Some((
+                    reference,
+                    Protection {
+                        borrowed: true,
+                        field,
+                    },
+                )),
+                _ => None,
+            };
+            if let Some((p, required)) = discharge
+                && state[p.0] != [Some(required)].into()
+            {
+                return Err(error(
+                    i.span,
+                    "field write requires definite matching protected region",
+                ));
+            }
+            transfer_protection(f, i, &mut state);
+        }
+    }
+    Ok(inputs)
 }

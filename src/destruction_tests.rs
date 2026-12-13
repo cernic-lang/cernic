@@ -425,3 +425,25 @@ fn panic_during_borrowed_return_cleanup_prevents_delivery() {
     assert_eq!(events, [7]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
 }
+
+#[test]
+fn field_mutation_and_projected_return_cleanup_preserve_whole_obligations() {
+    trace(
+        "fn project(x: &mut R, flag: bool, owned: R) -> &mut i32 from x.id { let outer: R = R { id: 2 }; let conditional: R; if flag { conditional = R { id: 3 }; } { let inner: R = R { id: 4 }; return &mut x.id; } } fn run(flag: bool) -> unit { var owner: R = R { id: 0 }; owner.id = 10; let direct: &mut i32 = &mut owner.id; *direct = 11; let result: &mut i32 = project(&mut owner, flag, R { id: 1 }); record(*result); *result = 42; let moved: R = move owner; owner = R { id: 5 }; owner.id = 6; return; } fn main() -> unit { run(true); run(false); return; }",
+        &[4, 3, 2, 1, 11, 42, 6, 4, 2, 1, 11, 42, 6],
+    );
+    let (events, output) = native(
+        "struct Pair { x: i32, y: i32 } drop Pair(self) { record(self.x); record(self.y); } fn record(id: i32) -> unit { return; } fn main() -> unit { var p: Pair = Pair { x: 0, y: 0 }; let x: &mut i32 = &mut p.x; let y: &mut i32 = &mut p.y; *x = 20; *y = 22; record(1); p.x = 21; let parent: &mut Pair = &mut p; parent.y = 23; p = Pair { x: 40, y: 2 }; return; }",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [1, 21, 23, 40, 2]);
+}
+#[test]
+fn panic_during_projected_return_cleanup_prevents_delivery() {
+    let (events, output) = native(
+        "struct R { id: i32 } drop R(self) { record(self.id); let fail: i32 = 1 / 0; } fn record(id: i32) -> unit { return; } fn f(x: &R) -> &i32 from x.id { let local: R = R { id: 7 }; return &x.id; } fn main() -> unit { let owner: R = R { id: 42 }; let result: &i32 = f(&owner); record(*result); return; }",
+    );
+    assert!(!output.status.success());
+    assert_eq!(events, [7]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
+}
