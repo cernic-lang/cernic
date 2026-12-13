@@ -488,3 +488,71 @@ fn loop_arithmetic_panics_and_noncompleting_functions_compile() {
     let dir = directory();
     assert!(compile(&root.join("infinite.cernic"), dir.path()).is_file());
 }
+
+#[test]
+fn explicit_primitive_initialization_executes() {
+    let dir = directory();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/initialization.cernic");
+    let output = bounded(Command::new(compile(&path, dir.path())));
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+}
+
+#[test]
+fn primitive_struct_construction_calls_and_indirect_returns_execute() {
+    let text = "struct Point { x: i32, y: i64, flag: bool, u: unit, } struct EmptyPayload { u: unit } fn unit() -> unit { return; } fn make() -> Point { return Point { y: 22, x: 20, flag: true, u: unit(), }; } fn total(p: Point, q: Point) -> i32 { if p.x + q.x != 40 || p.y + q.y != 44 || !p.flag { return 1; } return 42; } fn empty() -> EmptyPayload { return EmptyPayload { u: unit() }; } fn consume(p: EmptyPayload) -> unit { return p.u; } fn main() -> i32 { consume(empty()); return total(make(), make()); }";
+    let output = execute_text(text);
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+}
+
+#[test]
+fn ownership_transfers_native_loops_reinitialization_and_argument_order() {
+    let dir = directory();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/ownership.cernic");
+    assert_eq!(
+        bounded(Command::new(compile(&path, dir.path())))
+            .status
+            .code(),
+        Some(42)
+    );
+    let text = "struct P { n: i64, yes: bool } fn take(a: i64, p: P, b: bool) -> i32 { if a != p.n || !b { return 99; } return 42; } fn main() -> i32 { var p: P = P { n: 0, yes: true }; var i: i32 = 0; while i < 4 { let old: P = move p; p = P { n: old.n + 1, yes: old.yes }; i = i + 1; } let n: i64 = p.n; return take(n, move p, true && (false || true)); }";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+    let bad = "struct P { n: i32 } fn f(p: P, n: i32) -> i32 { return n; } fn main() -> i32 { let p: P = P { n: 42 }; return f(move p, p.n); }";
+    assert!(cernic::check(&Source::new("order", bad)).is_err());
+}
+
+#[test]
+fn aggregate_construction_order_widths_and_nominal_unit_ownership() {
+    let text = "struct Mixed { signed: i64, unsigned: u64, small: u32, yes: bool, empty: unit } fn unit() -> unit { return; } fn make() -> Mixed { return Mixed { unsigned: 18446744073709551615, empty: unit(), yes: false || true, signed: -9223372036854775808, small: 4294967295 }; } fn main() -> i32 { let original: Mixed = make(); let p: Mixed = move original; if p.signed != -9223372036854775808 || p.unsigned != 18446744073709551615 || p.small != 4294967295 || !p.yes { return 1; } return 42; }";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+    let text = "struct Pair { x: i32, y: i32 } fn first() -> i32 { return 1 / 0; } fn second() -> i32 { return 2147483647 + 1; } fn main() -> i32 { let p: Pair = Pair { y: first(), x: second() }; return p.x; }";
+    expect_panic(execute_text(text), "division by zero");
+}
+
+#[test]
+fn ownership_fixture_errors_are_rejected_by_check_cli() {
+    for name in [
+        "uninitialized",
+        "implicit_move",
+        "use_after_move",
+        "immutable_reinitialization",
+        "loop_move",
+    ] {
+        let dir = directory();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ownership")
+            .join(format!("{name}.cernic"));
+        let output = bounded(cli(dir.path(), &["check".as_ref(), path.as_os_str()]));
+        assert!(!output.status.success(), "{name}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Semantic"), "{name}: {error}");
+        assert!(!error.contains("compiler implementation error"), "{error}");
+    }
+}
+
+#[test]
+fn protected_assignments_survive_short_circuit_rhs_and_loop_reentry() {
+    let text = "fn main() -> i32 { var n: i32 = 0; var b: bool = false; while n < 4 { b = n < 2 || (n == 3 && true); let old: i32 = move n; n = old + 1; } if b { return 42; } return 1; }";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+    let text = "struct P { value: bool } fn make(b: bool) -> P { return P { value: b }; } fn main() -> i32 { var p: P = make(false); p = make(true && (false || true)); if p.value { return 42; } return 1; }";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+}

@@ -1,0 +1,9 @@
+struct Point { x: i32, y: i32 }
+fn create_point() -> Point { return Point { x: 20, y: 22 }; }
+fn calculate(point: Point) -> i32 { return point.x + point.y; }
+fn main() -> i32 {
+    let original: Point;
+    original = create_point();
+    let destination: Point = move original;
+    return calculate(move destination);
+}

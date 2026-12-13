@@ -50,6 +50,7 @@ fn place() -> Place {
 }
 fn base() -> Program {
     Program {
+        structs: vec![],
         functions: vec![Function {
             name: "f".into(),
             parameters: vec![],
@@ -381,52 +382,45 @@ fn enter_scope(scope: usize) -> Instruction {
 
 #[test]
 fn scope_reentry_kills_prior_iteration_and_descendant_initialization() {
-    let mut p = base();
-    let f = &mut p.functions[0];
-    f.scopes.push(Scope {
-        parent: Some(0),
-        span: SPAN,
-    });
-    f.scopes.push(Scope {
-        parent: Some(1),
-        span: SPAN,
-    });
-    f.places[0].scope = 2;
-    f.blocks[0].instructions.push(store(0, 0));
-    f.blocks[0].terminator = term(TerminatorKind::Jump(BlockId(1)));
-    f.blocks.push(BasicBlock {
-        instructions: vec![
-            enter_scope(1),
-            instruction(1, Type::I32, InstructionKind::Load(PlaceId(0))),
-            store(0, 1),
-        ],
-        terminator: term(TerminatorKind::Jump(BlockId(1))),
-    });
-    // Both entry and back edge carry an initialized place, but it belongs to
-    // the prior dynamic scope instance, including descendant scopes.
-    rejects(&p, "uninitialized place");
-    p.functions[0].blocks[1]
-        .instructions
-        .splice(1..1, [constant(2, 7), store(0, 2)]);
+    let source = Source::new(
+        "scope",
+        "fn f() -> i32 { var n: i32 = 0; loop { let x: i32 = 42; if n == 1 { return x; } n = n + 1; } }",
+    );
+    let valid = cernic::lowering::lower(&cernic::check(&source).unwrap()).unwrap();
+    let mut p = valid.program().clone();
     validate(&p).unwrap();
-    // Entering a child does not invalidate an outer place.
-    p.functions[0].places[0].scope = 0;
-    p.functions[0].blocks[1].instructions.drain(1..3);
-    validate(&p).unwrap();
-    for marker in [enter_scope(0), enter_scope(99)] {
-        let mut bad = p.clone();
-        bad.functions[0].blocks[1].instructions[0] = marker;
-        assert!(validate(&bad).is_err());
+    // Remove the local's initialization; a declaration does not create a value.
+    for block in &mut p.functions[0].blocks {
+        block.instructions.retain(|i| {
+            !matches!(
+                i.kind,
+                InstructionKind::Store {
+                    place: PlaceId(1),
+                    ..
+                }
+            )
+        });
     }
-    let mut bad = p.clone();
-    bad.functions[0].blocks[1].instructions[0].result = Some(Value {
-        id: ValueId(99),
-        ty: Type::Unit,
-    });
-    rejects(&bad, "result type/presence");
-    let mut bad = p;
-    bad.functions[0].blocks[1].instructions[0].scope = 2;
-    rejects(&bad, "invalid scope entry");
+    rejects(&p, "uninitialized place");
+    let mut p = valid.program().clone();
+    for block in &mut p.functions[0].blocks {
+        block
+            .instructions
+            .retain(|i| !matches!(i.kind, InstructionKind::ExitScope(_)));
+    }
+    assert!(validate(&p).is_err());
+    let mut p = valid.program().clone();
+    for block in &mut p.functions[0].blocks {
+        block
+            .instructions
+            .retain(|i| !matches!(i.kind, InstructionKind::EnterScope(_)));
+    }
+    assert!(validate(&p).is_err());
+    let mut p = base();
+    p.functions[0].blocks[0]
+        .instructions
+        .insert(0, enter_scope(0));
+    rejects(&p, "invalid scope entry");
 }
 
 #[test]
@@ -457,4 +451,148 @@ fn cyclic_joins_zero_iteration_and_unreachable_predecessors() {
         instruction(8, Type::I32, InstructionKind::Load(PlaceId(0))),
     );
     rejects(&p, "uninitialized place");
+}
+
+fn protection_diamond() -> Program {
+    let mut p = diamond();
+    let f = &mut p.functions[0];
+    f.places[0].kind = PlaceKind::Local;
+    f.places[0].name = Some("destination".into());
+    let mut declare = store(0, 0);
+    declare.kind = InstructionKind::Declare(PlaceId(0));
+    f.blocks[0]
+        .instructions
+        .extend([declare, constant(10, 1), store(0, 10)]);
+    f.blocks[1].instructions.clear();
+    f.blocks[2].instructions.clear();
+    f.blocks[3]
+        .instructions
+        .splice(0..0, [constant(11, 42), store(0, 11)]);
+    p
+}
+fn protect() -> Instruction {
+    let mut i = store(0, 0);
+    i.kind = InstructionKind::Protect(PlaceId(0));
+    i
+}
+#[test]
+fn replacement_requires_protection_on_every_incoming_path() {
+    let mut p = protection_diamond();
+    p.functions[0].blocks[1].instructions.push(protect());
+    rejects(&p, "protection");
+}
+
+#[test]
+fn protection_joins_reject_inconsistent_establishment_and_discharge() {
+    let mut p = protection_diamond();
+    p.functions[0].blocks[1].instructions.push(protect());
+    // Reestablishment after a mixed join would duplicate an existing obligation.
+    p.functions[0].blocks[3].instructions.insert(0, protect());
+    rejects(&p, "already protected");
+    let mut p = protection_diamond();
+    p.functions[0].blocks[1]
+        .instructions
+        .extend([protect(), protect()]);
+    rejects(&p, "already protected");
+    // Even first initialization must not silently discharge protection on only
+    // some paths. Remove the entry initialization while retaining activation.
+    let mut p = protection_diamond();
+    p.functions[0].blocks[0].instructions.pop();
+    p.functions[0].blocks[1].instructions.push(protect());
+    rejects(&p, "protection");
+    let mut p = protection_diamond();
+    for b in [1, 2] {
+        p.functions[0].blocks[b].instructions.push(protect());
+    }
+    validate(&p).unwrap();
+    // A second replacement cannot reuse the obligation discharged by the first.
+    p.functions[0].blocks[3]
+        .instructions
+        .insert(2, store(0, 11));
+    rejects(&p, "protected destination");
+}
+
+#[test]
+fn possible_protection_still_forbids_movement() {
+    let mut p = protection_diamond();
+    p.functions[0].blocks[1].instructions.push(protect());
+    p.functions[0].blocks[3].instructions =
+        vec![instruction(3, Type::I32, InstructionKind::Move(PlaceId(0)))];
+    rejects(&p, "cannot move protected");
+}
+
+#[test]
+fn scope_exits_and_returns_cannot_abandon_protection() {
+    let mut p = protection_diamond();
+    p.functions[0].blocks[1].instructions.push(protect());
+    p.functions[0].blocks[3].instructions.drain(0..2);
+    rejects(&p, "protection at function return");
+    let source = Source::new(
+        "scope",
+        "fn f() -> i32 { { var x: i32 = 1; x = 2; } return 42; }",
+    );
+    let mut p = cernic::lowering::lower(&cernic::check(&source).unwrap())
+        .unwrap()
+        .program()
+        .clone();
+    let instructions = &mut p.functions[0].blocks[0].instructions;
+    let start = instructions
+        .iter()
+        .position(|i| matches!(i.kind, InstructionKind::Protect(_)))
+        .unwrap();
+    let store = instructions
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, i)| matches!(i.kind, InstructionKind::Store { .. }))
+        .unwrap()
+        .0;
+    instructions.remove(store);
+    rejects(&p, "protection at scope exit");
+}
+
+#[test]
+fn cyclic_protection_requires_balanced_each_iteration() {
+    let mut p = protection_diamond();
+    for b in [1, 2] {
+        p.functions[0].blocks[b].instructions.push(protect());
+    }
+    p.functions[0].blocks[3].terminator = term(TerminatorKind::Jump(BlockId(1)));
+    validate(&p).unwrap();
+    // Omitting discharge carries an obligation back into its establishment.
+    let mut missing_discharge = p.clone();
+    missing_discharge.functions[0].blocks[3]
+        .instructions
+        .remove(1);
+    rejects(&missing_discharge, "already protected");
+    // A back edge cannot supply missing first-entry protection.
+    p.functions[0].blocks[1].instructions.clear();
+    rejects(&p, "protection");
+}
+
+#[test]
+fn protection_is_for_user_locals_not_parameters_or_internal_storage() {
+    let mut p = base();
+    p.functions[0].blocks[0].instructions.insert(0, protect());
+    rejects(&p, "internal temporary");
+    let source = Source::new("parameter", "fn f(x: i32) -> i32 { return x; }");
+    let mut p = cernic::lowering::lower(&cernic::check(&source).unwrap())
+        .unwrap()
+        .program()
+        .clone();
+    p.functions[0].blocks[0].instructions.insert(2, protect());
+    rejects(&p, "parameter is not a protection destination");
+}
+
+#[test]
+fn unreachable_protection_does_not_weaken_reachable_facts() {
+    let mut p = protection_diamond();
+    for b in [1, 2] {
+        p.functions[0].blocks[b].instructions.push(protect());
+    }
+    p.functions[0].blocks.push(BasicBlock {
+        instructions: vec![],
+        terminator: term(TerminatorKind::Jump(BlockId(3))),
+    });
+    validate(&p).unwrap();
 }

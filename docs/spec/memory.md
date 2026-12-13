@@ -66,6 +66,10 @@ Track successfully established semantic fields/elements and active-variant oblig
 
 Storage and value lifetimes are independent. Reinitialization never revives old value relationships or old access authorization. Current state, transition history and semantic location are distinct; persistent place identity cannot preserve expired enclosing construction/value authority. Copy/move/return and permitted partial transfer update applicable states; unchanged components remain initialized, but initialization tracking alone does not authorize a transfer. Rejected validation and recoverable failure after construction began are distinct, with operation-specific commitment/cleanup rather than universal rollback. [Execution](execution.md) specifies cleanup and replacement behavior.
 
+### Implemented binding instances
+
+An immutable binding may initialize at most once per dynamic binding instance. Its initialization history remains set after a move, independently of current value existence. Mutable bindings may reinitialize after movement. For the current primitive and primitive-field struct subset, which has no observable destruction obligations, mutable assignment is permitted when reachable incoming paths disagree about initialization. Initialization completes only after the RHS completes. A fresh lexical scope instance resets declaration activity and history; it does not revive a prior instance's value. These facts are established statically, without runtime moved flags or ownership registries.
+
 ## Shared ownership and allocation
 
 Shared ownership is explicit reference-counted ownership, primarily through library abstractions with trusted support. Ordinary owners have no mandatory counting cost. Additional strong ownership is explicit; moves do not increment ownership. Distinct non-atomic local and synchronized/atomic thread-safe sharing are intended. Thread-safe bookkeeping does not establish thread-safe data access or destruction; transfer, sharing and affinity constraints remain separate.

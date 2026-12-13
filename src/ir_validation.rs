@@ -20,6 +20,19 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
+    let mut type_names = HashSet::new();
+    for structure in &program.structs {
+        require(type_names.insert(&structure.name), "duplicate nominal type")?;
+        require(!structure.fields.is_empty(), "empty struct")?;
+        let mut fields = HashSet::new();
+        for (name, ty) in &structure.fields {
+            require(fields.insert(name), "duplicate field")?;
+            require(
+                !matches!(ty, Type::Struct(_)),
+                "unsupported aggregate field type",
+            )?;
+        }
+    }
     let mut names = HashSet::new();
     for (id, function) in program.functions.iter().enumerate() {
         require(names.insert(&function.name), "duplicate function name")?;
@@ -30,6 +43,16 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
 }
 fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationError> {
     require(f.entry.0 < f.blocks.len(), "invalid entry block")?;
+    for ty in f
+        .parameters
+        .iter()
+        .chain(std::iter::once(&f.result))
+        .chain(f.places.iter().map(|p| &p.ty))
+    {
+        if let Type::Struct(id) = ty {
+            require(*id < program.structs.len(), "invalid nominal type")?;
+        }
+    }
     require(!f.scopes.is_empty(), "missing function scope")?;
     for (id, scope) in f.scopes.iter().enumerate() {
         require(
@@ -71,6 +94,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
     let mut parameters = HashSet::new();
     for (bid, block) in f.blocks.iter().enumerate() {
         let mut values = HashMap::new();
+        let mut consumed = HashSet::new();
         for instruction in &block.instructions {
             require(
                 instruction.scope < f.scopes.len(),
@@ -91,7 +115,15 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
-                InstructionKind::EnterScope(scope) => {
+                InstructionKind::Declare(p) => {
+                    place_type(*p)?;
+                    require(
+                        f.places[p.0].kind == PlaceKind::Local,
+                        "declaration requires local place",
+                    )?;
+                    None
+                }
+                InstructionKind::EnterScope(scope) | InstructionKind::ExitScope(scope) => {
                     require(
                         *scope > 0 && *scope == instruction.scope,
                         "invalid scope entry",
@@ -121,7 +153,43 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     require(valid, "constant is not representable in its declared type")?;
                     Some(ty)
                 }
-                InstructionKind::Load(p) => Some(place_type(*p)?),
+                InstructionKind::Load(p) => {
+                    let ty = place_type(*p)?;
+                    require(!matches!(ty, Type::Struct(_)), "cannot copy non-Copy owner")?;
+                    Some(ty)
+                }
+                InstructionKind::Move(p) => Some(place_type(*p)?),
+                InstructionKind::Protect(p) => {
+                    place_type(*p)?;
+                    None
+                }
+                InstructionKind::Construct { nominal, fields } => {
+                    let structure = program
+                        .structs
+                        .get(*nominal)
+                        .ok_or_else(|| ValidationError("invalid nominal type".into()))?;
+                    require(
+                        fields.len() == structure.fields.len(),
+                        "incomplete aggregate construction",
+                    )?;
+                    for (v, (_, ty)) in fields.iter().zip(&structure.fields) {
+                        require(value_type(*v)? == *ty, "field initializer type mismatch")?;
+                    }
+                    Some(Type::Struct(*nominal))
+                }
+                InstructionKind::Field { owner, field } => {
+                    let Type::Struct(s) = place_type(*owner)? else {
+                        return Err(ValidationError("field requires aggregate owner".into()));
+                    };
+                    Some(
+                        program
+                            .structs
+                            .get(s)
+                            .and_then(|s| s.fields.get(*field))
+                            .ok_or_else(|| ValidationError("invalid field identity".into()))?
+                            .1,
+                    )
+                }
                 InstructionKind::Store { place, value } => {
                     require(
                         place_type(*place)? == value_type(*value)?,
@@ -191,6 +259,16 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 result == expected,
                 "instruction result type/presence mismatch",
             )?;
+            let operands: Vec<ValueId> = match &instruction.kind {
+                InstructionKind::Store { value, .. } => vec![*value],
+                InstructionKind::Call { arguments, .. } => arguments.clone(),
+                _ => vec![],
+            };
+            for operand in operands {
+                if matches!(value_type(operand)?, Type::Struct(_)) {
+                    require(consumed.insert(operand), "owned temporary consumed twice")?;
+                }
+            }
             if let Some(value) = instruction.result {
                 require(all_values.insert(value.id), "duplicate temporary identity")?;
                 values.insert(value.id, value.ty);
@@ -215,6 +293,11 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     Type::Unit
                 };
                 require(ty == f.result, "return type mismatch")?;
+                if let Some(v) = value
+                    && matches!(ty, Type::Struct(_))
+                {
+                    require(consumed.insert(v), "owned temporary consumed twice")?;
+                }
             }
             TerminatorKind::Branch { condition, .. } => require(
                 value_type(condition)? == Type::Bool,
@@ -230,93 +313,5 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
-    definite_initialization(f)
-}
-
-fn definite_initialization(f: &Function) -> Result<(), ValidationError> {
-    let mut reachable = vec![false; f.blocks.len()];
-    let mut work = vec![f.entry.0];
-    let mut predecessors = vec![Vec::new(); f.blocks.len()];
-    while let Some(b) = work.pop() {
-        if reachable[b] {
-            continue;
-        }
-        reachable[b] = true;
-        for successor in f.blocks[b]
-            .terminator
-            .as_ref()
-            .expect("validated terminator")
-            .kind
-            .successors()
-        {
-            predecessors[successor.0].push(b);
-            work.push(successor.0);
-        }
-    }
-    // Greatest fixed point of intersection, with an empty entry boundary.
-    // Starting non-entry blocks at top handles cycles without accepting a
-    // self-justifying initialization on the first traversal.
-    let mut input = vec![vec![true; f.places.len()]; f.blocks.len()];
-    let mut output = input.clone();
-    loop {
-        let mut changed = false;
-        for (b, block) in f.blocks.iter().enumerate() {
-            if !reachable[b] {
-                continue;
-            }
-            let mut state = vec![b != f.entry.0; f.places.len()];
-            for &pred in &predecessors[b] {
-                for (initialized, previous) in state.iter_mut().zip(&output[pred]) {
-                    *initialized &= previous;
-                }
-            }
-            input[b] = state.clone();
-            for instruction in &block.instructions {
-                transfer_initialization(f, instruction, &mut state);
-            }
-            if output[b] != state {
-                output[b] = state;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for (b, block) in f.blocks.iter().enumerate() {
-        if !reachable[b] {
-            continue;
-        }
-        let mut state = input[b].clone();
-        for instruction in &block.instructions {
-            match instruction.kind {
-                InstructionKind::Load(place) => require(
-                    state[place.0],
-                    &format!("bb{b}: load of uninitialized place @{}", place.0),
-                )?,
-                _ => transfer_initialization(f, instruction, &mut state),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Monotone gen/kill transfer over a finite set: iteration needs no cutoff.
-fn transfer_initialization(f: &Function, instruction: &Instruction, state: &mut [bool]) {
-    match instruction.kind {
-        InstructionKind::Store { place, .. } => state[place.0] = true,
-        InstructionKind::EnterScope(entered) => {
-            for (place, initialized) in f.places.iter().zip(state) {
-                let mut scope = Some(place.scope);
-                while let Some(id) = scope {
-                    if id == entered {
-                        *initialized = false;
-                        break;
-                    }
-                    scope = f.scopes[id].parent;
-                }
-            }
-        }
-        _ => {}
-    }
+    crate::binding_analysis::analyze(f).map_err(|d| ValidationError(d.message))
 }

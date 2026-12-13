@@ -17,18 +17,35 @@ fn machine_type(ty: Type) -> Option<cl::Type> {
         Type::I32 | Type::U32 => Some(types::I32),
         Type::I64 | Type::U64 => Some(types::I64),
         Type::Bool => Some(types::I8),
-        Type::Unit => None,
+        Type::Unit | Type::Struct(_) => None,
     }
 }
 fn signed(ty: Type) -> bool {
     matches!(ty, Type::I32 | Type::I64)
 }
-fn signature(module: &ObjectModule, parameters: &[Type], result: Type) -> Signature {
+fn components(ty: Type, structs: &[crate::semantic::StructType]) -> Vec<Type> {
+    if let Type::Struct(s) = ty {
+        structs[s].fields.iter().map(|(_, t)| *t).collect()
+    } else {
+        vec![ty]
+    }
+}
+fn signature(
+    module: &ObjectModule,
+    parameters: &[Type],
+    result: Type,
+    structs: &[crate::semantic::StructType],
+) -> Signature {
     let mut sig = module.make_signature();
+    if matches!(result, Type::Struct(_)) {
+        sig.params
+            .push(AbiParam::new(module.target_config().pointer_type()));
+    }
     sig.params.extend(
         parameters
             .iter()
-            .filter_map(|t| machine_type(*t))
+            .flat_map(|t| components(*t, structs))
+            .filter_map(machine_type)
             .map(AbiParam::new),
     );
     sig.returns.extend(machine_type(result).map(AbiParam::new));
@@ -158,7 +175,7 @@ pub fn object(
     let runtime = runtime(&mut module)?;
     let mut ids = Vec::new();
     for (id, f) in program.program().functions.iter().enumerate() {
-        let sig = signature(&module, &f.parameters, f.result);
+        let sig = signature(&module, &f.parameters, f.result, &program.program().structs);
         ids.push(
             module
                 .declare_function(&format!("__cernic_fn_{id}"), Linkage::Local, &sig)
@@ -166,13 +183,21 @@ pub fn object(
         );
     }
     for (index, function) in program.program().functions.iter().enumerate() {
-        lower_function(&mut module, &runtime, &ids, ids[index], function, source)?;
+        lower_function(
+            &mut module,
+            &runtime,
+            &ids,
+            ids[index],
+            function,
+            source,
+            &program.program().structs,
+        )?;
     }
     if let Some(entry) = entry {
         if super::executable_entry(program)? != entry {
             return Err("backend implementation error: inconsistent entry identity".into());
         }
-        let sig = signature(&module, &[], Type::I32);
+        let sig = signature(&module, &[], Type::I32, &[]);
         let wrapper = module
             .declare_function("main", Linkage::Export, &sig)
             .map_err(|e| e.to_string())?;
@@ -212,26 +237,26 @@ fn lower_function(
     id: FuncId,
     f: &ir::Function,
     source: &Source,
+    structs: &[crate::semantic::StructType],
 ) -> Result<(), String> {
     let mut ctx = module.make_context();
-    ctx.func.signature = signature(module, &f.parameters, f.result);
+    ctx.func.signature = signature(module, &f.parameters, f.result, structs);
     ctx.func.name = UserFuncName::user(0, id.as_u32());
     let mut frontend = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
     let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
     b.append_block_params_for_function_params(blocks[f.entry.0]);
-    let mut machine_index = 0;
+    let mut machine_index = usize::from(matches!(f.result, Type::Struct(_)));
     let parameters: Vec<_> = f
         .parameters
         .iter()
         .map(|t| {
-            if machine_type(*t).is_some() {
-                let i = machine_index;
-                machine_index += 1;
-                Some(i)
-            } else {
-                None
-            }
+            let start = machine_index;
+            machine_index += components(*t, structs)
+                .into_iter()
+                .filter_map(machine_type)
+                .count();
+            start
         })
         .collect();
     let variables: Vec<_> = f
@@ -239,12 +264,116 @@ fn lower_function(
         .iter()
         .map(|p| machine_type(p.ty).map(|t| b.declare_var(t)))
         .collect();
+    let aggregate_variables: Vec<Vec<_>> = f
+        .places
+        .iter()
+        .map(|p| {
+            if matches!(p.ty, Type::Struct(_)) {
+                components(p.ty, structs)
+                    .into_iter()
+                    .map(|t| machine_type(t).map(|t| b.declare_var(t)))
+                    .collect()
+            } else {
+                vec![]
+            }
+        })
+        .collect();
     // Entry must be first in machine layout, even for a raw IR with another ID.
     let order = std::iter::once(f.entry.0).chain((0..f.blocks.len()).filter(|i| *i != f.entry.0));
     for index in order {
         b.switch_to_block(blocks[index]);
         let mut values: HashMap<ir::ValueId, (Type, Option<cl::Value>)> = HashMap::new();
+        let mut aggregates: HashMap<ir::ValueId, Vec<Option<cl::Value>>> = HashMap::new();
         for instruction in &f.blocks[index].instructions {
+            let aggregate_type = instruction
+                .result
+                .map(|v| v.ty)
+                .filter(|t| matches!(t, Type::Struct(_)));
+            if let Some(ty) = aggregate_type {
+                let fields = match &instruction.kind {
+                    ir::InstructionKind::Parameter(i) => {
+                        let mut offset = parameters[*i];
+                        components(ty, structs)
+                            .into_iter()
+                            .map(|t| {
+                                machine_type(t).map(|_| {
+                                    let value = b.block_params(blocks[f.entry.0])[offset];
+                                    offset += 1;
+                                    value
+                                })
+                            })
+                            .collect()
+                    }
+                    ir::InstructionKind::Move(p) => aggregate_variables[p.0]
+                        .iter()
+                        .map(|v| v.map(|v| b.use_var(v)))
+                        .collect(),
+                    ir::InstructionKind::Construct { fields, .. } => {
+                        fields.iter().map(|v| values[v].1).collect()
+                    }
+                    ir::InstructionKind::Call {
+                        function,
+                        arguments,
+                    } => {
+                        // Internal aggregate returns use caller-owned scratch storage,
+                        // avoiding unsupported arbitrary platform multi-value returns.
+                        let count = components(ty, structs).len();
+                        let size = u32::try_from(
+                            count.checked_mul(8).ok_or("aggregate return too large")?,
+                        )
+                        .map_err(|_| "aggregate return too large")?;
+                        let slot = b.create_sized_stack_slot(cl::StackSlotData::new(
+                            cl::StackSlotKind::ExplicitSlot,
+                            size.max(8),
+                            3,
+                        ));
+                        let pointer =
+                            b.ins()
+                                .stack_addr(module.target_config().pointer_type(), slot, 0);
+                        let mut args = vec![pointer];
+                        for arg in arguments {
+                            if let Some(fields) = aggregates.get(arg) {
+                                args.extend(fields.iter().flatten().copied());
+                            } else {
+                                args.extend(values[arg].1);
+                            }
+                        }
+                        let callee = module.declare_func_in_func(ids[function.0], b.func);
+                        b.ins().call(callee, &args);
+                        components(ty, structs)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                machine_type(t).map(|t| {
+                                    b.ins().stack_load(
+                                        module.target_config().pointer_type(),
+                                        t,
+                                        slot,
+                                        (i * 8) as i32,
+                                    )
+                                })
+                            })
+                            .collect()
+                    }
+                    _ => {
+                        return Err(
+                            "backend implementation error: invalid aggregate operation".into()
+                        );
+                    }
+                };
+                aggregates.insert(instruction.result.unwrap().id, fields);
+                continue;
+            }
+            if let ir::InstructionKind::Store { place, value } = instruction.kind
+                && let Some(fields) = aggregates.get(&value)
+            {
+                for (var, field) in aggregate_variables[place.0].iter().zip(fields) {
+                    if let (Some(var), Some(field)) = (var, field) {
+                        b.def_var(*var, *field);
+                    }
+                }
+                continue;
+            }
             b.set_srcloc(cl::SourceLoc::new(
                 u32::try_from(instruction.span.start).unwrap_or(u32::MAX),
             ));
@@ -263,10 +392,12 @@ fn lower_function(
             let result = match &instruction.kind {
                 // Validation resets initialization facts; the next stores define
                 // fresh SSA values without allocating new runtime identities.
-                ir::InstructionKind::EnterScope(_) => None,
-                ir::InstructionKind::Parameter(i) => {
-                    parameters[*i].map(|i| b.block_params(blocks[f.entry.0])[i])
-                }
+                ir::InstructionKind::EnterScope(_)
+                | ir::InstructionKind::ExitScope(_)
+                | ir::InstructionKind::Declare(_)
+                | ir::InstructionKind::Protect(_) => None,
+                ir::InstructionKind::Parameter(i) => machine_type(f.parameters[*i])
+                    .map(|_| b.block_params(blocks[f.entry.0])[parameters[*i]]),
                 ir::InstructionKind::Const(constant) => match constant {
                     ir::Constant::Unit => None,
                     ir::Constant::Boolean(v) => Some(b.ins().iconst(types::I8, i64::from(*v))),
@@ -279,7 +410,13 @@ fn lower_function(
                         ))
                     }
                 },
-                ir::InstructionKind::Load(p) => variables[p.0].map(|v| b.use_var(v)),
+                ir::InstructionKind::Load(p) | ir::InstructionKind::Move(p) => {
+                    variables[p.0].map(|v| b.use_var(v))
+                }
+                ir::InstructionKind::Construct { .. } => unreachable!("aggregate handled above"),
+                ir::InstructionKind::Field { owner, field } => {
+                    aggregate_variables[owner.0][*field].map(|v| b.use_var(v))
+                }
                 ir::InstructionKind::Store { place, value } => {
                     if let Some(var) = variables[place.0] {
                         b.def_var(var, payload(*value)?);
@@ -338,7 +475,9 @@ fn lower_function(
                 } => {
                     let mut args = Vec::new();
                     for arg in arguments {
-                        if let Some(v) = get(*arg)?.1 {
+                        if let Some(fields) = aggregates.get(arg) {
+                            args.extend(fields.iter().flatten().copied());
+                        } else if let Some(v) = get(*arg)?.1 {
                             args.push(v);
                         }
                     }
@@ -357,8 +496,19 @@ fn lower_function(
             .ok_or("backend implementation error: missing terminator")?;
         match term.kind {
             ir::TerminatorKind::Return(value) => {
-                let args: Vec<_> = value.and_then(|v| values[&v].1).into_iter().collect();
-                b.ins().return_(&args);
+                if let Some(fields) = value.and_then(|v| aggregates.get(&v)) {
+                    let pointer = b.block_params(blocks[f.entry.0])[0];
+                    for (i, field) in fields.iter().enumerate() {
+                        if let Some(field) = field {
+                            b.ins()
+                                .store(cl::MemFlagsData::new(), *field, pointer, (i * 8) as i32);
+                        }
+                    }
+                    b.ins().return_(&[]);
+                } else {
+                    let args: Vec<_> = value.and_then(|v| values[&v].1).into_iter().collect();
+                    b.ins().return_(&args);
+                }
             }
             ir::TerminatorKind::Jump(target) => {
                 b.ins().jump(blocks[target.0], &[]);

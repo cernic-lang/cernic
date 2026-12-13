@@ -513,8 +513,11 @@ fn rejects_unsupported_character() {
 fn rejects_uninitialized() {
     let source = fixture("tests/fixtures/invalid/uninitialized.cernic");
     let diagnostic = cernic::check(&source).unwrap_err();
-    assert_eq!(diagnostic.phase, Phase::Syntax);
-    assert!(diagnostic.message.contains("expected Eq"), "{diagnostic:?}");
+    assert_eq!(diagnostic.phase, Phase::Semantic);
+    assert!(
+        diagnostic.message.contains("uninitialized"),
+        "{diagnostic:?}"
+    );
     assert!(
         diagnostic.span.start <= diagnostic.span.end && diagnostic.span.end <= source.text.len()
     );

@@ -1,6 +1,7 @@
 //! The initial Cernic source frontend. Checking never executes source code.
 pub mod ast;
 pub mod backend;
+mod binding_analysis;
 pub mod diagnostics;
 pub mod ir;
 pub mod ir_validation;
@@ -11,5 +12,16 @@ pub mod semantic;
 pub mod source;
 
 pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagnostics::Diagnostic> {
-    semantic::check(parser::parse(&source.text)?)
+    let checked = semantic::check(parser::parse(&source.text)?)?;
+    let raw = lowering::lower_raw(&checked).map_err(|e| {
+        diagnostics::Diagnostic::new(
+            diagnostics::Phase::Semantic,
+            source::Span::new(0, 0),
+            format!("compiler implementation error: {e}"),
+        )
+    })?;
+    for function in &raw.functions {
+        binding_analysis::analyze(function)?;
+    }
+    Ok(checked)
 }
