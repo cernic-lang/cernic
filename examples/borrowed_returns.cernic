@@ -1,0 +1,15 @@
+struct Number { value: i32 }
+
+fn view(number: &Number) -> &Number from number {
+    return number;
+}
+
+fn forward(number: &Number) -> &Number from number {
+    return view(number);
+}
+
+fn main() -> i32 {
+    let number: Number = Number { value: 42 };
+    let reference: &Number = forward(&number);
+    return reference.value;
+}

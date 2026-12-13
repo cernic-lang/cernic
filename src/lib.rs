@@ -33,7 +33,7 @@ pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagno
     })?;
     for function in &raw.functions {
         let facts = binding_analysis::analyze(function, None)?;
-        loan_analysis::analyze(function, &facts)?;
+        loan_analysis::analyze(&raw, function, &facts)?;
     }
     Ok(checked)
 }

@@ -403,3 +403,25 @@ fn panic_aborts_without_cleanup_unwinding() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("Cernic panic: division by zero"));
     }
 }
+
+#[test]
+fn borrowed_return_cleanup_and_caller_observe_same_storage() {
+    trace(
+        "fn f(x: &mut R, flag: bool, owned: R) -> &mut R from x { let outer: R = R { id: 2 }; let conditional: R; if flag { conditional = R { id: 3 }; } { let inner: R = R { id: 4 }; let child: &mut R = &mut *x; return move child; } } fn run(flag: bool) -> unit { var owner: R = R { id: 10 }; let result: &mut R = f(&mut owner, flag, R { id: 1 }); record(result.id); result.id = 42; let moved: R = move owner; return; } fn main() -> unit { run(true); run(false); return; }",
+        &[4, 3, 2, 1, 10, 42, 4, 2, 1, 10, 42],
+    );
+    trace(
+        "fn view(x: &R) -> &R from x { let local: R = R { id: 1 }; return x; } fn main() -> unit { let owner: R = R { id: 42 }; let result: &R = view(&owner); record(result.id); drop owner; return; }",
+        &[1, 42, 42],
+    );
+}
+
+#[test]
+fn panic_during_borrowed_return_cleanup_prevents_delivery() {
+    let (events, output) = native(
+        "struct R { id: i32 } drop R(self) { record(self.id); let fail: i32 = 1 / 0; } fn record(id: i32) -> unit { return; } fn f(x: &i32) -> &i32 from x { let local: R = R { id: 7 }; return x; } fn main() -> unit { let owner: i32 = 42; let result: &i32 = f(&owner); record(*result); return; }",
+    );
+    assert!(!output.status.success());
+    assert_eq!(events, [7]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
+}

@@ -107,7 +107,45 @@ pub struct Signature {
     pub name: String,
     pub parameters: Vec<Type>,
     pub result: Type,
+    pub borrowed_return: Option<BorrowedReturnContract>,
     pub declaration: Span,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedReturnContract {
+    pub origin_parameter: usize,
+}
+
+/// Shared by signature resolution and raw IR validation; never infers a contract.
+pub(crate) fn validate_return_contract(
+    parameters: &[Type],
+    result: Type,
+    contract: Option<BorrowedReturnContract>,
+) -> Result<(), &'static str> {
+    let Type::Reference { mutable, to } = result else {
+        return if contract.is_some() {
+            Err("return origin contract requires a reference result")
+        } else {
+            Ok(())
+        };
+    };
+    let contract = contract.ok_or("borrowed return requires an explicit 'from' origin contract")?;
+    let input = parameters
+        .get(contract.origin_parameter)
+        .ok_or("invalid borrowed return origin parameter index")?;
+    let Type::Reference {
+        mutable: input_mutable,
+        to: input_to,
+    } = input
+    else {
+        return Err("borrowed return origin must be a reference parameter");
+    };
+    if *input_to != to {
+        return Err("borrowed return referent must match its origin parameter");
+    }
+    if mutable && !input_mutable {
+        return Err("borrowed return cannot grant exclusive access from a shared input");
+    }
+    Ok(())
 }
 #[derive(Debug, Clone)]
 pub struct Local {
@@ -266,13 +304,24 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 format!("duplicate function '{}'", function.name.text),
             ));
         }
-        if type_name(&function.result, &structs)?.referent().is_some() {
-            return Err(error(
-                function.result.span,
-                "borrowed return types are unsupported",
-            ));
-        }
-        signatures.push(Signature {
+        let borrowed_return = function
+            .return_origin
+            .as_ref()
+            .map(|origin| {
+                function
+                    .parameters
+                    .iter()
+                    .position(|p| p.name.text == origin.text)
+                    .map(|origin_parameter| BorrowedReturnContract { origin_parameter })
+                    .ok_or_else(|| {
+                        error(
+                            origin.span,
+                            format!("unknown return origin parameter '{}'", origin.text),
+                        )
+                    })
+            })
+            .transpose()?;
+        let signature = Signature {
             name: function.name.text.clone(),
             parameters: function
                 .parameters
@@ -280,8 +329,20 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 .map(|p| type_name(&p.ty, &structs))
                 .collect::<Result<_, _>>()?,
             result: type_name(&function.result, &structs)?,
+            borrowed_return,
             declaration: function.name.span,
-        });
+        };
+        validate_return_contract(&signature.parameters, signature.result, borrowed_return)
+            .map_err(|message| {
+                error(
+                    function
+                        .return_origin
+                        .as_ref()
+                        .map_or(function.result.span, |n| n.span),
+                    message,
+                )
+            })?;
+        signatures.push(signature);
     }
     let mut functions = Vec::new();
     for (function, signature) in syntax.functions.iter().zip(&signatures) {

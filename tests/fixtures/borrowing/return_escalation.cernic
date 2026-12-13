@@ -1,0 +1,1 @@
+fn invalid(value: &i32) -> &mut i32 from value { loop {} }

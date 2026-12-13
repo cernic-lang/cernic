@@ -1,0 +1,16 @@
+fn view(value: &i32) -> &i32 from value { return value; }
+fn forward(value: &i32) -> &i32 from value { return view(value); }
+fn first(first: &i32, second: &i32) -> &i32 from first {
+    let ignored: i32 = *second;
+    return forward(first);
+}
+fn main() -> i32 {
+    var a: i32 = 10;
+    var b: i32 = 0;
+    let reference: &i32 = first(&a, &b);
+    b = 32;
+    let copy: &i32 = reference;
+    let previous: i32 = *copy;
+    a = b;
+    return previous + a;
+}

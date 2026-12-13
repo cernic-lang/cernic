@@ -44,6 +44,61 @@ fn reference(f: &Function, p: PlaceId) -> bool {
     f.places[p.0].ty.referent().is_some()
 }
 
+fn returned_reference(f: &Function, block: &BasicBlock) -> Option<ValueId> {
+    match block.terminator.as_ref().unwrap().kind {
+        TerminatorKind::Return(value) if f.result.referent().is_some() => value,
+        _ => None,
+    }
+}
+
+fn validate_outgoing(
+    f: &Function,
+    ids: &Set,
+    loans: &BTreeMap<usize, Loan>,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let contract = f
+        .borrowed_return
+        .ok_or_else(|| error(span, "borrowed return requires an explicit origin contract"))?;
+    let required = BTreeSet::from([Origin::Parameter(contract.origin_parameter)]);
+    if ids.is_empty() || ids.iter().any(|id| origins(*id, loans) != required) {
+        let actual: BTreeSet<_> = ids.iter().flat_map(|id| origins(*id, loans)).collect();
+        let describe = |origin| match origin {
+            Origin::Parameter(p) => {
+                let name = f
+                    .places
+                    .iter()
+                    .find(|place| place.kind == PlaceKind::Parameter(p))
+                    .and_then(|place| place.name.as_deref())
+                    .unwrap_or("unnamed");
+                format!("parameter #{p} ('{name}')")
+            }
+            Origin::Place(p) => format!(
+                "local place #{p} ('{}')",
+                f.places[p].name.as_deref().unwrap_or("internal")
+            ),
+        };
+        let actual = if actual.is_empty() {
+            "unknown origin".into()
+        } else {
+            actual
+                .into_iter()
+                .map(describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(error(
+            span,
+            format!(
+                "borrowed return must derive exclusively from declared origin {}; returned {} derives from {actual}",
+                describe(Origin::Parameter(contract.origin_parameter)),
+                f.result,
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn backwards(f: &Function, i: &Instruction, live: &mut Live) {
     if let Some(v) = i.result {
         live.remove(&Key::Value(v.id.0));
@@ -83,6 +138,7 @@ fn backwards(f: &Function, i: &Instruction, live: &mut Live) {
     }
 }
 fn forward(
+    program: &Program,
     f: &Function,
     i: &Instruction,
     places: &mut [Set],
@@ -105,6 +161,32 @@ fn forward(
             Set::from([id])
         }
         InstructionKind::Load(p) | InstructionKind::Move(p) => places[p.0].clone(),
+        InstructionKind::Call {
+            function,
+            ref arguments,
+        } => {
+            if let Some(contract) = program.functions[function.0].borrowed_return {
+                let input = values
+                    .get(&arguments[contract.origin_parameter].0)
+                    .cloned()
+                    .unwrap_or_default();
+                let id = i.result.unwrap().id.0;
+                if let Some(loan) = loans.get_mut(&id) {
+                    // Explicit attenuation in the callee creates a shared view
+                    // retaining the transferred exclusive capability as ancestor.
+                    let before = loan.parents.len();
+                    loan.parents.extend(input);
+                    changed = loan.parents.len() != before;
+                    Set::from([id])
+                } else {
+                    // Equal capabilities transfer/copy the argument's identity.
+                    // No call-site identity or callee-local descriptor escapes.
+                    input
+                }
+            } else {
+                Set::new()
+            }
+        }
         _ => Set::new(),
     };
     match i.kind {
@@ -233,7 +315,11 @@ fn end_descriptor(
     Ok(())
 }
 
-pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Result<(), Diagnostic> {
+pub(crate) fn analyze(
+    program: &Program,
+    f: &Function,
+    facts: &binding_analysis::Analysis,
+) -> Result<(), Diagnostic> {
     let mut loans = BTreeMap::new();
     for (bid, block) in f.blocks.iter().enumerate() {
         if !facts.reachable[bid] {
@@ -265,15 +351,25 @@ pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Resul
                     }),
                     _ => None,
                 },
+                InstructionKind::Call { function, .. } => {
+                    let callee = &program.functions[function.0];
+                    callee
+                        .borrowed_return
+                        .filter(|c| callee.result != callee.parameters[c.origin_parameter])
+                        .map(|_| Loan {
+                            mutable: false,
+                            origin: None,
+                            parents: Set::new(),
+                            parent_place: None,
+                            span: i.span,
+                        })
+                }
                 _ => None,
             };
             if let Some(loan) = loan {
                 loans.insert(i.result.unwrap().id.0, loan);
             }
         }
-    }
-    if loans.is_empty() {
-        return Ok(());
     }
     // Both domains only grow at joins: finite place/loan sets and finite keys.
     let mut inputs = vec![vec![Set::new(); f.places.len()]; f.blocks.len()];
@@ -286,7 +382,7 @@ pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Resul
             let mut state = inputs[bid].clone();
             let mut values = BTreeMap::new();
             for i in &block.instructions {
-                changed |= forward(f, i, &mut state, &mut values, &mut loans);
+                changed |= forward(program, f, i, &mut state, &mut values, &mut loans);
             }
             for next in block.terminator.as_ref().unwrap().kind.successors() {
                 for (out, incoming) in state.iter().zip(&mut inputs[next.0]) {
@@ -316,6 +412,9 @@ pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Resul
                 .iter()
                 .flat_map(|next| live_in[next.0].iter().copied())
                 .collect();
+            if let Some(value) = returned_reference(f, block) {
+                live.insert(Key::Value(value.0));
+            }
             for i in block.instructions.iter().rev() {
                 backwards(f, i, &mut live);
             }
@@ -341,6 +440,10 @@ pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Resul
             .iter()
             .flat_map(|next| live_in[next.0].iter().copied())
             .collect();
+        let outgoing = returned_reference(f, block);
+        if let Some(value) = outgoing {
+            live.insert(Key::Value(value.0));
+        }
         let mut points = vec![Live::new(); block.instructions.len()];
         for (index, i) in block.instructions.iter().enumerate().rev() {
             backwards(f, i, &mut live);
@@ -458,10 +561,27 @@ pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Resul
                     }
                 }
                 InstructionKind::EnterScope(s) | InstructionKind::ExitScope(s) => {
+                    // Only the already evaluated, contract-validated return operand
+                    // may outlive callee descriptors. All other live descendants
+                    // still prohibit descriptor termination; owner checks retain
+                    // the outgoing loan throughout cleanup.
+                    let mut descriptor_active = active.clone();
+                    if matches!(i.kind, InstructionKind::ExitScope(_))
+                        && let Some(value) = outgoing
+                        && let Some(ids) = values.get(&value.0)
+                    {
+                        validate_outgoing(f, ids, &loans, i.span)?;
+                        let mut remaining = points[index].clone();
+                        remaining.remove(&Key::Value(value.0));
+                        descriptor_active = self::active(&remaining, &state, &values)
+                            .iter()
+                            .flat_map(|id| lineage(*id, &loans))
+                            .collect();
+                    }
                     for p in 0..f.places.len() {
                         if within(f, p, *s) {
                             if reference(f, PlaceId(p)) {
-                                end_descriptor(p, &active, &loans, i.span)?;
+                                end_descriptor(p, &descriptor_active, &loans, i.span)?;
                             } else {
                                 owner_access(p, true, &active, &loans, i.span)?;
                             }
@@ -495,8 +615,12 @@ pub(crate) fn analyze(f: &Function, facts: &binding_analysis::Analysis) -> Resul
                 }
                 _ => {}
             }
-            forward(f, i, &mut state, &mut values, &mut loans);
+            forward(program, f, i, &mut state, &mut values, &mut loans);
             binding_analysis::transfer(f, i, &mut binding);
+        }
+        if let Some(value) = outgoing {
+            let ids = values.get(&value.0).cloned().unwrap_or_default();
+            validate_outgoing(f, &ids, &loans, block.terminator.as_ref().unwrap().span)?;
         }
     }
     Ok(())

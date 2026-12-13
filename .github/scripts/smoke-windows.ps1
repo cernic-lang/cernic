@@ -7,11 +7,11 @@ $compiler = Join-Path $PWD "target/$env:CI_RUST_TARGET/debug/cernic.exe"
 $version = & $compiler --version
 if ($LASTEXITCODE -ne 0) { throw "Version command failed: $LASTEXITCODE" }
 $version
-if ($version -cne 'cernic 0.7.0') { throw "Unexpected compiler version: $version" }
+if ($version -cne 'cernic 0.8.0') { throw "Unexpected compiler version: $version" }
 $output = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $output | Out-Null
 try {
-    foreach ($example in @('hello', 'maximum', 'factorial', 'gcd', 'initialization', 'ownership', 'destruction', 'cleanup', 'borrowing', 'reborrowing')) {
+    foreach ($example in @('hello', 'maximum', 'factorial', 'gcd', 'initialization', 'ownership', 'destruction', 'cleanup', 'borrowing', 'reborrowing', 'borrowed_returns', 'returned_reborrows')) {
         $expected = switch ($example) { 'factorial' { 120 } 'gcd' { 21 } default { 42 } }
         $executable = Join-Path $output "$example.exe"
         & $compiler build "examples/$example.cernic" -o $executable

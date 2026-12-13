@@ -20,6 +20,11 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
+    // Resolve every contract before any body or call is analyzed (also forward calls).
+    for f in &program.functions {
+        crate::semantic::validate_return_contract(&f.parameters, f.result, f.borrowed_return)
+            .map_err(|message| ValidationError(format!("function {}: {message}", f.name)))?;
+    }
     let mut type_names = HashSet::new();
     let mut destructors = HashSet::new();
     for (sid, structure) in program.structs.iter().enumerate() {
@@ -81,10 +86,6 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             require(id < program.structs.len(), "invalid nominal type")?;
         }
     }
-    require(
-        f.result.referent().is_none(),
-        "borrowed return types are unsupported",
-    )?;
     require(!f.scopes.is_empty(), "missing function scope")?;
     for (id, scope) in f.scopes.iter().enumerate() {
         require(
@@ -497,7 +498,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
     )?;
     let facts = crate::binding_analysis::analyze(f, Some(&program.structs))
         .map_err(|d| ValidationError(d.message))?;
-    crate::loan_analysis::analyze(f, &facts).map_err(|d| ValidationError(d.message))
+    crate::loan_analysis::analyze(program, f, &facts).map_err(|d| ValidationError(d.message))
 }
 
 fn reference_target(
