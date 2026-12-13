@@ -22,8 +22,13 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
     // Resolve every contract before any body or call is analyzed (also forward calls).
     for f in &program.functions {
-        crate::semantic::validate_return_contract(&f.parameters, f.result, f.borrowed_return)
-            .map_err(|message| ValidationError(format!("function {}: {message}", f.name)))?;
+        crate::semantic::validate_return_contract(
+            &f.parameters,
+            f.result,
+            f.borrowed_return,
+            &program.structs,
+        )
+        .map_err(|message| ValidationError(format!("function {}: {message}", f.name)))?;
     }
     let mut type_names = HashSet::new();
     let mut destructors = HashSet::new();
@@ -158,7 +163,11 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
-                InstructionKind::Borrow { place, mutable } => {
+                InstructionKind::Borrow {
+                    field,
+                    place,
+                    mutable,
+                } => {
                     let ty = place_type(*place)?;
                     require(
                         f.places[place.0].kind != PlaceKind::Receiver,
@@ -168,11 +177,20 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         !*mutable || f.places[place.0].mutable,
                         "exclusive borrow requires mutable owner",
                     )?;
-                    Some(ty.reference(*mutable).ok_or_else(|| {
-                        ValidationError("cannot borrow reference descriptor storage".into())
-                    })?)
+                    Some(
+                        crate::semantic::projected_type(ty, *field, &program.structs)
+                            .map_err(|e| ValidationError(e.into()))?
+                            .reference(*mutable)
+                            .ok_or_else(|| {
+                                ValidationError("cannot borrow reference descriptor storage".into())
+                            })?,
+                    )
                 }
-                InstructionKind::Reborrow { parent, mutable } => {
+                InstructionKind::Reborrow {
+                    field,
+                    parent,
+                    mutable,
+                } => {
                     let Type::Reference {
                         mutable: permission,
                         to,
@@ -184,7 +202,9 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         !*mutable || permission,
                         "cannot derive exclusive access from shared reference",
                     )?;
-                    to.ty().reference(*mutable)
+                    crate::semantic::projected_type(to.ty(), *field, &program.structs)
+                        .map_err(|e| ValidationError(e.into()))?
+                        .reference(*mutable)
                 }
                 InstructionKind::ReadRef { reference, field } => Some(reference_target(
                     program,
@@ -192,6 +212,33 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     *field,
                     false,
                 )?),
+                InstructionKind::ProtectField { place, field }
+                | InstructionKind::WriteField {
+                    owner: place,
+                    field,
+                    ..
+                } => {
+                    require(
+                        f.places
+                            .get(place.0)
+                            .is_some_and(|p| p.mutable && p.kind != PlaceKind::Receiver),
+                        "direct field write requires mutable owner",
+                    )?;
+                    let ty = crate::semantic::projected_type(
+                        place_type(*place)?,
+                        Some(*field),
+                        &program.structs,
+                    )
+                    .map_err(|e| ValidationError(e.into()))?;
+                    if let InstructionKind::WriteField { value, .. } = instruction.kind {
+                        require(value_type(value)? == ty, "field write type mismatch")?;
+                    }
+                    None
+                }
+                InstructionKind::ProtectRefField { reference, field } => {
+                    reference_target(program, place_type(*reference)?, Some(*field), true)?;
+                    None
+                }
                 InstructionKind::ProtectRef(p) => {
                     require(
                         matches!(place_type(*p)?, Type::Reference { mutable: true, .. }),

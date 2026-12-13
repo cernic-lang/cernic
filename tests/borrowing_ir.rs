@@ -40,6 +40,7 @@ fn borrow(v: usize, p: usize, mutable: bool) -> Instruction {
         v,
         r(mutable),
         InstructionKind::Borrow {
+            field: None,
             place: PlaceId(p),
             mutable,
         },
@@ -166,6 +167,7 @@ fn fabricated_origins_capabilities_and_reference_transfers() {
                 3,
                 r(true),
                 InstructionKind::Reborrow {
+                    field: None,
                     parent: PlaceId(1),
                     mutable: true,
                 },
@@ -224,6 +226,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
                     3,
                     r(true),
                     InstructionKind::Reborrow {
+                        field: None,
                         parent: PlaceId(1),
                         mutable: true,
                     },
@@ -252,6 +255,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
                 3,
                 r(false),
                 InstructionKind::Reborrow {
+                    field: None,
                     parent: PlaceId(1),
                     mutable: false,
                 },
@@ -481,6 +485,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
             2,
             f.places[1].ty,
             InstructionKind::Borrow {
+                field: None,
                 place: PlaceId(0),
                 mutable: false,
             },
@@ -532,6 +537,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
     parameter.mutable = false;
     f.places.push(parameter);
     f.borrowed_return = Some(cernic::semantic::BorrowedReturnContract {
+        field: None,
         origin_parameter: 0,
     });
     f.blocks[0].instructions.pop();
@@ -592,6 +598,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                     3,
                     r(true),
                     InstructionKind::Reborrow {
+                        field: None,
                         parent: PlaceId(2),
                         mutable: true,
                     },
@@ -609,6 +616,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                         4,
                         r(true),
                         InstructionKind::Reborrow {
+                            field: None,
                             parent: PlaceId(2),
                             mutable: true,
                         },
@@ -624,6 +632,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                     5,
                     r(true),
                     InstructionKind::Reborrow {
+                        field: None,
                         parent: PlaceId(3),
                         mutable: true,
                     },
@@ -633,6 +642,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                     6,
                     r(false),
                     InstructionKind::Reborrow {
+                        field: None,
                         parent: PlaceId(4),
                         mutable: false,
                     },
@@ -687,6 +697,7 @@ fn repeated_loan(reborrow: bool, mutable: bool, overlap: bool) -> Program {
             4,
             r(mutable),
             InstructionKind::Reborrow {
+                field: None,
                 parent: PlaceId(2),
                 mutable,
             },
@@ -774,6 +785,7 @@ fn potential_access_identity_union_cannot_hide_parent_transfer() {
             3,
             r(true),
             InstructionKind::Reborrow {
+                field: None,
                 parent: PlaceId(1),
                 mutable: true,
             },
@@ -813,6 +825,53 @@ fn potential_access_identity_union_cannot_hide_parent_transfer() {
         ),
     ]);
     rejects(&p, "parent reference");
+    // The same possible {parent, child} identity union for projected roots
+    // reaches descriptor authorization, with both joined descriptors initialized.
+    let mut projected = p.clone();
+    projected.structs.push(point_type());
+    let f = &mut projected.functions[0];
+    f.places[0].ty = Type::Struct(0);
+    f.places[4].ty = Type::Struct(0);
+    for b in &mut f.blocks {
+        for i in &mut b.instructions {
+            match &mut i.kind {
+                InstructionKind::Store { place, value } if place.0 == 0 || place.0 == 4 => {
+                    *value = ValueId(20)
+                }
+                InstructionKind::Borrow { place, field, .. } => {
+                    *field = Some(usize::from(place.0 == 4))
+                }
+                _ => {}
+            }
+        }
+    }
+    f.blocks[0].instructions.insert(
+        1,
+        value(
+            20,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(0)],
+            },
+        ),
+    );
+    // Non-Copy aggregate needs an independent construction for the second owner.
+    f.blocks[0].instructions.insert(
+        5,
+        value(
+            21,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(0)],
+            },
+        ),
+    );
+    f.blocks[0].instructions[6] = store(4, 21);
+    rejects(&projected, "parent reference");
+    projected.functions[0].blocks[3].instructions[1] = constant(9);
+    validate(&projected).unwrap();
     p.functions.push(returned_function(true, false));
     for (bid, input, result) in [(1, 5, 15), (2, 6, 16)] {
         let instructions = &mut p.functions[0].blocks[bid].instructions;
@@ -832,6 +891,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
         parameters: vec![r(mutable)],
         result,
         borrowed_return: Some(cernic::semantic::BorrowedReturnContract {
+            field: None,
             origin_parameter: 0,
         }),
         places: vec![parameter],
@@ -850,6 +910,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
                     result,
                     if attenuate {
                         InstructionKind::Reborrow {
+                            field: None,
                             parent: PlaceId(0),
                             mutable: false,
                         }
@@ -1027,6 +1088,7 @@ fn nested_outgoing(mutable: bool) -> Program {
             1,
             r(true),
             InstructionKind::Reborrow {
+                field: None,
                 parent: PlaceId(0),
                 mutable: true,
             },
@@ -1036,6 +1098,7 @@ fn nested_outgoing(mutable: bool) -> Program {
             2,
             r(mutable),
             InstructionKind::Reborrow {
+                field: None,
                 parent: PlaceId(1),
                 mutable,
             },
@@ -1069,6 +1132,7 @@ fn raw_outgoing_transfer_only_relaxes_descriptor_exit_for_return_operand() {
         2,
         r(false),
         InstructionKind::Reborrow {
+            field: None,
             parent: PlaceId(1),
             mutable: false,
         },
@@ -1251,6 +1315,7 @@ fn outgoing_exit_keeps_later_operations_constrained() {
                 .unwrap()
                 .ty = r(false);
             access.functions[0].blocks[0].instructions[3].kind = InstructionKind::Reborrow {
+                field: None,
                 parent: PlaceId(0),
                 mutable: false,
             };
@@ -1315,6 +1380,7 @@ fn post_exit_reference_uses_preserve_outgoing_liveness_and_consumption() {
         3,
         r(false),
         InstructionKind::Reborrow {
+            field: None,
             parent: PlaceId(1),
             mutable: false,
         },
@@ -1391,4 +1457,611 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
             }
         }
     }
+}
+
+fn point_type() -> cernic::semantic::StructType {
+    cernic::semantic::StructType {
+        name: "Point".into(),
+        fields: vec![("x".into(), Type::I32), ("y".into(), Type::I32)],
+        destructor: None,
+    }
+}
+fn sr(mutable: bool) -> Type {
+    Type::Struct(0).reference(mutable).unwrap()
+}
+fn field_borrow(v: usize, p: usize, field: usize, mutable: bool) -> Instruction {
+    value(
+        v,
+        r(mutable),
+        InstructionKind::Borrow {
+            place: PlaceId(p),
+            field: Some(field),
+            mutable,
+        },
+    )
+}
+fn point_init() -> Vec<Instruction> {
+    vec![
+        constant(0),
+        value(
+            10,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(0)],
+            },
+        ),
+        store(0, 10),
+    ]
+}
+fn field_program() -> Program {
+    let mut p = base(true);
+    p.structs.push(point_type());
+    p.functions[0].places[0].ty = Type::Struct(0);
+    let mut instructions = point_init();
+    instructions.extend([
+        field_borrow(1, 0, 0, true),
+        store(1, 1),
+        field_borrow(2, 0, 1, true),
+        store(2, 2),
+        read(3, 1),
+        read(4, 2),
+    ]);
+    p.functions[0].blocks = vec![block(
+        instructions,
+        TerminatorKind::Return(Some(ValueId(4))),
+    )];
+    p
+}
+#[test]
+fn raw_field_types_overlap_and_whole_owner_invalidation() {
+    let p = field_program();
+    validate(&p).unwrap();
+    for field in [2, usize::MAX] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions[3] = field_borrow(1, 0, field, true);
+        rejects(&bad, "field");
+    }
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[5] = field_borrow(2, 0, 0, true);
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[3]
+        .result
+        .as_mut()
+        .unwrap()
+        .ty = Type::I64.reference(true).unwrap();
+    rejects(&bad, "type");
+    let mut bad = base(true);
+    bad.functions[0].blocks[0].instructions[2] = field_borrow(1, 0, 0, true);
+    rejects(&bad, "struct");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.drain(1..3);
+    rejects(&bad, "uninitialized");
+    let mut bad = p.clone();
+    bad.functions[0].places[0].mutable = false;
+    rejects(&bad, "mutable owner");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0]
+        .instructions
+        .insert(5, store(2, 1));
+    rejects(&bad, "consumed");
+    for kind in [
+        InstructionKind::Destroy(PlaceId(0)),
+        InstructionKind::Move(PlaceId(0)),
+    ] {
+        let mut bad = p.clone();
+        let i = if matches!(kind, InstructionKind::Move(_)) {
+            value(11, Type::Struct(0), kind)
+        } else {
+            op(kind)
+        };
+        if i.result.is_some() {
+            bad.functions[0].places.push(place(Type::Struct(0)));
+            bad.functions[0].blocks[0]
+                .instructions
+                .insert(7, store(3, 11));
+        }
+        bad.functions[0].blocks[0].instructions.insert(7, i);
+        rejects(&bad, "conflicting access");
+    }
+    // A field capability cannot manufacture a nominal whole or project again.
+    for (ty, field) in [(sr(true), None), (r(true), Some(1))] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions.insert(
+            5,
+            value(
+                11,
+                ty,
+                InstructionKind::Reborrow {
+                    parent: PlaceId(1),
+                    field,
+                    mutable: true,
+                },
+            ),
+        );
+        rejects(&bad, if field.is_none() { "type" } else { "struct" });
+    }
+    let mut bad = p.clone();
+    bad.structs.push(cernic::semantic::StructType {
+        name: "Other".into(),
+        fields: vec![("z".into(), Type::Bool)],
+        destructor: None,
+    });
+    bad.functions[0].places[0].ty = Type::Struct(1);
+    rejects(&bad, "type");
+}
+fn projected_function(mutable: bool, output_mutable: bool) -> Function {
+    let mut f = returned_function(mutable, mutable != output_mutable);
+    f.parameters[0] = sr(mutable);
+    f.places[0].ty = sr(mutable);
+    f.result = r(output_mutable);
+    f.borrowed_return.as_mut().unwrap().field = Some(0);
+    f.blocks[0].instructions[0].result.as_mut().unwrap().ty = sr(mutable);
+    f.blocks[0].instructions[2] = value(
+        1,
+        r(output_mutable),
+        InstructionKind::Reborrow {
+            parent: PlaceId(0),
+            field: Some(0),
+            mutable: output_mutable,
+        },
+    );
+    f
+}
+#[test]
+fn raw_projected_signature_and_actual_return_region() {
+    for (input, output) in [(false, false), (true, false), (true, true)] {
+        let p = Program {
+            structs: vec![point_type()],
+            functions: vec![projected_function(input, output)],
+        };
+        validate(&p).unwrap();
+        let mut bad = p.clone();
+        bad.functions[0].borrowed_return.as_mut().unwrap().field = Some(1);
+        rejects(&bad, "declared origin");
+        let mut bad = p.clone();
+        bad.functions[0].borrowed_return.as_mut().unwrap().field = Some(usize::MAX);
+        rejects(&bad, "field");
+        let mut bad = p.clone();
+        bad.functions[0].result = Type::I64.reference(output).unwrap();
+        rejects(&bad, "referent must match");
+        let mut bad = p.clone();
+        bad.functions[0].parameters[0] = Type::Struct(0);
+        rejects(&bad, "reference parameter");
+        let mut bad = p.clone();
+        bad.functions[0].parameters[0] = r(input);
+        rejects(&bad, "struct");
+        let mut bad = p.clone();
+        bad.functions[0].borrowed_return = None;
+        rejects(&bad, "contract");
+    }
+    let mut p = Program {
+        structs: vec![point_type()],
+        functions: vec![projected_function(false, false)],
+    };
+    p.functions[0].result = r(true);
+    rejects(&p, "exclusive access");
+    let mut p = field_program();
+    p.functions[0].parameters.push(sr(false));
+    p.functions[0].result = r(true);
+    p.functions[0].borrowed_return = Some(cernic::semantic::BorrowedReturnContract {
+        origin_parameter: 0,
+        field: Some(0),
+    });
+    // Shared input cannot contract an exclusive result even before body validation.
+    rejects(&p, "exclusive access");
+    // With a valid signature, a local field must fail actual return provenance.
+    let f = &mut p.functions[0];
+    f.parameters[0] = sr(true);
+    let mut parameter = place(sr(true));
+    parameter.kind = PlaceKind::Parameter(0);
+    parameter.mutable = false;
+    f.places.push(parameter);
+    f.blocks[0].instructions.splice(
+        0..0,
+        [
+            value(20, sr(true), InstructionKind::Parameter(0)),
+            store(3, 20),
+        ],
+    );
+    f.blocks[0]
+        .instructions
+        .push(value(21, r(true), InstructionKind::Move(PlaceId(1))));
+    f.blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Return(Some(ValueId(21)));
+    rejects(&p, "declared origin");
+    p.functions[0].blocks[0]
+        .instructions
+        .last_mut()
+        .unwrap()
+        .kind = InstructionKind::Reborrow {
+        parent: PlaceId(3),
+        field: Some(0),
+        mutable: true,
+    };
+    validate(&p).unwrap();
+}
+#[test]
+fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
+    let mut p = field_program();
+    let f = &mut p.functions[0];
+    f.places.push(place(sr(true)));
+    let mut instructions = point_init();
+    instructions.extend([
+        value(
+            11,
+            sr(true),
+            InstructionKind::Borrow {
+                place: PlaceId(0),
+                field: None,
+                mutable: true,
+            },
+        ),
+        store(3, 11),
+        value(
+            1,
+            r(true),
+            InstructionKind::Reborrow {
+                parent: PlaceId(3),
+                field: Some(0),
+                mutable: true,
+            },
+        ),
+        store(1, 1),
+        value(
+            2,
+            r(true),
+            InstructionKind::Reborrow {
+                parent: PlaceId(3),
+                field: Some(1),
+                mutable: true,
+            },
+        ),
+        store(2, 2),
+        read(3, 1),
+        read(4, 2),
+    ]);
+    f.blocks[0].instructions = instructions;
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.insert(
+        9,
+        value(
+            12,
+            Type::I32,
+            InstructionKind::Field {
+                owner: PlaceId(0),
+                field: 1,
+            },
+        ),
+    );
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    bad.functions[0].places.push(place(sr(true)));
+    bad.functions[0].blocks[0].instructions.splice(
+        9..9,
+        [
+            value(12, sr(true), InstructionKind::Move(PlaceId(3))),
+            store(4, 12),
+        ],
+    );
+    rejects(&bad, "parent reference");
+    let mut bad = p.clone();
+    bad.functions[0].places[3].ty = sr(false);
+    bad.functions[0].blocks[0].instructions[3] = value(
+        11,
+        sr(false),
+        InstructionKind::Borrow {
+            place: PlaceId(0),
+            field: None,
+            mutable: false,
+        },
+    );
+    rejects(&bad, "exclusive");
+    // A projected call result retains the whole exclusive actual argument.
+    let mut p = field_program();
+    p.functions.push(projected_function(true, true));
+    let f = &mut p.functions[0];
+    let mut instructions = point_init();
+    instructions.extend([
+        value(
+            11,
+            sr(true),
+            InstructionKind::Borrow {
+                place: PlaceId(0),
+                field: None,
+                mutable: true,
+            },
+        ),
+        call(1, r(true), 11),
+        store(1, 1),
+        value(
+            12,
+            Type::I32,
+            InstructionKind::Field {
+                owner: PlaceId(0),
+                field: 1,
+            },
+        ),
+        read(3, 1),
+    ]);
+    f.blocks[0] = block(instructions, TerminatorKind::Return(Some(ValueId(3))));
+    rejects(&p, "conflicting access");
+    p.functions[0].blocks[0].instructions.swap(6, 7);
+    validate(&p).unwrap();
+}
+#[test]
+fn raw_projected_protection_requires_exact_identity_at_joins() {
+    for borrowed in [false, true] {
+        let mut p = field_program();
+        let f = &mut p.functions[0];
+        let mut instructions = point_init();
+        let target = if borrowed {
+            f.places.push(place(sr(true)));
+            instructions.extend([
+                value(
+                    1,
+                    sr(true),
+                    InstructionKind::Borrow {
+                        place: PlaceId(0),
+                        field: None,
+                        mutable: true,
+                    },
+                ),
+                store(3, 1),
+            ]);
+            3
+        } else {
+            0
+        };
+        let protect = |field| {
+            if borrowed {
+                op(InstructionKind::ProtectRefField {
+                    reference: PlaceId(target),
+                    field,
+                })
+            } else {
+                op(InstructionKind::ProtectField {
+                    place: PlaceId(target),
+                    field,
+                })
+            }
+        };
+        let write = |field| {
+            if borrowed {
+                op(InstructionKind::WriteRef {
+                    reference: PlaceId(target),
+                    field: Some(field),
+                    value: ValueId(20),
+                })
+            } else {
+                op(InstructionKind::WriteField {
+                    owner: PlaceId(target),
+                    field,
+                    value: ValueId(20),
+                })
+            }
+        };
+        instructions.push(value(
+            2,
+            Type::Bool,
+            InstructionKind::Const(Constant::Boolean(true)),
+        ));
+        f.blocks = vec![
+            block(
+                instructions,
+                TerminatorKind::Branch {
+                    condition: ValueId(2),
+                    then_block: BlockId(1),
+                    else_block: BlockId(2),
+                },
+            ),
+            block(vec![protect(0)], TerminatorKind::Jump(BlockId(3))),
+            block(vec![protect(0)], TerminatorKind::Jump(BlockId(3))),
+            block(
+                vec![constant(20), write(0)],
+                TerminatorKind::Return(Some(ValueId(20))),
+            ),
+        ];
+        validate(&p).unwrap();
+        let mut bad = p.clone();
+        bad.functions[0].blocks[2].instructions[0] = protect(1);
+        rejects(&bad, "matching protected region");
+        let mut bad = p.clone();
+        bad.functions[0].blocks[3].instructions[1] = write(1);
+        rejects(&bad, "matching protected region");
+        let mut bad = p.clone();
+        bad.functions[0].blocks[2].instructions.clear();
+        rejects(&bad, "definite destination protection");
+        // Possible protected regions restrict every path, not just definite ones.
+        let mut bad = p.clone();
+        bad.functions[0].blocks[2].instructions.clear();
+        bad.functions[0].blocks[3].instructions = vec![
+            if borrowed {
+                value(
+                    30,
+                    r(true),
+                    InstructionKind::Reborrow {
+                        parent: PlaceId(target),
+                        field: Some(0),
+                        mutable: true,
+                    },
+                )
+            } else {
+                field_borrow(30, target, 0, true)
+            },
+            store(1, 30),
+        ];
+        bad.functions[0].blocks[3].terminator.as_mut().unwrap().kind =
+            TerminatorKind::Jump(BlockId(3));
+        rejects(&bad, "protected destination");
+    }
+}
+#[test]
+fn raw_projected_outgoing_scope_exit_keeps_later_operations_constrained() {
+    for mutable in [false, true] {
+        let mut p = nested_outgoing(mutable);
+        p.structs.push(point_type());
+        let f = &mut p.functions[0];
+        f.parameters[0] = sr(true);
+        f.places[0].ty = sr(true);
+        f.borrowed_return.as_mut().unwrap().field = Some(0);
+        f.blocks[0].instructions[0].result.as_mut().unwrap().ty = sr(true);
+        if let InstructionKind::Reborrow { field, .. } = &mut f.blocks[0].instructions[3].kind {
+            *field = Some(0);
+        }
+        validate(&p).unwrap();
+        let mut valid = p.clone();
+        valid.functions[0].blocks[0].instructions.push(value(
+            3,
+            Type::I32,
+            InstructionKind::ReadRef {
+                reference: PlaceId(0),
+                field: Some(1),
+            },
+        ));
+        validate(&valid).unwrap();
+        let mut bad = valid.clone();
+        if let InstructionKind::ReadRef { field, .. } = &mut bad.functions[0].blocks[0]
+            .instructions
+            .last_mut()
+            .unwrap()
+            .kind
+        {
+            *field = Some(0);
+        }
+        rejects(&bad, "conflicting access");
+        let mut bad = p.clone();
+        for kind in [
+            InstructionKind::EnterScope(1),
+            InstructionKind::ExitScope(1),
+        ] {
+            let mut i = op(kind);
+            i.scope = 1;
+            bad.functions[0].blocks[0].instructions.push(i);
+        }
+        rejects(&bad, "parent reference");
+        let mut bad = p.clone();
+        bad.functions[0].places.push(place(sr(true)));
+        bad.functions[0].blocks[0].instructions.extend([
+            value(3, sr(true), InstructionKind::Move(PlaceId(0))),
+            store(2, 3),
+        ]);
+        rejects(&bad, "parent reference");
+        if !mutable {
+            let mut bad = p.clone();
+            bad.functions[0].places.push(place(r(false)));
+            let mut saved = store(2, 2);
+            saved.scope = 1;
+            bad.functions[0].blocks[0].instructions.insert(6, saved);
+            bad.functions[0].blocks[0].instructions.push(read(3, 2));
+            rejects(&bad, "parent reference");
+            let mut last = bad.functions[0].blocks[0].instructions.pop().unwrap();
+            last.scope = 1;
+            bad.functions[0].blocks[0].instructions.insert(7, last);
+            validate(&bad).unwrap();
+        }
+    }
+}
+#[test]
+fn raw_repeated_projected_calls_and_branch_dependent_parents() {
+    for mutable in [false, true] {
+        for overlap in [false, true] {
+            let mut p = repeated_loan(false, mutable, overlap);
+            p.structs.push(point_type());
+            p.functions.push(projected_function(mutable, mutable));
+            let f = &mut p.functions[0];
+            f.places[0].ty = Type::Struct(0);
+            f.blocks[0].instructions[1] = store(0, 20);
+            f.blocks[0].instructions.insert(
+                1,
+                value(
+                    20,
+                    Type::Struct(0),
+                    InstructionKind::Construct {
+                        nominal: 0,
+                        fields: vec![ValueId(0), ValueId(0)],
+                    },
+                ),
+            );
+            let instructions = &mut f.blocks[1].instructions;
+            let index = instructions
+                .iter()
+                .position(|i| i.result.is_some_and(|v| v.id == ValueId(4)))
+                .unwrap();
+            instructions[index].result.as_mut().unwrap().ty = sr(mutable);
+            instructions.insert(index + 1, call(21, r(mutable), 4));
+            instructions[index + 2] = store(4, 21);
+            if mutable && overlap {
+                rejects(&p, "conflicting access");
+            } else {
+                validate(&p).unwrap();
+            }
+        }
+    }
+    for conflicting in [false, true] {
+        let mut p = joined_reborrow(false, conflicting);
+        p.structs.push(point_type());
+        let f = &mut p.functions[0];
+        f.places[0].ty = Type::Struct(0);
+        f.places[2].ty = sr(true);
+        f.blocks[0].instructions[1] = store(0, 20);
+        f.blocks[0].instructions[3].result.as_mut().unwrap().ty = sr(true);
+        f.blocks[0].instructions.insert(
+            1,
+            value(
+                20,
+                Type::Struct(0),
+                InstructionKind::Construct {
+                    nominal: 0,
+                    fields: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+        );
+        for (b, field_index) in [(1, 0), (2, 1)] {
+            if let InstructionKind::Reborrow { field, .. } = &mut f.blocks[b].instructions[0].kind {
+                *field = Some(field_index);
+            }
+        }
+        if conflicting {
+            rejects(&p, "conflicting access");
+        } else {
+            validate(&p).unwrap();
+        }
+    }
+}
+
+#[test]
+fn projected_scope_instances_and_entry_capabilities_do_not_revive() {
+    let mut p = field_program();
+    let f = &mut p.functions[0];
+    f.scopes.push(Scope {
+        parent: Some(0),
+        span: S,
+    });
+    f.places[0].scope = 1;
+    let mut body = vec![op(InstructionKind::EnterScope(1))];
+    body.extend(f.blocks[0].instructions[..5].iter().cloned());
+    body.push(op(InstructionKind::ExitScope(1)));
+    for i in &mut body {
+        i.scope = 1;
+    }
+    body.push(read(3, 1));
+    f.blocks = vec![
+        block(vec![], TerminatorKind::Jump(BlockId(1))),
+        block(body, TerminatorKind::Jump(BlockId(1))),
+    ];
+    rejects(&p, "conflicting access");
+    let mut last = p.functions[0].blocks[1].instructions.pop().unwrap();
+    last.scope = 1;
+    p.functions[0].blocks[1].instructions.insert(6, last);
+    validate(&p).unwrap();
+    let mut p = Program {
+        structs: vec![point_type()],
+        functions: vec![projected_function(true, true)],
+    };
+    p.functions[0].blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Jump(BlockId(0));
+    p.functions[0].places.push(place(r(true)));
+    p.functions[0].blocks[0].instructions.push(store(1, 1));
+    rejects(&p, "entry block");
 }

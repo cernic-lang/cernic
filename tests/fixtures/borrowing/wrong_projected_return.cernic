@@ -1,0 +1,4 @@
+struct Point { x: i32, y: i32 }
+fn wrong(p: &Point) -> &i32 from p.x {
+    return &p.y;
+}

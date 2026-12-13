@@ -1,0 +1,16 @@
+struct Point { x: i32, y: i32 }
+
+fn x_mut(point: &mut Point) -> &mut i32 from point.x {
+    return &mut point.x;
+}
+
+fn forward(point: &mut Point) -> &mut i32 from point.x {
+    return x_mut(move point);
+}
+
+fn main() -> i32 {
+    var point: Point = Point { x: 0, y: 22 };
+    let x: &mut i32 = forward(&mut point);
+    *x = 20;
+    return point.x + point.y;
+}

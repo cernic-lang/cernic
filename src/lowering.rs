@@ -330,16 +330,32 @@ impl Builder {
                     }
                     _ => return Err(bug("borrowed assignment target")),
                 };
-                self.effect(InstructionKind::ProtectRef(reference), target.span)?;
+                let borrowed = self.function.places[reference.0].ty.referent().is_some();
+                let protection = match (borrowed, field) {
+                    (true, Some(field)) => InstructionKind::ProtectRefField { reference, field },
+                    (true, None) => InstructionKind::ProtectRef(reference),
+                    (false, Some(field)) => InstructionKind::ProtectField {
+                        place: reference,
+                        field,
+                    },
+                    _ => return Err(bug("field assignment target")),
+                };
+                self.effect(protection, target.span)?;
                 let value = self.expression(value)?;
-                self.effect(
+                let write = if borrowed {
                     InstructionKind::WriteRef {
                         reference,
                         field,
                         value: value.id,
-                    },
-                    statement.span,
-                )?;
+                    }
+                } else {
+                    InstructionKind::WriteField {
+                        owner: reference,
+                        field: field.unwrap(),
+                        value: value.id,
+                    }
+                };
+                self.effect(write, statement.span)?;
                 self.effect(InstructionKind::EndExpression, statement.span)?;
             }
             ast::StatementKind::Drop(expr) => {
@@ -465,18 +481,41 @@ impl Builder {
         let ty = self.records.ty(expr.span)?;
         let value = match &expr.kind {
             ast::ExprKind::Borrow { mutable, operand } => {
-                let kind =
-                    if let ast::ExprKind::Deref(parent) = &crate::semantic::ungroup(operand).kind {
+                let kind = if let ast::ExprKind::Field { owner, field } =
+                    &crate::semantic::ungroup(operand).kind
+                {
+                    let parent = self.records.place(owner.span)?;
+                    let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
+                    else {
+                        return Err(bug("field borrow resolution"));
+                    };
+                    if self.function.places[parent.0].ty.referent().is_some() {
                         InstructionKind::Reborrow {
-                            parent: self.records.place(parent.span)?,
+                            parent,
+                            field: Some(*index),
                             mutable: *mutable,
                         }
                     } else {
                         InstructionKind::Borrow {
-                            place: self.records.place(operand.span)?,
+                            place: parent,
+                            field: Some(*index),
                             mutable: *mutable,
                         }
-                    };
+                    }
+                } else if let ast::ExprKind::Deref(parent) = &crate::semantic::ungroup(operand).kind
+                {
+                    InstructionKind::Reborrow {
+                        field: None,
+                        parent: self.records.place(parent.span)?,
+                        mutable: *mutable,
+                    }
+                } else {
+                    InstructionKind::Borrow {
+                        field: None,
+                        place: self.records.place(operand.span)?,
+                        mutable: *mutable,
+                    }
+                };
                 self.emit(kind, ty, expr.span)?
             }
             ast::ExprKind::Deref(reference) => self.emit(

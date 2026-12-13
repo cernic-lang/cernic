@@ -122,6 +122,7 @@ impl Parser<'_> {
                         span: start,
                     },
                     return_origin: None,
+                    return_field: None,
                     span: start.through(body.span),
                     body: body.statements,
                 });
@@ -159,6 +160,11 @@ impl Parser<'_> {
         } else {
             None
         };
+        let return_field = if return_origin.is_some() && self.eat(Kind::Dot) {
+            Some(self.name()?)
+        } else {
+            None
+        };
         self.expect(Kind::LBrace)?;
         let mut body = Vec::new();
         while !self.at(Kind::RBrace) {
@@ -174,6 +180,7 @@ impl Parser<'_> {
             parameters,
             result,
             return_origin,
+            return_field,
             body,
             span: start.through(end),
         })

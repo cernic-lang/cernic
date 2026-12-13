@@ -1,0 +1,5 @@
+struct Point { x: i32, y: i32 }
+fn wrong(p: &Point) -> &i32 from p.x {
+    let local: Point = Point { x: 42, y: 0 };
+    return &local.x;
+}

@@ -260,6 +260,12 @@ fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, S
         .ok_or("addressable layout too large")?
         & !(alignment - 1);
     i32::try_from(size).map_err(|_| "addressable storage too large")?;
+    // Unit fields have semantic identity but no payload. Keep even a trailing
+    // unit address inside the owner allocation; pointer equality is irrelevant
+    // to static region identity.
+    for offset in &mut offsets {
+        *offset = (*offset).min((size - 1) as i32);
+    }
     Ok(Layout {
         offsets,
         size,
@@ -606,11 +612,24 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
-                ir::InstructionKind::Borrow { place, .. } => {
-                    Some(b.ins().stack_addr(types::I64, slots[place.0].unwrap(), 0))
+                ir::InstructionKind::Borrow { place, field, .. } => {
+                    let offset = field.map_or(0, |field| layouts[place.0].offsets[field]);
+                    Some(
+                        b.ins()
+                            .stack_addr(types::I64, slots[place.0].unwrap(), offset),
+                    )
                 }
-                ir::InstructionKind::Reborrow { parent, .. } => {
-                    Some(b.use_var(variables[parent.0].unwrap()))
+                ir::InstructionKind::Reborrow { parent, field, .. } => {
+                    let pointer = b.use_var(variables[parent.0].unwrap());
+                    let offset = if let Some(field) = field {
+                        let Some(Type::Struct(s)) = f.places[parent.0].ty.referent() else {
+                            unreachable!()
+                        };
+                        struct_layouts[s].offsets[*field]
+                    } else {
+                        0
+                    };
+                    Some(b.ins().iadd_imm_s(pointer, i64::from(offset)))
                 }
                 ir::InstructionKind::ReadRef { reference, field } => {
                     let pointer = b.use_var(variables[reference.0].unwrap());
@@ -645,7 +664,28 @@ fn lower_function(
                     }
                     None
                 }
-                ir::InstructionKind::ProtectRef(_) => None,
+                ir::InstructionKind::ProtectRef(_)
+                | ir::InstructionKind::ProtectField { .. }
+                | ir::InstructionKind::ProtectRefField { .. } => None,
+                ir::InstructionKind::WriteField {
+                    owner,
+                    field,
+                    value,
+                } => {
+                    if let Some(value) = get(*value)?.1 {
+                        if let Some(slot) = slots[owner.0] {
+                            b.ins().stack_store(
+                                types::I64,
+                                value,
+                                slot,
+                                layouts[owner.0].offsets[*field],
+                            );
+                        } else {
+                            b.def_var(aggregate_variables[owner.0][*field].unwrap(), value);
+                        }
+                    }
+                    None
+                }
                 ir::InstructionKind::Receiver(_)
                 | ir::InstructionKind::Destroy(_)
                 | ir::InstructionKind::Cleanup(_)

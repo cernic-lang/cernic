@@ -22,6 +22,7 @@ pub struct Function {
     pub parameters: Vec<Parameter>,
     pub result: Name,
     pub return_origin: Option<Name>,
+    pub return_field: Option<Name>,
     pub body: Vec<Statement>,
     pub span: Span,
 }

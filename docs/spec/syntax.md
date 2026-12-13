@@ -65,7 +65,7 @@ Top-level `struct Name { field: primitive_type, ... }` declares a nominal non-Co
 
 `Name { field: expression, ... }` constructs a complete new owner. Every field must occur exactly once; expressions evaluate in written order with field type context and existing widening rules. A name followed by `{ identifier :` starts construction; otherwise a brace starts the enclosing statement body. This narrow lookahead disambiguates conditions without changing expression precedence. Empty construction is not supported because empty structs are excluded.
 
-`owner.field` reads a primitive field without consuming the owner. The owner must be an initialized local or parameter, optionally parenthesized. Temporary projections, nested projections, direct owner field assignment, field moves and aggregate equality are unsupported. Borrowed field access is described below.
+`owner.field` reads a primitive field without consuming the owner. The owner must be an initialized local or parameter, optionally parenthesized. Temporary projections, nested projections, field moves and aggregate equality are unsupported. Direct primitive field assignment requires an initialized mutable whole owner. Borrowed field access is described below.
 
 `move place` has unary precedence (like `!`) and requires a whole local or parameter, optionally parenthesized. It invalidates the source immediately, even for Copy primitives, and permits immutable owners. Existing non-Copy places require explicit movement; new construction and owned call results transfer directly. Function parameters own transferred arguments, and returning an existing non-Copy owner requires `move`. Arguments evaluate left to right, so a later argument cannot use an earlier moved owner. A whole assignment destination is protected throughout RHS evaluation: both `p = move p` and `p = transform(move p)` are rejected by resolved identity. Copy self-assignment remains valid.
 
@@ -81,21 +81,21 @@ The receiver has restricted lifecycle access, not owned-parameter semantics: pri
 
 Remaining custom-destructor owners are cleaned at normal scope exits; [execution](execution.md#cleanup-and-destruction) defines ordering, conditional cleanup, replacement and abort behavior. A discarded owned call result is destroyed at its expression-statement boundary. Test recording is not a production source facility: the native test harness instruments an ordinary helper only in test builds.
 
-## Borrowing subset (v0.8)
+## Borrowing subset (v0.9)
 
 The approved provisional annotations `&T` and `&mut T` describe shared and exclusive references to a primitive or nominal primitive-field struct. Local declarations, function parameters and function results accept these types. References are non-nullable; reference fields, references to references, raw pointers and named lifetime parameters are unsupported.
 
-`&place` and `&mut place` borrow a whole initialized local or owned parameter; an exclusive borrow requires a mutable owner. `*reference` reads a primitive referent, and `*reference = expression;` mutates it through an exclusive reference. The reference binding may be immutable: binding reassignment and referent mutation are distinct permissions. Borrow and dereference operators have unary precedence, like `!` and `move`, above multiplication; field access binds more tightly. They share the existing expression depth and size limits. Borrow operands and reference access operands must be named bindings, optionally parenthesized, except for explicit reborrowing.
+`&place` and `&mut place` borrow a whole initialized local or owned parameter; an exclusive borrow requires a mutable owner. `*reference` reads a primitive referent, and `*reference = expression;` mutates it through an exclusive reference. The reference binding may be immutable: binding reassignment and referent mutation are distinct permissions. Borrow and dereference operators have unary precedence, like `!` and `move`, above multiplication; field access binds more tightly. They share the existing expression depth and size limits. Borrow operands and reference access operands must be named bindings, optionally parenthesized, except for explicit reborrowing and the supported field projections below.
 
 Shared references copy implicitly. Existing exclusive references transfer only with `move`; calls do not automatically reborrow. `&*parent` derives shared access from either capability, and `&mut *parent` derives exclusive access only from an exclusive parent. Whole owner movement and destruction through a dereference are unsupported.
 
-For a reference to a struct, `reference.field` reads a primitive field and `reference.field = expression;` writes through an exclusive reference. This is the only automatic dereference convenience. Whole-struct dereference/replacement, individual field borrowing and temporary projections remain unsupported. Restricted destructor receivers cannot be borrowed; ordinary destructor locals may be borrowed.
+For a reference to a struct, `reference.field` reads a primitive field and `reference.field = expression;` writes through an exclusive reference. This is the only automatic dereference convenience. Direct `owner.field = expression;` also permits primitive mutation of an initialized mutable owner. `&owner.field`, `&mut owner.field`, `&parent.field` and `&mut (*parent).field` support one resolved primitive-field projection. Whole-struct dereference/replacement and temporary projections remain unsupported. Restricted destructor receivers cannot be borrowed; ordinary destructor locals may be borrowed.
 
 Reference bindings obey ordinary delayed initialization, immutable initialization history, mutable reassignment, movement and scope rules. The [memory subset](memory.md#implemented-static-borrowing-subset) describes loan lifetimes and conservative restrictions. [Execution](execution.md#assignment-and-reservations) governs evaluation and destination protection.
 
 ### Explicit borrowed-return notation
 
-Every reference result requires exactly one `from parameter` clause after its type, including functions with only one input. The name resolves to a borrowed parameter of that function, before bodies are checked. `from` is contextual at this location and remains an ordinary identifier elsewhere. Function parameter lists also accept a trailing comma. Non-reference results cannot carry this clause; multiple origins are rejected.
+Every reference result requires exactly one `from parameter` or `from parameter.field` clause after its type, including functions with only one input. The name resolves to a borrowed parameter of that function, before bodies are checked. `from` is contextual at this location and remains an ordinary identifier elsewhere. Function parameter lists also accept a trailing comma. Non-reference results cannot carry this clause; multiple origins are rejected.
 
 ```cernic
 fn identity(value: &i32) -> &i32 from value {
@@ -109,7 +109,7 @@ fn view(value: &mut i32) -> &i32 from value {
 }
 ```
 
-The clause declares a relationship, not a conversion. Referents must be identical (including nominal identity); exclusive results require exclusive inputs. Returning an existing exclusive descriptor requires `move`; a new reborrow or call result transfers directly. Attenuation requires an explicit shared reborrow. No inference, implicit reborrow, field projection or referent transformation is introduced. The [memory contract](memory.md#explicit-borrowed-return-contracts) defines provenance, cleanup and caller dependencies.
+The clause declares a relationship, not a conversion. Unprojected referents must be identical (including nominal identity); a projected result must exactly match the named primitive field of its borrowed nominal input. Exclusive results require exclusive inputs. Returning an existing exclusive descriptor requires `move`; a new reborrow or call result transfers directly. Attenuation requires an explicit shared reborrow. For example, `fn x(p: &Point) -> &i32 from p.x { return &p.x; }` returns the declared field. Exactly one field is supported; unknown fields, nested paths and projections of owned or primitive parameters are rejected. No inference or implicit reborrow is introduced. The [memory contract](memory.md#explicit-borrowed-return-contracts) defines provenance, cleanup and caller dependencies.
 
 ## Ergonomic questions retained from practical programs
 

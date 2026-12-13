@@ -19,7 +19,9 @@ This is the single active roadmap. Priorities follow usable implementation capab
 
 **Explicit borrowed-return contracts - implemented in v0.8.0.** Concrete functions declare one borrowed input origin using mandatory `from` syntax. Shared/exclusive returns, nested reborrows, forwarding and recursion retain caller loans and ancestors through validated cleanup and native pointer returns. Independent raw-IR tests extend the v0.7 authorization review to returned capabilities, repeated calls and outgoing descriptor termination. No runtime borrow tracking or public reference ABI is introduced.
 
-**Recommended next implementation objective:** evaluate a small field-sensitive borrowing slice for existing primitive-field structs, starting with explicit field projections and disjoint field access. Whole-place borrowing is now a practical limitation for composing helpers. First settle how projection identity, parent permissions and whole-owner invalidation interact with the existing return-origin contract; retain conservative rejection until those cases have executable evidence. This recommendation does not commit to general lifetime inference, borrowed aggregates or a new architecture.
+**Field-sensitive borrowing - implemented in v0.9.0.** Primitive-field nominal structs support independent sibling loans, direct field assignment, projected reborrows and explicit projected return contracts. Immediate region identity is separate from inherited ancestor restrictions. Whole-object ownership and cleanup remain unchanged; exact field protection and independent IR tests cover calls, joins, cycles and outgoing descriptor termination. Native offsets carry no runtime projection metadata.
+
+**Recommended next implementation objective:** evaluate a bounded extension for nested owned structs and fixed-depth projections, using small native programs to establish layout, containment and cleanup behavior first. The current one-field representation is deliberately limited to primitive fields; nested ownership would require a separate design review. Retain whole-object movement and destruction initially. This is a candidate based on the remaining composition gap, not a commitment to general projection paths, partial ownership, borrowed aggregates or lifetime inference.
 
 These priorities overlap. A simple native path may precede the full memory model; it must clearly reject unsupported features and enforce the contracts of its supported subset. No need to finish all type research, reflection or advanced borrowing before executing a primitive program.
 
@@ -27,7 +29,7 @@ Use the separately preserved historical binary decoder, generic collection, stre
 
 ## Risks to address through implementation
 
-Prioritize sound loans across CFG joins and loops; partial place protection; reservation cancellation and activation; outgoing values surviving cleanup; retained destructor dependencies; conditional cleanup state; partial transfer; and movement versus address stability. Implement direct field disjointness and concrete receiver-dependent results before advanced generic lending. Conservative rejection is acceptable; silently weakening safety is not.
+Prioritize sound loans across CFG joins and loops; partial place protection; reservation cancellation and activation; outgoing values surviving cleanup; retained destructor dependencies; conditional cleanup state; partial transfer; and movement versus address stability. Direct field disjointness and concrete receiver-dependent results now provide a base for evaluating further composition before advanced generic lending. Conservative rejection is acceptable; silently weakening safety is not.
 
 Additional niche, packing and aggregate-placement optimization is lower priority until measured workloads justify it. Track unresolved details in [open questions](docs/open-questions.md), not a second roadmap.
 

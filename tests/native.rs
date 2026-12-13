@@ -611,3 +611,62 @@ fn borrowed_returns_execute_native_pointer_convention() {
         assert_eq!(output.status.code(), Some(42));
     }
 }
+
+#[test]
+fn field_regions_projected_returns_and_protection_execute() {
+    let declarations = "struct Point { x: i32, y: i32 } fn pair(x: &mut i32, y: &mut i32) -> unit { *x = 20; *y = 22; return; } fn update(y: &mut i32) -> i32 { *y = 20; return 22; } fn project(p: &mut Point) -> &mut i32 from p.x { return &mut p.x; } fn view(p: &Point) -> &i32 from p.x { return &p.x; } fn forward(p: &mut Point) -> &mut i32 from p.x { return project(move p); } fn recurse(p: &mut Point, n: i32) -> &mut i32 from p.x { if n == 0 { return &mut p.x; } return mutual(move p, n - 1); } fn mutual(p: &mut Point, n: i32) -> &mut i32 from p.x { return recurse(move p, n); }";
+    for body in [
+        "p.x = 20; p.y = 22; return p.x + p.y;",
+        "let x: &i32 = &p.x; p.y = 22; return *x + p.y;",
+        "let parent: &mut Point = &mut p; let x: &mut i32 = &mut parent.x; let y: &mut i32 = &mut (*parent).y; *x = 20; *y = 22; return p.x + p.y;",
+        "let parent: &mut Point = &mut p; let x: &mut i32 = &mut parent.x; parent.y = 22; *x = 20; return p.x + p.y;",
+        "pair(&mut p.x, &mut p.y); return p.x + p.y;",
+        "let parent: &mut Point = &mut p; pair(&mut parent.x, &mut parent.y); return p.x + p.y;",
+        "let x: &i32 = view(&p); return *x + 22;",
+        "let x: &mut i32 = project(&mut p); *x = 42; return p.x;",
+        "let x: &mut i32 = forward(&mut p); *x = 42; return p.x;",
+        "let x: &mut i32 = recurse(&mut p, 3); *x = 42; return p.x;",
+        "let x: &mut i32 = &mut p.x; let y: &mut i32 = &mut p.y; *x = 20; p.x = 21; *y = 21; return p.x + p.y;",
+        "p.x = update(&mut p.y); return p.x + p.y;",
+        "let parent: &mut Point = &mut p; parent.x = update(&mut parent.y); return p.x + p.y;",
+        "var i: i32 = 0; while i < 2 { let x: &mut i32 = project(&mut p); *x = *x + 11; i = i + 1; } return p.x;",
+    ] {
+        let source = format!(
+            "{declarations} fn main() -> i32 {{ var p: Point = Point {{ x: 20, y: 0 }}; {body} }}"
+        );
+        let output = execute_text(&source);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{source}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for source in [
+        include_str!("../examples/field_borrowing.cernic"),
+        include_str!("../examples/projected_returns.cernic"),
+    ] {
+        assert_eq!(execute_text(source).status.code(), Some(42));
+    }
+    // Exercise both runtime paths and a result selected between sibling fields.
+    let output = execute_text(
+        "struct Point { x: i32, y: i32 } fn f(flag: bool) -> i32 { var p: Point = Point { x: 20, y: 22 }; let r: &i32; if flag { r = &p.x; } else { r = &p.y; } let old: i32 = *r; p.x = 0; return old; } fn main() -> i32 { return f(true) + f(false); }",
+    );
+    assert_eq!(output.status.code(), Some(42));
+}
+#[test]
+fn projected_layout_full_width_and_zero_sized_fields_execute() {
+    let output = execute_text(
+        "struct Mixed { a: unit, flag: bool, signed: i64, unsigned: u64, z: unit } fn unit() -> unit { return; } fn end(p: &mut Mixed) -> &mut unit from p.z { return &mut p.z; } fn wide(p: &mut Mixed) -> &mut i64 from p.signed { return &mut p.signed; } fn main() -> i32 { var p: Mixed = Mixed { a: unit(), flag: false, signed: 0, unsigned: 0, z: unit() }; p.signed = 4294967297; let r: &mut i64 = wide(&mut p); *r = *r + 4294967296; p.unsigned = 18446744073709551615; p.flag = true; let a: &mut unit = &mut p.a; let z: &mut unit = &mut p.z; *a = unit(); *z = unit(); let tail: &mut unit = end(&mut p); *tail = unit(); if p.signed == 8589934593 && p.unsigned == 18446744073709551615 && p.flag { return 42; } return 1; }",
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = execute_text(
+        "struct Empty { x: unit, y: unit } fn unit() -> unit { return; } fn field(p: &mut Empty) -> &mut unit from p.y { return &mut p.y; } fn main() -> i32 { var p: Empty = Empty { x: unit(), y: unit() }; let x: &mut unit = &mut p.x; let y: &mut unit = &mut p.y; *x = unit(); *y = unit(); let r: &mut unit = field(&mut p); *r = unit(); p.x = unit(); return 42; }",
+    );
+    assert_eq!(output.status.code(), Some(42));
+}

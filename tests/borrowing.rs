@@ -97,6 +97,9 @@ fn nonlexical_lifetimes_accept_valid_reassignment_and_cycles() {
 
 #[test]
 fn borrowed_call_contracts_and_nominal_fields() {
+    // v0.9 makes the formerly unsupported direct field-borrow case valid.
+    let checked = check(&Source::new("field-borrow", "struct P { n: i32 } fn main() -> unit { let p: P = P { n: 1 }; let r: &i32 = &p.n; return; }")).unwrap();
+    cernic::lowering::lower(&checked).unwrap();
     for text in [
         "fn f(a: &mut i32, b: i32) -> unit { return; } fn main() -> unit { var n: i32 = 1; f(&mut n, n); return; }",
         "fn f(a: &mut i32, b: &i32) -> unit { return; } fn main() -> unit { var n: i32 = 1; f(&mut n, &n); return; }",
@@ -104,7 +107,6 @@ fn borrowed_call_contracts_and_nominal_fields() {
         "fn f(a: &mut i32, b: bool) -> unit { return; } fn main() -> unit { var n: i32 = 1; f(&mut n, false || n == 1); return; }",
         "fn f(a: &mut i32) -> unit { return; } fn main() -> unit { var n: i32 = 1; let r: &mut i32 = &mut n; f(r); return; }",
         "struct P { n: i32 } fn main() -> unit { let p: P = P { n: 1 }; let r: &P = &p; r.n = 2; return; }",
-        "struct P { n: i32 } fn main() -> unit { let p: P = P { n: 1 }; let r: &i32 = &p.n; return; }",
         "struct P { n: i32 } fn main() -> P { let p: P = P { n: 1 }; let r: &P = &p; return *r; }",
         "struct P { n: i32 } struct Q { n: i32 } fn f(p: &P) -> unit { return; } fn main() -> unit { let q: Q = Q { n: 1 }; f(&q); return; }",
         "struct P { n: &i32 } fn main() -> unit { return; }",
