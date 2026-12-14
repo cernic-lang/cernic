@@ -1,0 +1,23 @@
+struct Grid { rows: [[i32; 1 + 1]; 4 / 2] }
+
+fn cell(rows: &mut [[i32; 2]; 2]) -> &mut i32 from rows[2 - 1][1 - 1] {
+    let row: &mut [i32; 2] = &mut rows[1 + 0];
+    return &mut row[0 + 0];
+}
+
+fn forward(grid: &mut Grid) -> &mut i32 from grid.rows[1][0] {
+    return cell(&mut grid.rows);
+}
+
+fn main() -> i32 {
+    var grid: Grid = Grid { rows: [[0, 22], [0, 0]] };
+    let parent: &mut [[i32; 2]; 2] = &mut grid.rows;
+    let first: &mut i32 = &mut parent[1 - 1][2 - 2];
+    let second: &mut i32 = &mut parent[2 / 2][1 - 1];
+    *first = 20;
+    *second = 2;
+    let snapshot: [i32; 2] = parent[0 + 0];
+    let result: &mut i32 = forward(&mut grid);
+    *result = snapshot[0] + snapshot[2 - 1];
+    return *result;
+}

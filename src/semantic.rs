@@ -153,14 +153,11 @@ fn resolve_projection(
     ty: Type,
     field: &Projection,
     types: Types<'_>,
+    constants: &HashMap<Span, usize>,
 ) -> Result<(ProjectionStep, Type), Diagnostic> {
-    let step = match field {
-        Projection::Index(n) => ProjectionStep::Index(
-            n.text
-                .parse()
-                .map_err(|_| error(n.span, "unrepresentable array index"))?,
-        ),
-        Projection::Field(n) => {
+    let step = match &field.kind {
+        ProjectionKind::Index(n) => ProjectionStep::Index(constants[&n.span]),
+        ProjectionKind::Field(n) => {
             let Type::Struct(s) = ty else {
                 return Err(error(n.span, "field access requires a struct"));
             };
@@ -283,45 +280,6 @@ fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
 fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
-    if let Some(target) = name.text.strip_prefix('&') {
-        let mutable = target.starts_with("mut ");
-        let text = target.strip_prefix("mut ").unwrap_or(target);
-        let ty = type_name(
-            &Name {
-                text: text.into(),
-                span: name.span,
-            },
-            types,
-        )?;
-        return ty
-            .reference(mutable)
-            .ok_or_else(|| error(name.span, "references to references are unsupported"));
-    }
-    if let Some(inner) = name
-        .text
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-    {
-        let (element, length) = inner
-            .rsplit_once(';')
-            .ok_or_else(|| error(name.span, "invalid array type"))?;
-        let element = type_name(
-            &Name {
-                text: element.into(),
-                span: name.span,
-            },
-            types,
-        )?;
-        let length = length
-            .parse::<usize>()
-            .map_err(|_| error(name.span, "invalid array length"))?;
-        return types
-            .arrays
-            .iter()
-            .position(|a| a.element == element && a.length == length)
-            .map(Type::Array)
-            .ok_or_else(|| error(name.span, "unresolved array type"));
-    }
     Ok(match name.text.as_str() {
         "i32" => Type::I32,
         "i64" => Type::I64,
@@ -344,65 +302,54 @@ fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
 }
 
 fn intern_annotation(
-    name: &Name,
+    annotation: &TypeAnnotation,
     structs: &[StructType],
     arrays: &mut Vec<ArrayType>,
+    constants: &HashMap<Span, usize>,
+    resolved: &mut HashMap<Span, Type>,
 ) -> Result<Type, Diagnostic> {
-    if name.text.matches('[').count() > crate::aggregate::MAX_DEPTH {
-        return Err(error(
-            name.span,
-            "array dependency depth resource limit exceeded",
-        ));
+    if let Some(ty) = resolved.get(&annotation.span) {
+        return Ok(*ty);
     }
-    if let Some(target) = name.text.strip_prefix('&') {
-        let mutable = target.starts_with("mut ");
-        return intern_annotation(
-            &Name {
-                text: target.strip_prefix("mut ").unwrap_or(target).into(),
-                span: name.span,
-            },
-            structs,
-            arrays,
-        )?
-        .reference(mutable)
-        .ok_or_else(|| error(name.span, "references to references are unsupported"));
-    }
-    if let Some(inner) = name
-        .text
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-    {
-        let (element, length) = inner
-            .rsplit_once(';')
-            .ok_or_else(|| error(name.span, "invalid array type"))?;
-        let element = intern_annotation(
-            &Name {
-                text: element.into(),
-                span: name.span,
-            },
-            structs,
-            arrays,
-        )?;
-        let length = length
-            .parse::<usize>()
-            .map_err(|_| error(name.span, "unrepresentable array length"))?;
-        let array = ArrayType { element, length };
-        if let Some(id) = arrays.iter().position(|a| *a == array) {
-            return Ok(Type::Array(id));
+    let ty = match &annotation.kind {
+        TypeAnnotationKind::Named(name) => type_name(name, Types { structs, arrays })?,
+        TypeAnnotationKind::Reference { mutable, base } => {
+            intern_annotation(base, structs, arrays, constants, resolved)?
+                .reference(*mutable)
+                .ok_or_else(|| error(annotation.span, "references to references are unsupported"))?
         }
-        if arrays.len() + structs.len() >= crate::aggregate::MAX_SUBOBJECTS {
-            return Err(error(
-                name.span,
-                "aggregate type table resource limit exceeded",
-            ));
+        TypeAnnotationKind::Array { element, length } => {
+            let element = intern_annotation(element, structs, arrays, constants, resolved)?;
+            let length = constants[&length.span];
+            let array = ArrayType { element, length };
+            if let Some(id) = arrays.iter().position(|a| *a == array) {
+                Type::Array(id)
+            } else {
+                if arrays.len() + structs.len() >= crate::aggregate::MAX_SUBOBJECTS {
+                    return Err(error(
+                        annotation.span,
+                        "aggregate type table resource limit exceeded",
+                    ));
+                }
+                arrays.push(array);
+                Type::Array(arrays.len() - 1)
+            }
         }
-        arrays.push(array);
-        return Ok(Type::Array(arrays.len() - 1));
-    }
-    type_name(name, Types { structs, arrays })
+    };
+    resolved.insert(annotation.span, ty);
+    Ok(ty)
 }
 
 pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
+    let mut budget = crate::const_eval::Budget::default();
+    let mut constants = HashMap::new();
+    for expr in &syntax.required_constants {
+        constants.insert(
+            expr.span,
+            crate::const_eval::required_integer(expr, &mut budget)?,
+        );
+    }
+    let mut annotations = HashMap::new();
     let mut structs = Vec::new();
     let mut arrays = Vec::new();
     for declaration in &syntax.structs {
@@ -434,7 +381,13 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         });
     }
     for annotation in &syntax.type_annotations {
-        intern_annotation(annotation, &structs, &mut arrays)?;
+        intern_annotation(
+            annotation,
+            &structs,
+            &mut arrays,
+            &constants,
+            &mut annotations,
+        )?;
     }
     for (id, declaration) in syntax.structs.iter().enumerate() {
         let mut fields = Vec::new();
@@ -442,13 +395,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             if fields.iter().any(|(name, _)| name == &field.name.text) {
                 return Err(error(field.name.span, "duplicate field"));
             }
-            let ty = type_name(
-                &field.ty,
-                Types {
-                    structs: &structs,
-                    arrays: &arrays,
-                },
-            )?;
+            let ty = annotations[&field.ty.span];
             if ty.referent().is_some() {
                 return Err(error(field.ty.span, "reference fields are unsupported"));
             }
@@ -471,14 +418,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                         .type_annotations
                         .iter()
                         .find(|name| {
-                            type_name(
-                                name,
-                                Types {
-                                    structs: &structs,
-                                    arrays: &arrays,
-                                },
-                            )
-                            .ok()
+                            annotations.get(&name.span).copied()
                                 == id.checked_sub(structs.len()).map(Type::Array)
                         })
                         .map(|name| name.span)
@@ -542,13 +482,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             let contract = borrowed_return
                 .as_mut()
                 .ok_or_else(|| error(function.span, "projected return requires an origin"))?;
-            let input = type_name(
-                &function.parameters[contract.origin_parameter].ty,
-                Types {
-                    structs: &structs,
-                    arrays: &arrays,
-                },
-            )?;
+            let input = annotations[&function.parameters[contract.origin_parameter].ty.span];
             let mut ty = input.referent().ok_or_else(|| {
                 error(
                     function.span,
@@ -563,6 +497,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                         structs: &structs,
                         arrays: &arrays,
                     },
+                    &constants,
                 )
                 .map_err(|e| {
                     error(
@@ -588,23 +523,9 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             parameters: function
                 .parameters
                 .iter()
-                .map(|p| {
-                    type_name(
-                        &p.ty,
-                        Types {
-                            structs: &structs,
-                            arrays: &arrays,
-                        },
-                    )
-                })
-                .collect::<Result<_, _>>()?,
-            result: type_name(
-                &function.result,
-                Types {
-                    structs: &structs,
-                    arrays: &arrays,
-                },
-            )?,
+                .map(|p| annotations[&p.ty.span])
+                .collect(),
+            result: annotations[&function.result.span],
             borrowed_return,
             declaration: function.name.span,
         };
@@ -646,6 +567,8 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     let mut functions = Vec::new();
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
+            annotations: &annotations,
+            constants: &constants,
             capabilities: &capabilities,
             receiver: function.destructor.is_some(),
             signatures: &signatures,
@@ -711,6 +634,8 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    annotations: &'a HashMap<Span, Type>,
+    constants: &'a HashMap<Span, usize>,
     capabilities: &'a crate::aggregate::Capabilities,
     receiver: bool,
     structs: &'a [StructType],
@@ -821,7 +746,7 @@ impl Checker<'_> {
                 value,
             } => {
                 self.unique(name)?;
-                let ty = type_name(ty, self.types())?;
+                let ty = self.annotations[&ty.span];
                 if let Some(value) = value {
                     self.expected(value, ty, "incompatible initializer type")?;
                 }
@@ -1062,7 +987,7 @@ impl Checker<'_> {
             }
             (local, ProjectionPath::EMPTY, ty.referent().unwrap_or(ty))
         };
-        let (step, next) = resolve_projection(ty, field, self.types())?;
+        let (step, next) = resolve_projection(ty, field, self.types(), self.constants)?;
         Ok((
             local,
             path.append(ProjectionPath::step(step))
@@ -1071,7 +996,7 @@ impl Checker<'_> {
         ))
     }
     fn length(&self, owner: &Expr, field: &Projection) -> Result<Option<usize>, Diagnostic> {
-        if !matches!(field, Projection::Field(_)) || field.text != "len" {
+        if !matches!(&field.kind, ProjectionKind::Field(n) if n.text == "len") {
             return Ok(None);
         }
         if let Some(name) = place_name(owner) {
@@ -1367,22 +1292,13 @@ impl Checker<'_> {
                     self.expected(right, Type::Bool, "Boolean operator requires bool")?;
                     Type::Bool
                 } else {
-                    let established =
-                        merge(self.established(left)?, self.established(right)?, expr.span)?;
-                    let operand_ty = established
-                        .or(if arithmetic(*op) {
-                            context.filter(|t| t.is_integer())
-                        } else {
-                            None
-                        })
-                        .unwrap_or(Type::I32);
-                    let equality = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
-                    if !operand_ty.is_integer() && !(equality && operand_ty == Type::Bool) {
-                        return Err(error(
-                            expr.span,
-                            "operator requires integer operands (equality also accepts bool)",
-                        ));
-                    }
+                    let operand_ty = primitive_operand_type(
+                        *op,
+                        self.established(left)?,
+                        self.established(right)?,
+                        context,
+                        expr.span,
+                    )?;
                     let a = self.expression(left, Some(operand_ty))?;
                     let b = self.expression(right, Some(operand_ty))?;
                     self.adapt(left.span, a, operand_ty, "incompatible left operand")?;
@@ -1399,7 +1315,7 @@ impl Checker<'_> {
     }
 }
 
-fn arithmetic(op: BinaryOp) -> bool {
+pub(crate) fn arithmetic(op: BinaryOp) -> bool {
     matches!(
         op,
         BinaryOp::Add
@@ -1409,7 +1325,11 @@ fn arithmetic(op: BinaryOp) -> bool {
             | BinaryOp::Remainder
     )
 }
-fn merge(a: Option<Type>, b: Option<Type>, span: Span) -> Result<Option<Type>, Diagnostic> {
+pub(crate) fn merge(
+    a: Option<Type>,
+    b: Option<Type>,
+    span: Span,
+) -> Result<Option<Type>, Diagnostic> {
     match (a, b) {
         (Some(a), Some(b)) if a == b => Ok(Some(a)),
         (Some(a), Some(b)) if a.widens_to(b) => Ok(Some(b)),
@@ -1422,7 +1342,12 @@ fn merge(a: Option<Type>, b: Option<Type>, span: Span) -> Result<Option<Type>, D
     }
 }
 
-fn literal(digits: &str, negative: bool, ty: Type, span: Span) -> Result<(), Diagnostic> {
+pub(crate) fn literal(
+    digits: &str,
+    negative: bool,
+    ty: Type,
+    span: Span,
+) -> Result<(), Diagnostic> {
     let max = match (ty, negative) {
         (Type::I32, false) => i32::MAX as u64,
         (Type::I32, true) => i32::MAX as u64 + 1,
@@ -1464,4 +1389,29 @@ pub(crate) fn ungroup(mut expr: &Expr) -> &Expr {
         expr = inner;
     }
     expr
+}
+
+/// Shared operator policy for runtime and required primitive expressions.
+pub(crate) fn primitive_operand_type(
+    op: BinaryOp,
+    left: Option<Type>,
+    right: Option<Type>,
+    context: Option<Type>,
+    span: Span,
+) -> Result<Type, Diagnostic> {
+    let ty = merge(left, right, span)?
+        .or(if arithmetic(op) {
+            context.filter(|t| t.is_integer())
+        } else {
+            None
+        })
+        .unwrap_or(Type::I32);
+    if !ty.is_integer() && !(matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) && ty == Type::Bool)
+    {
+        return Err(error(
+            span,
+            "operator requires integer operands (equality also accepts bool)",
+        ));
+    }
+    Ok(ty)
 }

@@ -797,3 +797,133 @@ fn structural_copy_native_snapshots_and_padded_relative_paths() {
         assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
     }
 }
+
+#[test]
+fn required_constants_match_native_typed_arithmetic() {
+    // Corresponds to the evaluator's explicit typed-intermediate fixtures.
+    for (from, to, literal, expected) in [
+        ("i32", "i64", "2147483647", "2147483648"),
+        ("u32", "i64", "4294967295", "4294967296"),
+        ("u32", "u64", "4294967295", "4294967296"),
+    ] {
+        assert_eq!(execute_text(&format!("fn add(a:{from},b:{to})->{to}{{return a+b;}} fn main()->i32{{if add({literal},1)=={expected}{{return 42;}}return 1;}}")).status.code(),Some(42));
+    }
+
+    use cernic::{
+        ast::StatementKind,
+        const_eval::{Budget, ConstValue, evaluate},
+        semantic::Type,
+    };
+    let eval = |expression: &str, ty: Type| {
+        let ast = cernic::parser::parse(&format!("fn f()->{ty}{{return {expression};}}")).unwrap();
+        let StatementKind::Return(Some(e)) = &ast.functions[0].body[0].kind else {
+            panic!()
+        };
+        evaluate(e, Some(ty), &mut Budget::default())
+    };
+    for (ty, min, max) in [
+        (Type::I32, "-2147483648", "2147483647"),
+        (Type::I64, "-9223372036854775808", "9223372036854775807"),
+        (Type::U32, "0", "4294967295"),
+        (Type::U64, "0", "18446744073709551615"),
+    ] {
+        for expression in [
+            "7+3".into(),
+            "7-3".into(),
+            "7*3".into(),
+            "7/3".into(),
+            "7%3".into(),
+            format!("{max}-1"),
+        ] {
+            let expected = match eval(&expression, ty).unwrap() {
+                ConstValue::I32(n) => n.to_string(),
+                ConstValue::I64(n) => n.to_string(),
+                ConstValue::U32(n) => n.to_string(),
+                ConstValue::U64(n) => n.to_string(),
+                _ => panic!(),
+            };
+            let text = format!(
+                "fn main()->i32{{let x:{ty}={expression};if x=={expected}{{return 42;}}return 1;}}"
+            );
+            assert_eq!(
+                execute_text(&text).status.code(),
+                Some(42),
+                "{ty}: {expression}"
+            );
+        }
+        for (expression, message) in [
+            (format!("{max}+1"), "addition overflow"),
+            (format!("{min}-1"), "subtraction overflow"),
+            (format!("{max}*2"), "multiplication overflow"),
+            ("42/0".into(), "division by zero"),
+            ("42%0".into(), "remainder by zero"),
+        ] {
+            assert!(eval(&expression, ty).unwrap_err().message.contains(message));
+            expect_panic(
+                execute_text(&format!(
+                    "fn main()->i32{{let x:{ty}={expression};return 0;}}"
+                )),
+                message,
+            );
+        }
+        if matches!(ty, Type::I32 | Type::I64) {
+            for (expression, expected) in [
+                (format!("{min}%-1"), "0"),
+                ("-7/3".into(), "-2"),
+                ("-7%3".into(), "-1"),
+            ] {
+                let n = eval(&expression, ty).unwrap();
+                assert_eq!(
+                    match n {
+                        ConstValue::I32(n) => n.to_string(),
+                        ConstValue::I64(n) => n.to_string(),
+                        _ => panic!(),
+                    },
+                    expected
+                );
+                assert_eq!(execute_text(&format!("fn main()->i32{{let x:{ty}={expression};if x=={expected}{{return 42;}}return 1;}}")).status.code(), Some(42));
+            }
+            for (expression, message) in [
+                (format!("{min}/-1"), "signed division overflow"),
+                (format!("-({min})"), "negation overflow"),
+            ] {
+                assert!(eval(&expression, ty).unwrap_err().message.contains(message));
+                expect_panic(
+                    execute_text(&format!(
+                        "fn main()->i32{{let x:{ty}={expression};return 0;}}"
+                    )),
+                    message,
+                );
+            }
+        }
+    }
+    for (expression, expected) in [
+        ("false && (1/0==0)", false),
+        ("true || (1/0==0)", true),
+        ("!(7<3) && (7>=7) && (7!=3)", true),
+    ] {
+        assert_eq!(
+            eval(expression, Type::Bool).unwrap(),
+            ConstValue::Bool(expected)
+        );
+        assert_eq!(
+            execute_text(&format!(
+                "fn main()->i32{{if ({expression})=={expected}{{return 42;}}return 1;}}"
+            ))
+            .status
+            .code(),
+            Some(42)
+        );
+    }
+}
+
+#[test]
+fn evaluated_shape_and_projection_examples_execute() {
+    for text in [
+        include_str!("../examples/constant_arrays.cernic"),
+        include_str!("../examples/constant_projections.cernic"),
+    ] {
+        let out = execute_text(text);
+        assert_eq!(out.status.code(), Some(42), "{out:?}");
+    }
+}

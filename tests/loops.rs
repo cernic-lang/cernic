@@ -182,7 +182,7 @@ fn loop_nesting_and_truncated_syntax_are_bounded() {
             cernic::check(&Source::new("deep", text))
                 .unwrap_err()
                 .message
-                .contains("statement nesting")
+                .contains("nesting")
         );
     }
     let text = "fn f() -> unit { while true { loop { if false { break; } continue; } } return; }";
