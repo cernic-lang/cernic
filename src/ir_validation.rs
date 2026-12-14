@@ -1,5 +1,6 @@
 //! Independent validation of raw IR, including a finite must-initialization
 //! fixed point. No source AST or lowering assumptions are consulted here.
+use crate::aggregate::ProjectionPath;
 use crate::{ir::*, semantic::Type};
 use std::collections::{HashMap, HashSet};
 
@@ -20,8 +21,12 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
+    let shapes = crate::aggregate::validate_graph(&program.structs)
+        .map_err(|(id, msg)| ValidationError(format!("struct #{id}: {msg}")))?;
     // Resolve every contract before any body or call is analyzed (also forward calls).
     for f in &program.functions {
+        crate::aggregate::validate_signature(&f.parameters, f.result, &shapes)
+            .map_err(|msg| ValidationError(format!("function {}: {msg}", f.name)))?;
         crate::semantic::validate_return_contract(
             &f.parameters,
             f.result,
@@ -57,10 +62,7 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
         let mut fields = HashSet::new();
         for (name, ty) in &structure.fields {
             require(fields.insert(name), "duplicate field")?;
-            require(
-                !matches!(ty, Type::Struct(_)) && ty.referent().is_none(),
-                "unsupported aggregate field type",
-            )?;
+            require(ty.referent().is_none(), "unsupported aggregate field type")?;
         }
     }
     let mut names = HashSet::new();
@@ -226,17 +228,22 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     )?;
                     let ty = crate::semantic::projected_type(
                         place_type(*place)?,
-                        Some(*field),
+                        *field,
                         &program.structs,
                     )
                     .map_err(|e| ValidationError(e.into()))?;
+                    require(
+                        !field.is_empty()
+                            && !matches!(ty, Type::Struct(_) | Type::Reference { .. }),
+                        "aggregate-field replacement is unsupported",
+                    )?;
                     if let InstructionKind::WriteField { value, .. } = instruction.kind {
                         require(value_type(value)? == ty, "field write type mismatch")?;
                     }
                     None
                 }
                 InstructionKind::ProtectRefField { reference, field } => {
-                    reference_target(program, place_type(*reference)?, Some(*field), true)?;
+                    reference_target(program, place_type(*reference)?, *field, true)?;
                     None
                 }
                 InstructionKind::ProtectRef(p) => {
@@ -377,17 +384,18 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     Some(Type::Struct(*nominal))
                 }
                 InstructionKind::Field { owner, field } => {
-                    let Type::Struct(s) = place_type(*owner)? else {
-                        return Err(ValidationError("field requires aggregate owner".into()));
-                    };
-                    Some(
-                        program
-                            .structs
-                            .get(s)
-                            .and_then(|s| s.fields.get(*field))
-                            .ok_or_else(|| ValidationError("invalid field identity".into()))?
-                            .1,
+                    let ty = crate::semantic::projected_type(
+                        place_type(*owner)?,
+                        *field,
+                        &program.structs,
                     )
+                    .map_err(|e| ValidationError(e.into()))?;
+                    require(
+                        !field.is_empty()
+                            && !matches!(ty, Type::Struct(_) | Type::Reference { .. }),
+                        "owned aggregate field extraction is unsupported",
+                    )?;
+                    Some(ty)
                 }
                 InstructionKind::Store { place, value }
                 | InstructionKind::Initialize { place, value }
@@ -478,6 +486,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 | InstructionKind::Initialize { value, .. }
                 | InstructionKind::Replace { value, .. } => vec![*value],
                 InstructionKind::Call { arguments, .. } => arguments.clone(),
+                InstructionKind::Construct { fields, .. } => fields.clone(),
                 _ => vec![],
             };
             for operand in operands {
@@ -551,7 +560,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
 fn reference_target(
     program: &Program,
     ty: Type,
-    field: Option<usize>,
+    field: ProjectionPath,
     write: bool,
 ) -> Result<Type, ValidationError> {
     let Type::Reference { mutable, to } = ty else {
@@ -560,19 +569,8 @@ fn reference_target(
         ));
     };
     require(!write || mutable, "cannot mutate through shared reference")?;
-    let ty = if let Some(field) = field {
-        let Type::Struct(s) = to.ty() else {
-            return Err(ValidationError("borrowed field requires struct".into()));
-        };
-        program
-            .structs
-            .get(s)
-            .and_then(|s| s.fields.get(field))
-            .map(|(_, ty)| *ty)
-            .ok_or_else(|| ValidationError("invalid borrowed field identity".into()))?
-    } else {
-        to.ty()
-    };
+    let ty = crate::semantic::projected_type(to.ty(), field, &program.structs)
+        .map_err(|e| ValidationError(e.into()))?;
     require(
         !matches!(ty, Type::Struct(_)),
         "whole-struct dereference access is unsupported",

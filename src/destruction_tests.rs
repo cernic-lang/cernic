@@ -447,3 +447,72 @@ fn panic_during_projected_return_cleanup_prevents_delivery() {
     assert_eq!(events, [7]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
 }
+
+#[test]
+fn recursive_cleanup_outer_first_and_reverse_declared_fields() {
+    let text = "struct R {id:i32} drop R(self){record(self.id);} struct Pair {left:R,right:R} drop Pair(self){record(self.left.id+self.right.id);} struct Tree {first:Pair,last:Pair} drop Tree(self){record(100);} fn record(id:i32)->unit{return;} fn make(id:i32)->R{record(id+1000);return R{id:id};} fn main()->unit {let tree:Tree=Tree{last:Pair{right:make(40),left:make(30)},first:Pair{right:make(20),left:make(10)}};return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(
+        events,
+        [1040, 1030, 1020, 1010, 100, 70, 40, 30, 30, 20, 10]
+    );
+    // Neither Container nor Wrapper has a custom destructor.
+    let text = "struct R{id:i32} drop R(self){record(self.id);} struct Container{first:R,last:R} struct Wrapper{inner:Container} fn record(id:i32)->unit{return;} fn make()->Wrapper{return Wrapper{inner:Container{first:R{id:1},last:R{id:2}}};} fn pass(w:Wrapper)->Wrapper{return move w;} fn main()->unit{let a:Wrapper=make();let b:Wrapper=pass(move a);record(0);drop b;make();return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [0, 2, 1, 2, 1]);
+}
+#[test]
+fn recursive_cleanup_conditionals_mutation_replacement_and_pending_construction() {
+    let text = "struct R{id:i32} drop R(self){record(self.id);} struct Box{r:R,flag:bool} fn record(id:i32)->unit{return;} fn make(id:i32)->R{record(id+100);return R{id:id};} fn flag()->bool{record(9);return true;} fn run(yes:bool)->unit{var b:Box;if yes{b=Box{r:make(1),flag:false||flag()};b.r.id=2;let r:&mut i32=&mut b.r.id;*r=3;}b=Box{r:make(4),flag:true};let p:&mut Box=&mut b;p.r.id=5;return;} fn main()->unit{run(true);run(false);return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [101, 9, 104, 3, 5, 104, 5]);
+    // Conditional cleanup itself must omit absent owners, independently of
+    // conditional replacement, and reset occupancy across loop reentry.
+    let text = "struct R{id:i32} drop R(self){record(self.id);} struct Pair{left:R,right:R} fn record(id:i32)->unit{return;} fn run(yes:bool)->unit{var p:Pair;if yes{p=Pair{left:R{id:1},right:R{id:2}};}return;} fn main()->unit{run(false);run(true);var i:i32=0;loop{var p:Pair;if i==0{p=Pair{left:R{id:3},right:R{id:4}};i=1;continue;}break;}return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 4, 3]);
+}
+#[test]
+fn recursive_cleanup_before_nested_reference_return() {
+    let text = "struct R{id:i32} drop R(self){record(self.id);} struct Pair{left:R,right:R} struct Owner{p:Pair} fn record(id:i32)->unit{return;} fn f(o:&mut Owner)->&mut i32 from o.p.left.id {let local:Pair=Pair{left:R{id:1},right:R{id:2}};{let p:&mut Pair=&mut o.p;return &mut p.left.id;}} fn main()->unit{var owner:Owner=Owner{p:Pair{left:R{id:10},right:R{id:20}}};let r:&mut i32=f(&mut owner);record(*r);*r=42;return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 10, 20, 42]);
+}
+#[test]
+fn recursive_cleanup_panics_stop_remaining_obligations_and_delivery() {
+    for (body, expected) in [
+        (
+            "let p:Pair=Pair{left:R{id:1},right:R{id:2}};return;",
+            vec![100],
+        ),
+        (
+            "var p:Plain=Plain{left:R{id:1},right:R{id:2}};p=Plain{left:R{id:3},right:R{id:4}};record(999);return;",
+            vec![2],
+        ),
+        ("let n:i32=42;let r:&i32=f(&n);record(*r);return;", vec![2]),
+        (
+            "let p:Plain=Plain{left:R{id:1},right:R{id:1/0}};return;",
+            vec![],
+        ),
+    ] {
+        let text = format!(
+            "struct R{{id:i32}} drop R(self){{record(self.id);let fail:i32=1/0;}} struct Plain{{left:R,right:R}} struct Pair{{left:R,right:R}} drop Pair(self){{record(100);let fail:i32=1/0;}} fn record(id:i32)->unit{{return;}} fn f(n:&i32)->&i32 from n{{let p:Plain=Plain{{left:R{{id:1}},right:R{{id:2}}}};return n;}} fn main()->unit{{{body}}}"
+        );
+        let (events, output) = native(&text);
+        assert!(!output.status.success());
+        assert_eq!(events, expected);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
+    }
+}
+#[test]
+fn recursive_zero_payload_destruction_keeps_distinct_obligations() {
+    let text = "struct Empty{u:unit} drop Empty(self){record(7);} struct Pair{left:Empty,right:Empty} drop Pair(self){record(8);} struct Outer{p:Pair} fn record(id:i32)->unit{return;} fn unit()->unit{return;} fn make()->Outer{return Outer{p:Pair{left:Empty{u:unit()},right:Empty{u:unit()}}};} fn main()->unit{var o:Outer=make();let left:&mut Empty=&mut o.p.left;let right:&mut Empty=&mut o.p.right;left.u=unit();right.u=unit();record(1);let moved:Outer=move o;return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [1, 8, 7, 7]);
+}

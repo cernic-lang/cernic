@@ -250,7 +250,10 @@ fn projected_signatures_exact_regions_and_composition() {
             "fn f(p: Point) -> &i32 from p.x { loop {} }",
             "borrowed nominal struct",
         ),
-        ("fn f(p: &Point) -> &i32 from p.x.y { loop {} }", "LBrace"),
+        (
+            "fn f(p: &Point) -> &i32 from p.x.y { loop {} }",
+            "borrowed nominal struct",
+        ),
         (
             "fn f(p: &Point) -> &i32 from p { return &p.x; }",
             "referent must match",

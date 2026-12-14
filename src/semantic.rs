@@ -1,3 +1,4 @@
+use crate::aggregate::ProjectionPath;
 use crate::{
     ast::*,
     diagnostics::{Diagnostic, Phase},
@@ -113,25 +114,25 @@ pub struct Signature {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BorrowedReturnContract {
     pub origin_parameter: usize,
-    pub field: Option<usize>,
+    pub field: ProjectionPath,
 }
 
 pub(crate) fn projected_type(
-    ty: Type,
-    field: Option<usize>,
+    mut ty: Type,
+    field: ProjectionPath,
     structs: &[StructType],
 ) -> Result<Type, &'static str> {
-    let Some(field) = field else {
-        return Ok(ty);
-    };
-    let Type::Struct(s) = ty else {
-        return Err("field projection requires a nominal struct");
-    };
-    structs
-        .get(s)
-        .and_then(|s| s.fields.get(field))
-        .map(|(_, ty)| *ty)
-        .ok_or("invalid field identity")
+    for index in field.as_slice() {
+        let Type::Struct(s) = ty else {
+            return Err("field projection requires a nominal struct");
+        };
+        ty = structs
+            .get(s)
+            .and_then(|s| s.fields.get(*index))
+            .map(|(_, t)| *t)
+            .ok_or("invalid field identity")?;
+    }
+    Ok(ty)
 }
 
 /// Shared by signature resolution and raw IR validation; never infers a contract.
@@ -180,11 +181,11 @@ pub struct Scope {
     pub parent: Option<usize>,
     pub span: Span,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
     Function(usize),
     Local(usize),
-    Field(usize, usize),
+    Field(usize, Box<ProjectionPath>),
 }
 #[derive(Debug, Clone)]
 pub struct ResolvedUse {
@@ -279,28 +280,35 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 "empty structs are unsupported",
             ));
         }
+        structs.push(StructType {
+            destructor: None,
+            name: declaration.name.text.clone(),
+            fields: Vec::new(),
+        });
+    }
+    for (id, declaration) in syntax.structs.iter().enumerate() {
         let mut fields = Vec::new();
         for field in &declaration.fields {
             if fields.iter().any(|(name, _)| name == &field.name.text) {
                 return Err(error(field.name.span, "duplicate field"));
             }
-            let ty = type_name(&field.ty, &[]).map_err(|_| {
-                error(
-                    field.ty.span,
-                    "unsupported field type: fields must be primitive",
-                )
-            })?;
-            fields.push((field.name.text.clone(), ty));
+            let ty = type_name(&field.ty, &structs)?;
             if ty.referent().is_some() {
                 return Err(error(field.ty.span, "reference fields are unsupported"));
             }
+            fields.push((field.name.text.clone(), ty));
         }
-        structs.push(StructType {
-            destructor: None,
-            name: declaration.name.text.clone(),
-            fields,
-        });
+        structs[id].fields = fields;
     }
+    let shapes = crate::aggregate::validate_graph(&structs).map_err(|(id, msg)| {
+        error(
+            syntax
+                .structs
+                .get(id)
+                .map_or(Span::new(0, 0), |s| s.name.span),
+            msg,
+        )
+    })?;
     let mut names = HashMap::new();
     let mut signatures = Vec::new();
     for (id, function) in syntax.functions.iter().enumerate() {
@@ -334,7 +342,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                     .position(|p| p.name.text == origin.text)
                     .map(|origin_parameter| BorrowedReturnContract {
                         origin_parameter,
-                        field: None,
+                        field: ProjectionPath::EMPTY,
                     })
                     .ok_or_else(|| {
                         error(
@@ -345,22 +353,35 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             })
             .transpose()?;
         let mut borrowed_return = borrowed_return;
-        if let Some(field) = &function.return_field {
-            let contract = borrowed_return.as_mut().unwrap();
+        if !function.return_field.is_empty() {
+            let contract = borrowed_return
+                .as_mut()
+                .ok_or_else(|| error(function.span, "projected return requires an origin"))?;
             let input = type_name(&function.parameters[contract.origin_parameter].ty, &structs)?;
-            let Some(Type::Struct(nominal)) = input.referent() else {
-                return Err(error(
-                    field.span,
+            let mut ty = input.referent().ok_or_else(|| {
+                error(
+                    function.span,
                     "projected return requires a borrowed nominal struct input",
-                ));
-            };
-            contract.field = Some(
-                structs[nominal]
+                )
+            })?;
+            for field in &function.return_field {
+                let Type::Struct(nominal) = ty else {
+                    return Err(error(
+                        field.span,
+                        "projected return requires a borrowed nominal struct input",
+                    ));
+                };
+                let index = structs[nominal]
                     .fields
                     .iter()
                     .position(|(name, _)| *name == field.text)
-                    .ok_or_else(|| error(field.span, "unknown return origin field"))?,
-            );
+                    .ok_or_else(|| error(field.span, "unknown return origin field"))?;
+                contract.field = contract
+                    .field
+                    .append(ProjectionPath::single(index))
+                    .map_err(|e| error(field.span, e))?;
+                ty = structs[nominal].fields[index].1;
+            }
         }
         let signature = Signature {
             name: function.name.text.clone(),
@@ -388,6 +409,8 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 message,
             )
         })?;
+        crate::aggregate::validate_signature(&signature.parameters, signature.result, &shapes)
+            .map_err(|e| error(function.span, e))?;
         signatures.push(signature);
     }
     let mut functions = Vec::new();
@@ -579,13 +602,19 @@ impl Checker<'_> {
                     ExprKind::Field { owner, field } => {
                         let (local, index, ty) = self.field(owner, field)?;
                         self.field_permission(local, true, target.span)?;
+                        if matches!(ty, Type::Struct(_)) {
+                            return Err(error(
+                                target.span,
+                                "aggregate-field replacement is unsupported",
+                            ));
+                        }
                         self.info.uses.push(ResolvedUse {
                             span: owner.span,
                             target: Resolution::Local(local),
                         });
                         self.info.uses.push(ResolvedUse {
                             span: field.span,
-                            target: Resolution::Field(local, index),
+                            target: Resolution::Field(local, Box::new(index)),
                         });
                         ty
                     }
@@ -761,23 +790,33 @@ impl Checker<'_> {
             }
         })
     }
-    fn field(&self, owner: &Expr, field: &Name) -> Result<(usize, usize, Type), Diagnostic> {
-        let base = match &ungroup(owner).kind {
-            ExprKind::Deref(base) => base.as_ref(),
-            _ => owner,
+    fn field(
+        &self,
+        owner: &Expr,
+        field: &Name,
+    ) -> Result<(usize, ProjectionPath, Type), Diagnostic> {
+        let (local, path, ty) = if let ExprKind::Field { owner: base, field } = &ungroup(owner).kind
+        {
+            self.field(base, field)?
+        } else {
+            let base = match &ungroup(owner).kind {
+                ExprKind::Deref(base) => base.as_ref(),
+                _ => owner,
+            };
+            let name = place_name(base).ok_or_else(|| {
+                error(
+                    owner.span,
+                    "field access requires a local or parameter owner",
+                )
+            })?;
+            let local = self.local(name)?;
+            let ty = self.info.locals[local].ty;
+            if base.span != owner.span && ty.referent().is_none() {
+                return Err(error(owner.span, "expected reference type"));
+            }
+            (local, ProjectionPath::EMPTY, ty.referent().unwrap_or(ty))
         };
-        let name = place_name(base).ok_or_else(|| {
-            error(
-                owner.span,
-                "field access requires a local or parameter owner",
-            )
-        })?;
-        let local = self.local(name)?;
-        let ty = self.info.locals[local].ty;
-        if base.span != owner.span && ty.referent().is_none() {
-            return Err(error(owner.span, "expected reference type"));
-        }
-        let Type::Struct(s) = ty.referent().unwrap_or(ty) else {
+        let Type::Struct(s) = ty else {
             return Err(error(field.span, "field access requires a struct"));
         };
         let index = self.structs[s]
@@ -785,7 +824,12 @@ impl Checker<'_> {
             .iter()
             .position(|(n, _)| n == &field.text)
             .ok_or_else(|| error(field.span, "unknown field"))?;
-        Ok((local, index, self.structs[s].fields[index].1))
+        Ok((
+            local,
+            path.append(ProjectionPath::single(index))
+                .map_err(|e| error(field.span, e))?,
+            self.structs[s].fields[index].1,
+        ))
     }
     fn field_permission(&self, local: usize, mutable: bool, span: Span) -> Result<(), Diagnostic> {
         self.owned_place(local, span)?;
@@ -844,7 +888,7 @@ impl Checker<'_> {
                     });
                     self.info.uses.push(ResolvedUse {
                         span: field.span,
-                        target: Resolution::Field(local, index),
+                        target: Resolution::Field(local, Box::new(index)),
                     });
                     ty
                 } else if let ExprKind::Deref(parent) = &ungroup(operand).kind {
@@ -921,7 +965,7 @@ impl Checker<'_> {
                     )?;
                     self.info.uses.push(ResolvedUse {
                         span: field.span,
-                        target: Resolution::Field(s, index),
+                        target: Resolution::Field(s, Box::new(ProjectionPath::single(index))),
                     });
                 }
                 if seen.len() != self.structs[s].fields.len() {
@@ -931,13 +975,19 @@ impl Checker<'_> {
             }
             ExprKind::Field { owner, field } => {
                 let (local, index, ty) = self.field(owner, field)?;
+                if matches!(ty, Type::Struct(_)) {
+                    return Err(error(
+                        expr.span,
+                        "owned aggregate field extraction is unsupported",
+                    ));
+                }
                 self.info.uses.push(ResolvedUse {
                     span: owner.span,
                     target: Resolution::Local(local),
                 });
                 self.info.uses.push(ResolvedUse {
                     span: field.span,
-                    target: Resolution::Field(local, index),
+                    target: Resolution::Field(local, Box::new(index)),
                 });
                 ty
             }

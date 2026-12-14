@@ -1,3 +1,4 @@
+use crate::aggregate::ProjectionPath;
 use crate::{
     ir,
     semantic::Type,
@@ -26,7 +27,11 @@ fn signed(ty: Type) -> bool {
 }
 fn components(ty: Type, structs: &[crate::semantic::StructType]) -> Vec<Type> {
     if let Type::Struct(s) = ty {
-        structs[s].fields.iter().map(|(_, t)| *t).collect()
+        structs[s]
+            .fields
+            .iter()
+            .flat_map(|(_, t)| components(*t, structs))
+            .collect()
     } else {
         vec![ty]
     }
@@ -234,24 +239,47 @@ pub fn object(
 // Internal addressable layout, independent of the aggregate return scratch ABI.
 struct Layout {
     offsets: Vec<i32>,
+    field_offsets: Vec<i32>,
+    starts: Vec<usize>,
     size: u32,
     align_shift: u8,
 }
 fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, String> {
+    let Type::Struct(s) = ty else {
+        let size = machine_type(ty).map_or(0, |t| t.bytes());
+        return Ok(Layout {
+            offsets: vec![0],
+            field_offsets: vec![],
+            starts: vec![],
+            size,
+            align_shift: size.max(1).trailing_zeros() as u8,
+        });
+    };
     let mut offset = 0u32;
     let mut alignment = 1u32;
     let mut offsets = Vec::new();
-    for field in components(ty, structs) {
-        let size = machine_type(field).map_or(0, |t| t.bytes());
-        let align = size.max(1);
+    let mut field_offsets = Vec::new();
+    let mut starts = Vec::new();
+    for (_, ty) in &structs[s].fields {
+        let child = layout(*ty, structs)?;
+        let align = 1u32 << child.align_shift;
         alignment = alignment.max(align);
         offset = offset
             .checked_add(align - 1)
             .ok_or("addressable layout too large")?
             & !(align - 1);
-        offsets.push(i32::try_from(offset).map_err(|_| "addressable offset too large")?);
+        starts.push(offsets.len());
+        field_offsets.push(i32::try_from(offset).map_err(|_| "addressable offset too large")?);
+        for child_offset in child.offsets {
+            offsets.push(
+                i32::try_from(offset)
+                    .map_err(|_| "addressable offset too large")?
+                    .checked_add(child_offset)
+                    .ok_or("addressable offset too large")?,
+            );
+        }
         offset = offset
-            .checked_add(size)
+            .checked_add(child.size)
             .ok_or("addressable layout too large")?;
     }
     let size = offset
@@ -259,18 +287,44 @@ fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, S
         .checked_add(alignment - 1)
         .ok_or("addressable layout too large")?
         & !(alignment - 1);
-    i32::try_from(size).map_err(|_| "addressable storage too large")?;
-    // Unit fields have semantic identity but no payload. Keep even a trailing
-    // unit address inside the owner allocation; pointer equality is irrelevant
-    // to static region identity.
-    for offset in &mut offsets {
-        *offset = (*offset).min((size - 1) as i32);
+    if size > crate::aggregate::MAX_LAYOUT_BYTES {
+        return Err("native aggregate layout resource limit exceeded".into());
+    }
+    // Only zero-size primitive fields can sit at the end. A nested aggregate
+    // reserves its complete extent (at least one byte), never a clamped prefix.
+    for (index, (_, ty)) in structs[s].fields.iter().enumerate() {
+        if *ty == Type::Unit {
+            field_offsets[index] = field_offsets[index].min((size - 1) as i32);
+            offsets[starts[index]] = field_offsets[index];
+        }
     }
     Ok(Layout {
         offsets,
+        field_offsets,
+        starts,
         size,
         align_shift: alignment.trailing_zeros() as u8,
     })
+}
+fn projection(
+    mut ty: Type,
+    path: ProjectionPath,
+    structs: &[crate::semantic::StructType],
+    layouts: &[Layout],
+) -> (i32, usize) {
+    let mut offset = 0i32;
+    let mut component = 0;
+    for field in path.as_slice() {
+        let Type::Struct(s) = ty else {
+            unreachable!("validated projection")
+        };
+        offset = offset
+            .checked_add(layouts[s].field_offsets[*field])
+            .expect("validated layout budget");
+        component += layouts[s].starts[*field];
+        ty = structs[s].fields[*field].1;
+    }
+    (offset, component)
 }
 fn read_fields(
     b: &mut FunctionBuilder<'_>,
@@ -296,10 +350,44 @@ fn read_fields(
 
 // A conditional effect refers to exactly one place's cleanup state. No raw
 // flag identity or arbitrary flag mutation is exposed by the IR.
+fn destruction_sequence(
+    s: usize,
+    structs: &[crate::semantic::StructType],
+    layouts: &[Layout],
+    ids: &[FuncId],
+) -> Vec<(FuncId, std::ops::Range<usize>)> {
+    fn visit(
+        s: usize,
+        base: usize,
+        structs: &[crate::semantic::StructType],
+        layouts: &[Layout],
+        ids: &[FuncId],
+        out: &mut Vec<(FuncId, std::ops::Range<usize>)>,
+    ) {
+        if let Some(d) = structs[s].destructor {
+            out.push((ids[d], base..base + layouts[s].offsets.len()));
+        }
+        for (index, (_, ty)) in structs[s].fields.iter().enumerate().rev() {
+            if let Type::Struct(child) = ty {
+                visit(
+                    *child,
+                    base + layouts[s].starts[index],
+                    structs,
+                    layouts,
+                    ids,
+                    out,
+                );
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(s, 0, structs, layouts, ids, &mut out);
+    out
+}
 fn destroy_place(
     b: &mut FunctionBuilder<'_>,
     module: &mut ObjectModule,
-    destructor: FuncId,
+    sequence: &[(FuncId, std::ops::Range<usize>)],
     fields: impl FnOnce(&mut FunctionBuilder<'_>) -> Vec<Option<cl::Value>>,
     flag: Option<cranelift_frontend::Variable>,
 ) {
@@ -311,9 +399,12 @@ fn destroy_place(
         b.switch_to_block(destroy);
         next
     });
-    let args: Vec<_> = fields(b).into_iter().flatten().collect();
-    let callee = module.declare_func_in_func(destructor, b.func);
-    b.ins().call(callee, &args);
+    let fields = fields(b);
+    for (destructor, range) in sequence {
+        let args: Vec<_> = fields[range.clone()].iter().flatten().copied().collect();
+        let callee = module.declare_func_in_func(*destructor, b.func);
+        b.ins().call(callee, &args);
+    }
     if let Some(next) = continuation {
         b.ins().jump(next, &[]);
         b.switch_to_block(next);
@@ -376,6 +467,9 @@ fn lower_function(
     let struct_layouts = (0..structs.len())
         .map(|s| layout(Type::Struct(s), structs))
         .collect::<Result<Vec<_>, _>>()?;
+    let destruction_sequences: Vec<_> = (0..structs.len())
+        .map(|s| destruction_sequence(s, structs, &struct_layouts, ids))
+        .collect();
     let mut slots = vec![None; f.places.len()];
     for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
         if let ir::InstructionKind::Borrow { place, .. } = instruction.kind
@@ -384,7 +478,7 @@ fn lower_function(
             let layout = &layouts[place.0];
             slots[place.0] = Some(b.create_sized_stack_slot(cl::StackSlotData::new(
                 cl::StackSlotKind::ExplicitSlot,
-                layout.size,
+                layout.size.max(1),
                 layout.align_shift,
             )));
         }
@@ -440,12 +534,12 @@ fn lower_function(
             };
             if let Some((p, conditional)) = destruction
                 && let Type::Struct(s) = f.places[p.0].ty
-                && let Some(destructor) = structs[s].destructor
+                && crate::aggregate::needs_drop(Type::Struct(s), structs)
             {
                 destroy_place(
                     &mut b,
                     module,
-                    ids[destructor],
+                    &destruction_sequences[s],
                     |b| {
                         read_fields(
                             b,
@@ -519,9 +613,15 @@ fn lower_function(
                         &aggregate_variables[p.0],
                         &components(ty, structs),
                     ),
-                    ir::InstructionKind::Construct { fields, .. } => {
-                        fields.iter().map(|v| values[v].1).collect()
-                    }
+                    ir::InstructionKind::Construct { fields, .. } => fields
+                        .iter()
+                        .flat_map(|v| {
+                            aggregates
+                                .get(v)
+                                .cloned()
+                                .unwrap_or_else(|| vec![values[v].1])
+                        })
+                        .collect(),
                     ir::InstructionKind::Call {
                         function,
                         arguments,
@@ -613,7 +713,8 @@ fn lower_function(
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
                 ir::InstructionKind::Borrow { place, field, .. } => {
-                    let offset = field.map_or(0, |field| layouts[place.0].offsets[field]);
+                    let offset =
+                        projection(f.places[place.0].ty, *field, structs, &struct_layouts).0;
                     Some(
                         b.ins()
                             .stack_addr(types::I64, slots[place.0].unwrap(), offset),
@@ -621,26 +722,24 @@ fn lower_function(
                 }
                 ir::InstructionKind::Reborrow { parent, field, .. } => {
                     let pointer = b.use_var(variables[parent.0].unwrap());
-                    let offset = if let Some(field) = field {
-                        let Some(Type::Struct(s)) = f.places[parent.0].ty.referent() else {
-                            unreachable!()
-                        };
-                        struct_layouts[s].offsets[*field]
-                    } else {
-                        0
-                    };
+                    let offset = projection(
+                        f.places[parent.0].ty.referent().unwrap(),
+                        *field,
+                        structs,
+                        &struct_layouts,
+                    )
+                    .0;
                     Some(b.ins().iadd_imm_s(pointer, i64::from(offset)))
                 }
                 ir::InstructionKind::ReadRef { reference, field } => {
                     let pointer = b.use_var(variables[reference.0].unwrap());
-                    let offset = if let Some(field) = field {
-                        let Some(Type::Struct(s)) = f.places[reference.0].ty.referent() else {
-                            unreachable!()
-                        };
-                        struct_layouts[s].offsets[*field]
-                    } else {
-                        0
-                    };
+                    let offset = projection(
+                        f.places[reference.0].ty.referent().unwrap(),
+                        *field,
+                        structs,
+                        &struct_layouts,
+                    )
+                    .0;
                     machine_type(ty.unwrap())
                         .map(|ty| b.ins().load(ty, cl::MemFlagsData::new(), pointer, offset))
                 }
@@ -650,14 +749,13 @@ fn lower_function(
                     value,
                 } => {
                     let pointer = b.use_var(variables[reference.0].unwrap());
-                    let offset = if let Some(field) = field {
-                        let Some(Type::Struct(s)) = f.places[reference.0].ty.referent() else {
-                            unreachable!()
-                        };
-                        struct_layouts[s].offsets[*field]
-                    } else {
-                        0
-                    };
+                    let offset = projection(
+                        f.places[reference.0].ty.referent().unwrap(),
+                        *field,
+                        structs,
+                        &struct_layouts,
+                    )
+                    .0;
                     if let Some(value) = get(*value)?.1 {
                         b.ins()
                             .store(cl::MemFlagsData::new(), value, pointer, offset);
@@ -678,10 +776,21 @@ fn lower_function(
                                 types::I64,
                                 value,
                                 slot,
-                                layouts[owner.0].offsets[*field],
+                                projection(f.places[owner.0].ty, *field, structs, &struct_layouts)
+                                    .0,
                             );
                         } else {
-                            b.def_var(aggregate_variables[owner.0][*field].unwrap(), value);
+                            b.def_var(
+                                aggregate_variables[owner.0][projection(
+                                    f.places[owner.0].ty,
+                                    *field,
+                                    structs,
+                                    &struct_layouts,
+                                )
+                                .1]
+                                    .unwrap(),
+                                value,
+                            );
                         }
                     }
                     None
@@ -751,14 +860,16 @@ fn lower_function(
                     })
                 }
                 ir::InstructionKind::Construct { .. } => unreachable!("aggregate handled above"),
-                ir::InstructionKind::Field { owner, field } => aggregate_variables[owner.0][*field]
+                ir::InstructionKind::Field { owner, field } => aggregate_variables[owner.0]
+                    [projection(f.places[owner.0].ty, *field, structs, &struct_layouts).1]
                     .map(|v| {
                         if let Some(slot) = slots[owner.0] {
                             b.ins().stack_load(
                                 types::I64,
                                 machine_type(ty.unwrap()).unwrap(),
                                 slot,
-                                layouts[owner.0].offsets[*field],
+                                projection(f.places[owner.0].ty, *field, structs, &struct_layouts)
+                                    .0,
                             )
                         } else {
                             b.use_var(v)

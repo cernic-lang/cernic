@@ -40,7 +40,7 @@ fn borrow(v: usize, p: usize, mutable: bool) -> Instruction {
         v,
         r(mutable),
         InstructionKind::Borrow {
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             place: PlaceId(p),
             mutable,
         },
@@ -52,7 +52,7 @@ fn read(v: usize, p: usize) -> Instruction {
         Type::I32,
         InstructionKind::ReadRef {
             reference: PlaceId(p),
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
         },
     )
 }
@@ -110,6 +110,94 @@ fn rejects(p: &Program, reason: &str) {
     assert!(ValidatedProgram::new(p.clone()).is_err());
 }
 
+// Embed a hand-built fixture's nominal root in one more aggregate. Preserve
+// whole capabilities and prepend the containment edge only to relative paths
+// whose base is that root. No parser, checker, or lowering is involved.
+fn nested_fixture(mut p: Program) -> Program {
+    use cernic::aggregate::ProjectionPath as Path;
+    let child = p.structs.len();
+    let mut payload = p.structs[0].clone();
+    payload.name = format!("Payload{child}");
+    assert!(payload.destructor.is_none());
+    p.structs.push(payload);
+    p.structs[0].fields = vec![("nested".into(), Type::Struct(child))];
+    let extend = |path: &mut Path| {
+        if !path.is_empty() {
+            *path = Path::single(0).append(*path).unwrap();
+        }
+    };
+    for f in &mut p.functions {
+        if let Some(contract) = &mut f.borrowed_return
+            && f.parameters[contract.origin_parameter].referent() == Some(Type::Struct(0))
+        {
+            extend(&mut contract.field);
+        }
+        let mut next = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| i.result.map(|v| v.id.0))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for b in &mut f.blocks {
+            let mut instructions = Vec::new();
+            for mut i in std::mem::take(&mut b.instructions) {
+                let target = match &mut i.kind {
+                    InstructionKind::Borrow { place, field, .. }
+                    | InstructionKind::ProtectField { place, field } => Some((*place, field)),
+                    InstructionKind::Field { owner, field }
+                    | InstructionKind::WriteField { owner, field, .. } => Some((*owner, field)),
+                    InstructionKind::Reborrow { parent, field, .. } => Some((*parent, field)),
+                    InstructionKind::ReadRef { reference, field }
+                    | InstructionKind::WriteRef {
+                        reference, field, ..
+                    }
+                    | InstructionKind::ProtectRefField { reference, field } => {
+                        Some((*reference, field))
+                    }
+                    _ => None,
+                };
+                if let Some((place, path)) = target {
+                    let ty = f.places[place.0].ty;
+                    if ty.referent().unwrap_or(ty) == Type::Struct(0) {
+                        extend(path);
+                    }
+                }
+                if let InstructionKind::Construct { nominal: 0, fields } = &mut i.kind {
+                    let mut inner = value(
+                        next,
+                        Type::Struct(child),
+                        InstructionKind::Construct {
+                            nominal: child,
+                            fields: std::mem::take(fields),
+                        },
+                    );
+                    inner.scope = i.scope;
+                    instructions.push(inner);
+                    *fields = vec![ValueId(next)];
+                    next += 1;
+                }
+                instructions.push(i);
+            }
+            b.instructions = instructions;
+        }
+    }
+    p
+}
+fn deep_accepts(p: &Program) {
+    validate(p).unwrap();
+    let nested = nested_fixture(p.clone());
+    validate(&nested).unwrap();
+    validate(&nested_fixture(nested)).unwrap();
+}
+fn deep_rejects(p: &Program, reason: &str) {
+    rejects(p, reason);
+    let nested = nested_fixture(p.clone());
+    rejects(&nested, reason);
+    rejects(&nested_fixture(nested), reason);
+}
+
 #[test]
 fn fabricated_origins_capabilities_and_reference_transfers() {
     for mutable in [false, true] {
@@ -154,7 +242,7 @@ fn fabricated_origins_capabilities_and_reference_transfers() {
         4,
         op(InstructionKind::WriteRef {
             reference: PlaceId(1),
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             value: ValueId(0),
         }),
     );
@@ -167,7 +255,7 @@ fn fabricated_origins_capabilities_and_reference_transfers() {
                 3,
                 r(true),
                 InstructionKind::Reborrow {
-                    field: None,
+                    field: cernic::aggregate::ProjectionPath::EMPTY,
                     parent: PlaceId(1),
                     mutable: true,
                 },
@@ -204,7 +292,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
             .unwrap()
             .kind = InstructionKind::ReadRef {
             reference: PlaceId(2),
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
         };
         rejects(&p, "conflicting access");
     }
@@ -226,7 +314,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
                     3,
                     r(true),
                     InstructionKind::Reborrow {
-                        field: None,
+                        field: cernic::aggregate::ProjectionPath::EMPTY,
                         parent: PlaceId(1),
                         mutable: true,
                     },
@@ -241,7 +329,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
             .unwrap()
             .kind = InstructionKind::ReadRef {
             reference: PlaceId(2),
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
         };
         rejects(&p, "conflicting access");
     }
@@ -255,7 +343,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
                 3,
                 r(false),
                 InstructionKind::Reborrow {
-                    field: None,
+                    field: cernic::aggregate::ProjectionPath::EMPTY,
                     parent: PlaceId(1),
                     mutable: false,
                 },
@@ -270,7 +358,7 @@ fn reference_origins_survive_internal_places_and_ancestor_delegation() {
         .unwrap()
         .kind = InstructionKind::ReadRef {
         reference: PlaceId(2),
-        field: None,
+        field: cernic::aggregate::ProjectionPath::EMPTY,
     };
     rejects(&p, "conflicting access");
 }
@@ -284,7 +372,7 @@ fn borrowed_write_protection_is_definite_balanced_and_distinct() {
             op(InstructionKind::ProtectRef(PlaceId(1))),
             op(InstructionKind::WriteRef {
                 reference: PlaceId(1),
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 value: ValueId(0),
             }),
         ],
@@ -344,7 +432,7 @@ fn borrowed_write_protection_is_definite_balanced_and_distinct() {
                 constant(3),
                 op(InstructionKind::WriteRef {
                     reference: PlaceId(1),
-                    field: None,
+                    field: cernic::aggregate::ProjectionPath::EMPTY,
                     value: ValueId(3),
                 }),
             ],
@@ -485,7 +573,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
             2,
             f.places[1].ty,
             InstructionKind::Borrow {
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 place: PlaceId(0),
                 mutable: false,
             },
@@ -502,7 +590,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
         Type::I32,
         InstructionKind::ReadRef {
             reference: PlaceId(1),
-            field: Some(0),
+            field: cernic::aggregate::ProjectionPath::single(0),
         },
     ));
     f.blocks = vec![block(instructions, TerminatorKind::Return(None))];
@@ -537,7 +625,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
     parameter.mutable = false;
     f.places.push(parameter);
     f.borrowed_return = Some(cernic::semantic::BorrowedReturnContract {
-        field: None,
+        field: cernic::aggregate::ProjectionPath::EMPTY,
         origin_parameter: 0,
     });
     f.blocks[0].instructions.pop();
@@ -598,7 +686,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                     3,
                     r(true),
                     InstructionKind::Reborrow {
-                        field: None,
+                        field: cernic::aggregate::ProjectionPath::EMPTY,
                         parent: PlaceId(2),
                         mutable: true,
                     },
@@ -616,7 +704,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                         4,
                         r(true),
                         InstructionKind::Reborrow {
-                            field: None,
+                            field: cernic::aggregate::ProjectionPath::EMPTY,
                             parent: PlaceId(2),
                             mutable: true,
                         },
@@ -632,7 +720,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                     5,
                     r(true),
                     InstructionKind::Reborrow {
-                        field: None,
+                        field: cernic::aggregate::ProjectionPath::EMPTY,
                         parent: PlaceId(3),
                         mutable: true,
                     },
@@ -642,7 +730,7 @@ fn joined_reborrow(distinct: bool, conflicting: bool) -> Program {
                     6,
                     r(false),
                     InstructionKind::Reborrow {
-                        field: None,
+                        field: cernic::aggregate::ProjectionPath::EMPTY,
                         parent: PlaceId(4),
                         mutable: false,
                     },
@@ -697,7 +785,7 @@ fn repeated_loan(reborrow: bool, mutable: bool, overlap: bool) -> Program {
             4,
             r(mutable),
             InstructionKind::Reborrow {
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 parent: PlaceId(2),
                 mutable,
             },
@@ -785,7 +873,7 @@ fn potential_access_identity_union_cannot_hide_parent_transfer() {
             3,
             r(true),
             InstructionKind::Reborrow {
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 parent: PlaceId(1),
                 mutable: true,
             },
@@ -839,7 +927,7 @@ fn potential_access_identity_union_cannot_hide_parent_transfer() {
                     *value = ValueId(20)
                 }
                 InstructionKind::Borrow { place, field, .. } => {
-                    *field = Some(usize::from(place.0 == 4))
+                    *field = cernic::aggregate::ProjectionPath::single(usize::from(place.0 == 4))
                 }
                 _ => {}
             }
@@ -869,9 +957,9 @@ fn potential_access_identity_union_cannot_hide_parent_transfer() {
         ),
     );
     f.blocks[0].instructions[6] = store(4, 21);
-    rejects(&projected, "parent reference");
+    deep_rejects(&projected, "parent reference");
     projected.functions[0].blocks[3].instructions[1] = constant(9);
-    validate(&projected).unwrap();
+    deep_accepts(&projected);
     p.functions.push(returned_function(true, false));
     for (bid, input, result) in [(1, 5, 15), (2, 6, 16)] {
         let instructions = &mut p.functions[0].blocks[bid].instructions;
@@ -891,7 +979,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
         parameters: vec![r(mutable)],
         result,
         borrowed_return: Some(cernic::semantic::BorrowedReturnContract {
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             origin_parameter: 0,
         }),
         places: vec![parameter],
@@ -910,7 +998,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
                     result,
                     if attenuate {
                         InstructionKind::Reborrow {
-                            field: None,
+                            field: cernic::aggregate::ProjectionPath::EMPTY,
                             parent: PlaceId(0),
                             mutable: false,
                         }
@@ -1088,7 +1176,7 @@ fn nested_outgoing(mutable: bool) -> Program {
             1,
             r(true),
             InstructionKind::Reborrow {
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 parent: PlaceId(0),
                 mutable: true,
             },
@@ -1098,7 +1186,7 @@ fn nested_outgoing(mutable: bool) -> Program {
             2,
             r(mutable),
             InstructionKind::Reborrow {
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 parent: PlaceId(1),
                 mutable,
             },
@@ -1132,7 +1220,7 @@ fn raw_outgoing_transfer_only_relaxes_descriptor_exit_for_return_operand() {
         2,
         r(false),
         InstructionKind::Reborrow {
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             parent: PlaceId(1),
             mutable: false,
         },
@@ -1315,7 +1403,7 @@ fn outgoing_exit_keeps_later_operations_constrained() {
                 .unwrap()
                 .ty = r(false);
             access.functions[0].blocks[0].instructions[3].kind = InstructionKind::Reborrow {
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 parent: PlaceId(0),
                 mutable: false,
             };
@@ -1327,7 +1415,7 @@ fn outgoing_exit_keeps_later_operations_constrained() {
             op(InstructionKind::ProtectRef(PlaceId(0))),
             op(InstructionKind::WriteRef {
                 reference: PlaceId(0),
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 value: ValueId(4),
             }),
         ]);
@@ -1362,7 +1450,7 @@ fn post_exit_reference_uses_preserve_outgoing_liveness_and_consumption() {
         op(InstructionKind::ProtectRef(PlaceId(0))),
         op(InstructionKind::WriteRef {
             reference: PlaceId(0),
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             value: ValueId(5),
         }),
     ]);
@@ -1380,7 +1468,7 @@ fn post_exit_reference_uses_preserve_outgoing_liveness_and_consumption() {
         3,
         r(false),
         InstructionKind::Reborrow {
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             parent: PlaceId(1),
             mutable: false,
         },
@@ -1475,7 +1563,7 @@ fn field_borrow(v: usize, p: usize, field: usize, mutable: bool) -> Instruction 
         r(mutable),
         InstructionKind::Borrow {
             place: PlaceId(p),
-            field: Some(field),
+            field: cernic::aggregate::ProjectionPath::single(field),
             mutable,
         },
     )
@@ -1575,7 +1663,10 @@ fn raw_field_types_overlap_and_whole_owner_invalidation() {
                 ty,
                 InstructionKind::Reborrow {
                     parent: PlaceId(1),
-                    field,
+                    field: field.map_or(
+                        cernic::aggregate::ProjectionPath::EMPTY,
+                        cernic::aggregate::ProjectionPath::single,
+                    ),
                     mutable: true,
                 },
             ),
@@ -1596,14 +1687,14 @@ fn projected_function(mutable: bool, output_mutable: bool) -> Function {
     f.parameters[0] = sr(mutable);
     f.places[0].ty = sr(mutable);
     f.result = r(output_mutable);
-    f.borrowed_return.as_mut().unwrap().field = Some(0);
+    f.borrowed_return.as_mut().unwrap().field = cernic::aggregate::ProjectionPath::single(0);
     f.blocks[0].instructions[0].result.as_mut().unwrap().ty = sr(mutable);
     f.blocks[0].instructions[2] = value(
         1,
         r(output_mutable),
         InstructionKind::Reborrow {
             parent: PlaceId(0),
-            field: Some(0),
+            field: cernic::aggregate::ProjectionPath::single(0),
             mutable: output_mutable,
         },
     );
@@ -1616,41 +1707,43 @@ fn raw_projected_signature_and_actual_return_region() {
             structs: vec![point_type()],
             functions: vec![projected_function(input, output)],
         };
-        validate(&p).unwrap();
+        deep_accepts(&p);
         let mut bad = p.clone();
-        bad.functions[0].borrowed_return.as_mut().unwrap().field = Some(1);
-        rejects(&bad, "declared origin");
+        bad.functions[0].borrowed_return.as_mut().unwrap().field =
+            cernic::aggregate::ProjectionPath::single(1);
+        deep_rejects(&bad, "declared origin");
         let mut bad = p.clone();
-        bad.functions[0].borrowed_return.as_mut().unwrap().field = Some(usize::MAX);
-        rejects(&bad, "field");
+        bad.functions[0].borrowed_return.as_mut().unwrap().field =
+            cernic::aggregate::ProjectionPath::single(usize::MAX);
+        deep_rejects(&bad, "field");
         let mut bad = p.clone();
         bad.functions[0].result = Type::I64.reference(output).unwrap();
-        rejects(&bad, "referent must match");
+        deep_rejects(&bad, "referent must match");
         let mut bad = p.clone();
         bad.functions[0].parameters[0] = Type::Struct(0);
-        rejects(&bad, "reference parameter");
+        deep_rejects(&bad, "reference parameter");
         let mut bad = p.clone();
         bad.functions[0].parameters[0] = r(input);
-        rejects(&bad, "struct");
+        deep_rejects(&bad, "struct");
         let mut bad = p.clone();
         bad.functions[0].borrowed_return = None;
-        rejects(&bad, "contract");
+        deep_rejects(&bad, "contract");
     }
     let mut p = Program {
         structs: vec![point_type()],
         functions: vec![projected_function(false, false)],
     };
     p.functions[0].result = r(true);
-    rejects(&p, "exclusive access");
+    deep_rejects(&p, "exclusive access");
     let mut p = field_program();
     p.functions[0].parameters.push(sr(false));
     p.functions[0].result = r(true);
     p.functions[0].borrowed_return = Some(cernic::semantic::BorrowedReturnContract {
         origin_parameter: 0,
-        field: Some(0),
+        field: cernic::aggregate::ProjectionPath::single(0),
     });
     // Shared input cannot contract an exclusive result even before body validation.
-    rejects(&p, "exclusive access");
+    deep_rejects(&p, "exclusive access");
     // With a valid signature, a local field must fail actual return provenance.
     let f = &mut p.functions[0];
     f.parameters[0] = sr(true);
@@ -1669,17 +1762,17 @@ fn raw_projected_signature_and_actual_return_region() {
         .instructions
         .push(value(21, r(true), InstructionKind::Move(PlaceId(1))));
     f.blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Return(Some(ValueId(21)));
-    rejects(&p, "declared origin");
+    deep_rejects(&p, "declared origin");
     p.functions[0].blocks[0]
         .instructions
         .last_mut()
         .unwrap()
         .kind = InstructionKind::Reborrow {
         parent: PlaceId(3),
-        field: Some(0),
+        field: cernic::aggregate::ProjectionPath::single(0),
         mutable: true,
     };
-    validate(&p).unwrap();
+    deep_accepts(&p);
 }
 #[test]
 fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
@@ -1693,7 +1786,7 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             sr(true),
             InstructionKind::Borrow {
                 place: PlaceId(0),
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 mutable: true,
             },
         ),
@@ -1703,7 +1796,7 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             r(true),
             InstructionKind::Reborrow {
                 parent: PlaceId(3),
-                field: Some(0),
+                field: cernic::aggregate::ProjectionPath::single(0),
                 mutable: true,
             },
         ),
@@ -1713,7 +1806,7 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             r(true),
             InstructionKind::Reborrow {
                 parent: PlaceId(3),
-                field: Some(1),
+                field: cernic::aggregate::ProjectionPath::single(1),
                 mutable: true,
             },
         ),
@@ -1722,7 +1815,7 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
         read(4, 2),
     ]);
     f.blocks[0].instructions = instructions;
-    validate(&p).unwrap();
+    deep_accepts(&p);
     let mut bad = p.clone();
     bad.functions[0].blocks[0].instructions.insert(
         9,
@@ -1731,11 +1824,11 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             Type::I32,
             InstructionKind::Field {
                 owner: PlaceId(0),
-                field: 1,
+                field: cernic::aggregate::ProjectionPath::single(1),
             },
         ),
     );
-    rejects(&bad, "conflicting access");
+    deep_rejects(&bad, "conflicting access");
     let mut bad = p.clone();
     bad.functions[0].places.push(place(sr(true)));
     bad.functions[0].blocks[0].instructions.splice(
@@ -1745,7 +1838,7 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             store(4, 12),
         ],
     );
-    rejects(&bad, "parent reference");
+    deep_rejects(&bad, "parent reference");
     let mut bad = p.clone();
     bad.functions[0].places[3].ty = sr(false);
     bad.functions[0].blocks[0].instructions[3] = value(
@@ -1753,11 +1846,11 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
         sr(false),
         InstructionKind::Borrow {
             place: PlaceId(0),
-            field: None,
+            field: cernic::aggregate::ProjectionPath::EMPTY,
             mutable: false,
         },
     );
-    rejects(&bad, "exclusive");
+    deep_rejects(&bad, "exclusive");
     // A projected call result retains the whole exclusive actual argument.
     let mut p = field_program();
     p.functions.push(projected_function(true, true));
@@ -1769,7 +1862,7 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             sr(true),
             InstructionKind::Borrow {
                 place: PlaceId(0),
-                field: None,
+                field: cernic::aggregate::ProjectionPath::EMPTY,
                 mutable: true,
             },
         ),
@@ -1780,15 +1873,15 @@ fn raw_projected_descendants_preserve_ancestors_and_descriptor_stability() {
             Type::I32,
             InstructionKind::Field {
                 owner: PlaceId(0),
-                field: 1,
+                field: cernic::aggregate::ProjectionPath::single(1),
             },
         ),
         read(3, 1),
     ]);
     f.blocks[0] = block(instructions, TerminatorKind::Return(Some(ValueId(3))));
-    rejects(&p, "conflicting access");
+    deep_rejects(&p, "conflicting access");
     p.functions[0].blocks[0].instructions.swap(6, 7);
-    validate(&p).unwrap();
+    deep_accepts(&p);
 }
 #[test]
 fn raw_projected_protection_requires_exact_identity_at_joins() {
@@ -1804,7 +1897,7 @@ fn raw_projected_protection_requires_exact_identity_at_joins() {
                     sr(true),
                     InstructionKind::Borrow {
                         place: PlaceId(0),
-                        field: None,
+                        field: cernic::aggregate::ProjectionPath::EMPTY,
                         mutable: true,
                     },
                 ),
@@ -1815,6 +1908,7 @@ fn raw_projected_protection_requires_exact_identity_at_joins() {
             0
         };
         let protect = |field| {
+            let field = cernic::aggregate::ProjectionPath::single(field);
             if borrowed {
                 op(InstructionKind::ProtectRefField {
                     reference: PlaceId(target),
@@ -1831,13 +1925,13 @@ fn raw_projected_protection_requires_exact_identity_at_joins() {
             if borrowed {
                 op(InstructionKind::WriteRef {
                     reference: PlaceId(target),
-                    field: Some(field),
+                    field: cernic::aggregate::ProjectionPath::single(field),
                     value: ValueId(20),
                 })
             } else {
                 op(InstructionKind::WriteField {
                     owner: PlaceId(target),
-                    field,
+                    field: cernic::aggregate::ProjectionPath::single(field),
                     value: ValueId(20),
                 })
             }
@@ -1863,16 +1957,16 @@ fn raw_projected_protection_requires_exact_identity_at_joins() {
                 TerminatorKind::Return(Some(ValueId(20))),
             ),
         ];
-        validate(&p).unwrap();
+        deep_accepts(&p);
         let mut bad = p.clone();
         bad.functions[0].blocks[2].instructions[0] = protect(1);
-        rejects(&bad, "matching protected region");
+        deep_rejects(&bad, "matching protected region");
         let mut bad = p.clone();
         bad.functions[0].blocks[3].instructions[1] = write(1);
-        rejects(&bad, "matching protected region");
+        deep_rejects(&bad, "matching protected region");
         let mut bad = p.clone();
         bad.functions[0].blocks[2].instructions.clear();
-        rejects(&bad, "definite destination protection");
+        deep_rejects(&bad, "definite destination protection");
         // Possible protected regions restrict every path, not just definite ones.
         let mut bad = p.clone();
         bad.functions[0].blocks[2].instructions.clear();
@@ -1883,7 +1977,7 @@ fn raw_projected_protection_requires_exact_identity_at_joins() {
                     r(true),
                     InstructionKind::Reborrow {
                         parent: PlaceId(target),
-                        field: Some(0),
+                        field: cernic::aggregate::ProjectionPath::single(0),
                         mutable: true,
                     },
                 )
@@ -1894,7 +1988,7 @@ fn raw_projected_protection_requires_exact_identity_at_joins() {
         ];
         bad.functions[0].blocks[3].terminator.as_mut().unwrap().kind =
             TerminatorKind::Jump(BlockId(3));
-        rejects(&bad, "protected destination");
+        deep_rejects(&bad, "protected destination");
     }
 }
 #[test]
@@ -1905,22 +1999,22 @@ fn raw_projected_outgoing_scope_exit_keeps_later_operations_constrained() {
         let f = &mut p.functions[0];
         f.parameters[0] = sr(true);
         f.places[0].ty = sr(true);
-        f.borrowed_return.as_mut().unwrap().field = Some(0);
+        f.borrowed_return.as_mut().unwrap().field = cernic::aggregate::ProjectionPath::single(0);
         f.blocks[0].instructions[0].result.as_mut().unwrap().ty = sr(true);
         if let InstructionKind::Reborrow { field, .. } = &mut f.blocks[0].instructions[3].kind {
-            *field = Some(0);
+            *field = cernic::aggregate::ProjectionPath::single(0);
         }
-        validate(&p).unwrap();
+        deep_accepts(&p);
         let mut valid = p.clone();
         valid.functions[0].blocks[0].instructions.push(value(
             3,
             Type::I32,
             InstructionKind::ReadRef {
                 reference: PlaceId(0),
-                field: Some(1),
+                field: cernic::aggregate::ProjectionPath::single(1),
             },
         ));
-        validate(&valid).unwrap();
+        deep_accepts(&valid);
         let mut bad = valid.clone();
         if let InstructionKind::ReadRef { field, .. } = &mut bad.functions[0].blocks[0]
             .instructions
@@ -1928,9 +2022,9 @@ fn raw_projected_outgoing_scope_exit_keeps_later_operations_constrained() {
             .unwrap()
             .kind
         {
-            *field = Some(0);
+            *field = cernic::aggregate::ProjectionPath::single(0);
         }
-        rejects(&bad, "conflicting access");
+        deep_rejects(&bad, "conflicting access");
         let mut bad = p.clone();
         for kind in [
             InstructionKind::EnterScope(1),
@@ -1940,14 +2034,14 @@ fn raw_projected_outgoing_scope_exit_keeps_later_operations_constrained() {
             i.scope = 1;
             bad.functions[0].blocks[0].instructions.push(i);
         }
-        rejects(&bad, "parent reference");
+        deep_rejects(&bad, "parent reference");
         let mut bad = p.clone();
         bad.functions[0].places.push(place(sr(true)));
         bad.functions[0].blocks[0].instructions.extend([
             value(3, sr(true), InstructionKind::Move(PlaceId(0))),
             store(2, 3),
         ]);
-        rejects(&bad, "parent reference");
+        deep_rejects(&bad, "parent reference");
         if !mutable {
             let mut bad = p.clone();
             bad.functions[0].places.push(place(r(false)));
@@ -1955,11 +2049,11 @@ fn raw_projected_outgoing_scope_exit_keeps_later_operations_constrained() {
             saved.scope = 1;
             bad.functions[0].blocks[0].instructions.insert(6, saved);
             bad.functions[0].blocks[0].instructions.push(read(3, 2));
-            rejects(&bad, "parent reference");
+            deep_rejects(&bad, "parent reference");
             let mut last = bad.functions[0].blocks[0].instructions.pop().unwrap();
             last.scope = 1;
             bad.functions[0].blocks[0].instructions.insert(7, last);
-            validate(&bad).unwrap();
+            deep_accepts(&bad);
         }
     }
 }
@@ -1993,9 +2087,9 @@ fn raw_repeated_projected_calls_and_branch_dependent_parents() {
             instructions.insert(index + 1, call(21, r(mutable), 4));
             instructions[index + 2] = store(4, 21);
             if mutable && overlap {
-                rejects(&p, "conflicting access");
+                deep_rejects(&p, "conflicting access");
             } else {
-                validate(&p).unwrap();
+                deep_accepts(&p);
             }
         }
     }
@@ -2020,13 +2114,13 @@ fn raw_repeated_projected_calls_and_branch_dependent_parents() {
         );
         for (b, field_index) in [(1, 0), (2, 1)] {
             if let InstructionKind::Reborrow { field, .. } = &mut f.blocks[b].instructions[0].kind {
-                *field = Some(field_index);
+                *field = cernic::aggregate::ProjectionPath::single(field_index);
             }
         }
         if conflicting {
-            rejects(&p, "conflicting access");
+            deep_rejects(&p, "conflicting access");
         } else {
-            validate(&p).unwrap();
+            deep_accepts(&p);
         }
     }
 }
@@ -2051,11 +2145,11 @@ fn projected_scope_instances_and_entry_capabilities_do_not_revive() {
         block(vec![], TerminatorKind::Jump(BlockId(1))),
         block(body, TerminatorKind::Jump(BlockId(1))),
     ];
-    rejects(&p, "conflicting access");
+    deep_rejects(&p, "conflicting access");
     let mut last = p.functions[0].blocks[1].instructions.pop().unwrap();
     last.scope = 1;
     p.functions[0].blocks[1].instructions.insert(6, last);
-    validate(&p).unwrap();
+    deep_accepts(&p);
     let mut p = Program {
         structs: vec![point_type()],
         functions: vec![projected_function(true, true)],
@@ -2063,5 +2157,469 @@ fn projected_scope_instances_and_entry_capabilities_do_not_revive() {
     p.functions[0].blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Jump(BlockId(0));
     p.functions[0].places.push(place(r(true)));
     p.functions[0].blocks[0].instructions.push(store(1, 1));
-    rejects(&p, "entry block");
+    deep_rejects(&p, "entry block");
+}
+
+// A containing owner has no custom destructor; its children do. Everything
+// here is built directly so source cleanup elaboration cannot mask omissions.
+fn recursive_owner() -> Program {
+    let resource = Type::Struct(0);
+    let outer = Type::Struct(1);
+    let mut receiver = place(resource);
+    receiver.kind = PlaceKind::Receiver;
+    receiver.mutable = false;
+    Program {
+        structs: vec![
+            cernic::semantic::StructType {
+                name: "Resource".into(),
+                fields: vec![("id".into(), Type::I32)],
+                destructor: Some(1),
+            },
+            cernic::semantic::StructType {
+                name: "Outer".into(),
+                fields: vec![("left".into(), resource), ("right".into(), resource)],
+                destructor: None,
+            },
+        ],
+        functions: vec![
+            Function {
+                name: "owner".into(),
+                parameters: vec![],
+                result: Type::Unit,
+                borrowed_return: None,
+                places: vec![place(outer)],
+                scopes: vec![Scope {
+                    parent: None,
+                    span: S,
+                }],
+                entry: BlockId(0),
+                span: S,
+                blocks: vec![block(
+                    vec![
+                        constant(0),
+                        value(
+                            1,
+                            resource,
+                            InstructionKind::Construct {
+                                nominal: 0,
+                                fields: vec![ValueId(0)],
+                            },
+                        ),
+                        value(
+                            2,
+                            resource,
+                            InstructionKind::Construct {
+                                nominal: 0,
+                                fields: vec![ValueId(0)],
+                            },
+                        ),
+                        value(
+                            3,
+                            outer,
+                            InstructionKind::Construct {
+                                nominal: 1,
+                                fields: vec![ValueId(1), ValueId(2)],
+                            },
+                        ),
+                        op(InstructionKind::Initialize {
+                            place: PlaceId(0),
+                            value: ValueId(3),
+                        }),
+                        op(InstructionKind::Cleanup(PlaceId(0))),
+                    ],
+                    TerminatorKind::Return(None),
+                )],
+            },
+            Function {
+                name: "drop_resource".into(),
+                parameters: vec![resource],
+                result: Type::Unit,
+                borrowed_return: None,
+                places: vec![receiver],
+                scopes: vec![Scope {
+                    parent: None,
+                    span: S,
+                }],
+                entry: BlockId(0),
+                span: S,
+                blocks: vec![block(
+                    vec![op(InstructionKind::Receiver(PlaceId(0)))],
+                    TerminatorKind::Return(None),
+                )],
+            },
+        ],
+    }
+}
+#[test]
+fn raw_nested_construct_consumes_each_owned_initializer_once() {
+    let p = recursive_owner();
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    if let InstructionKind::Construct { fields, .. } =
+        &mut bad.functions[0].blocks[0].instructions[3].kind
+    {
+        fields[0] = ValueId(0);
+    }
+    rejects(&bad, "field initializer type");
+    let mut bad = p.clone();
+    if let InstructionKind::Construct { fields, .. } =
+        &mut bad.functions[0].blocks[0].instructions[3].kind
+    {
+        fields.pop();
+    }
+    rejects(&bad, "incomplete aggregate");
+    let mut bad = p.clone();
+    if let InstructionKind::Construct { fields, .. } =
+        &mut bad.functions[0].blocks[0].instructions[3].kind
+    {
+        fields[1] = ValueId(1);
+    }
+    rejects(&bad, "consumed twice");
+    let mut bad = p.clone();
+    bad.functions[0].places.push(place(Type::Struct(0)));
+    bad.functions[0].blocks[0].instructions.insert(
+        4,
+        op(InstructionKind::Initialize {
+            place: PlaceId(1),
+            value: ValueId(1),
+        }),
+    );
+    rejects(&bad, "consumed twice");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.truncate(3);
+    rejects(&bad, "no transfer or destruction");
+    bad.functions[0].blocks[0]
+        .instructions
+        .push(op(InstructionKind::EndExpression));
+    rejects(&bad, "outstanding owned intermediate");
+    // Explicitly moved inner owners transfer into the containing construction.
+    let mut moved = p.clone();
+    moved.functions[0].places.push(place(Type::Struct(0)));
+    moved.functions[0].blocks[0].instructions.splice(
+        2..2,
+        [
+            op(InstructionKind::Initialize {
+                place: PlaceId(1),
+                value: ValueId(1),
+            }),
+            value(4, Type::Struct(0), InstructionKind::Move(PlaceId(1))),
+        ],
+    );
+    if let InstructionKind::Construct { fields, .. } =
+        &mut moved.functions[0].blocks[0].instructions[5].kind
+    {
+        fields[0] = ValueId(4);
+    }
+    validate(&moved).unwrap();
+    // Pending owned children can travel through internal places across edges.
+    let mut pending = p;
+    pending.functions[0]
+        .places
+        .extend([place(Type::Struct(0)), place(Type::Struct(0))]);
+    let f = &mut pending.functions[0];
+    f.blocks[0].instructions.truncate(3);
+    f.blocks[0].instructions.extend([
+        op(InstructionKind::Initialize {
+            place: PlaceId(1),
+            value: ValueId(1),
+        }),
+        op(InstructionKind::Initialize {
+            place: PlaceId(2),
+            value: ValueId(2),
+        }),
+    ]);
+    f.blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Jump(BlockId(1));
+    f.blocks.push(block(
+        vec![
+            value(4, Type::Struct(0), InstructionKind::Move(PlaceId(1))),
+            value(5, Type::Struct(0), InstructionKind::Move(PlaceId(2))),
+            value(
+                6,
+                Type::Struct(1),
+                InstructionKind::Construct {
+                    nominal: 1,
+                    fields: vec![ValueId(4), ValueId(5)],
+                },
+            ),
+            op(InstructionKind::Initialize {
+                place: PlaceId(0),
+                value: ValueId(6),
+            }),
+            op(InstructionKind::Cleanup(PlaceId(0))),
+        ],
+        TerminatorKind::Return(None),
+    ));
+    validate(&pending).unwrap();
+    pending.functions[0].blocks[0]
+        .instructions
+        .push(op(InstructionKind::EndExpression));
+    rejects(&pending, "outstanding temporary owner");
+}
+#[test]
+fn raw_recursive_cleanup_obligations_are_whole_owner_effects() {
+    let p = recursive_owner();
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[4] = store(0, 3);
+    rejects(&bad, "generic store");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.pop();
+    rejects(&bad, "outstanding destruction obligation");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[5] = op(InstructionKind::CleanupIf(PlaceId(0)));
+    rejects(&bad, "mixed active occupancy");
+    let mut valid = p.clone();
+    valid.functions[0].blocks[0].instructions[5] = op(InstructionKind::Destroy(PlaceId(0)));
+    valid.functions[0].blocks[0]
+        .instructions
+        .push(op(InstructionKind::EndExpression));
+    validate(&valid).unwrap();
+    let mut bad = p;
+    bad.functions[0].blocks[0]
+        .instructions
+        .insert(5, op(InstructionKind::EndExpression));
+    rejects(&bad, "outstanding temporary owner");
+
+    let mut replacement = recursive_owner();
+    let f = &mut replacement.functions[0];
+    f.places[0].kind = PlaceKind::Local;
+    f.places[0].name = Some("owner".into());
+    f.blocks[0]
+        .instructions
+        .insert(0, op(InstructionKind::Declare(PlaceId(0))));
+    f.blocks[0].instructions.splice(
+        6..6,
+        [
+            op(InstructionKind::Protect(PlaceId(0))),
+            value(
+                4,
+                Type::Struct(0),
+                InstructionKind::Construct {
+                    nominal: 0,
+                    fields: vec![ValueId(0)],
+                },
+            ),
+            value(
+                5,
+                Type::Struct(0),
+                InstructionKind::Construct {
+                    nominal: 0,
+                    fields: vec![ValueId(0)],
+                },
+            ),
+            value(
+                6,
+                Type::Struct(1),
+                InstructionKind::Construct {
+                    nominal: 1,
+                    fields: vec![ValueId(4), ValueId(5)],
+                },
+            ),
+            op(InstructionKind::Replace {
+                place: PlaceId(0),
+                value: ValueId(6),
+                conditional: false,
+            }),
+        ],
+    );
+    validate(&replacement).unwrap();
+    let mut bad = replacement.clone();
+    bad.functions[0].blocks[0].instructions[10].kind = InstructionKind::Replace {
+        place: PlaceId(0),
+        value: ValueId(6),
+        conditional: true,
+    };
+    rejects(&bad, "occupancy mode");
+    let mut bad = replacement;
+    bad.functions[0].blocks[0].instructions[10].kind = InstructionKind::Initialize {
+        place: PlaceId(0),
+        value: ValueId(6),
+    };
+    rejects(&bad, "overwrite a live owner");
+}
+#[test]
+fn raw_nested_graphs_and_expansion_limits_precede_body_analysis() {
+    let structure = |name: String, fields| cernic::semantic::StructType {
+        name,
+        fields,
+        destructor: None,
+    };
+    let mut p = Program {
+        functions: vec![],
+        structs: vec![structure(
+            "A".into(),
+            vec![("next".into(), Type::Struct(0))],
+        )],
+    };
+    rejects(&p, "recursive by-value");
+    p.structs.push(structure(
+        "B".into(),
+        vec![("next".into(), Type::Struct(0))],
+    ));
+    p.structs[0].fields[0].1 = Type::Struct(1);
+    rejects(&p, "recursive by-value");
+    p.structs[1].fields[0].1 = Type::Unit;
+    validate(&p).unwrap();
+    p.structs[1].fields[0].1 = Type::Struct(usize::MAX);
+    rejects(&p, "invalid nominal");
+    p.structs[1].fields[0].1 = Type::Unit.reference(false).unwrap();
+    rejects(&p, "reference fields");
+    p.structs.clear();
+    for n in 0..64 {
+        p.structs.push(structure(
+            format!("N{n}"),
+            vec![(
+                "next".into(),
+                if n == 0 {
+                    Type::Unit
+                } else {
+                    Type::Struct(n - 1)
+                },
+            )],
+        ));
+    }
+    validate(&p).unwrap();
+    p.structs.push(structure(
+        "TooDeep".into(),
+        vec![("next".into(), Type::Struct(63))],
+    ));
+    rejects(&p, "depth resource limit");
+    p.structs.truncate(1);
+    for n in 1..=10 {
+        p.structs.push(structure(
+            format!("Pair{n}"),
+            vec![
+                ("left".into(), Type::Struct(n - 1)),
+                ("right".into(), Type::Struct(n - 1)),
+            ],
+        ));
+    }
+    validate(&p).unwrap(); // 1024 unit leaves still have semantic cost.
+    p.structs.push(structure(
+        "TooWide".into(),
+        vec![
+            ("left".into(), Type::Struct(10)),
+            ("right".into(), Type::Struct(10)),
+        ],
+    ));
+    rejects(&p, "component resource limit");
+    p.structs.truncate(1);
+    // A long shared tail can exceed semantic subobject cost while its leaf
+    // component count is small; count every contained instance independently.
+    for n in 1..63 {
+        p.structs.push(structure(
+            format!("Tail{n}"),
+            vec![("next".into(), Type::Struct(n - 1))],
+        ));
+    }
+    p.structs.push(structure(
+        "ManyTails".into(),
+        (0..65)
+            .map(|n| (format!("f{n}"), Type::Struct(62)))
+            .collect(),
+    ));
+    rejects(&p, "subobject resource limit");
+    let mut p = recursive_owner();
+    p.functions[0].parameters = vec![Type::Unit; 1024];
+    rejects(&p, "function component resource limit");
+    assert!(cernic::aggregate::ProjectionPath::try_from(&[0; 65][..]).is_err());
+    assert!(
+        cernic::aggregate::ProjectionPath::try_from(&[0; 64][..])
+            .unwrap()
+            .append(cernic::aggregate::ProjectionPath::single(0))
+            .is_err()
+    );
+}
+#[test]
+fn raw_intermediate_aggregate_reborrows_compose_relative_paths() {
+    use cernic::aggregate::ProjectionPath as Path;
+    let mut p = nested_fixture(field_program());
+    let inner_ref = Type::Struct(1).reference(true).unwrap();
+    let f = &mut p.functions[0];
+    f.places.push(place(inner_ref));
+    for i in &mut f.blocks[0].instructions {
+        if let InstructionKind::Borrow { field, mutable, .. } = i.kind {
+            i.kind = InstructionKind::Reborrow {
+                parent: PlaceId(3),
+                field: Path::single(field.as_slice()[1]),
+                mutable,
+            };
+        }
+    }
+    f.blocks[0].instructions.splice(
+        4..4,
+        [
+            value(
+                30,
+                inner_ref,
+                InstructionKind::Borrow {
+                    place: PlaceId(0),
+                    field: Path::single(0),
+                    mutable: true,
+                },
+            ),
+            store(3, 30),
+        ],
+    );
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0]
+        .instructions
+        .insert(10, op(InstructionKind::Destroy(PlaceId(0))));
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[6].kind = InstructionKind::Reborrow {
+        parent: PlaceId(3),
+        field: Path::EMPTY,
+        mutable: true,
+    };
+    bad.functions[0].blocks[0].instructions[6]
+        .result
+        .as_mut()
+        .unwrap()
+        .ty = sr(true);
+    rejects(&bad, "type");
+    let mut bad = p.clone();
+    if let InstructionKind::Reborrow { field, .. } =
+        &mut bad.functions[0].blocks[0].instructions[8].kind
+    {
+        *field = Path::single(0);
+    } else {
+        panic!("fixture index");
+    }
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    if let InstructionKind::Reborrow { field, .. } =
+        &mut bad.functions[0].blocks[0].instructions[6].kind
+    {
+        *field = Path::try_from(&[0, 0][..]).unwrap();
+    }
+    rejects(&bad, "struct");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[6].kind = InstructionKind::Field {
+        owner: PlaceId(0),
+        field: Path::single(0),
+    };
+    bad.functions[0].blocks[0].instructions[6]
+        .result
+        .as_mut()
+        .unwrap()
+        .ty = Type::Struct(1);
+    rejects(&bad, "aggregate field extraction");
+    let mut p = nested_fixture(Program {
+        structs: vec![point_type()],
+        functions: vec![projected_function(true, true)],
+    });
+    let f = &mut p.functions[0];
+    f.result = inner_ref;
+    f.borrowed_return.as_mut().unwrap().field = Path::single(0);
+    f.blocks[0].instructions[2].result.as_mut().unwrap().ty = inner_ref;
+    if let InstructionKind::Reborrow { field, .. } = &mut f.blocks[0].instructions[2].kind {
+        *field = Path::single(0);
+    }
+    validate(&p).unwrap();
+    p.structs.push(p.structs[1].clone());
+    p.structs[2].name = "SameShapeDifferentIdentity".into();
+    p.functions[0].result = Type::Struct(2).reference(true).unwrap();
+    rejects(&p, "referent must match");
 }

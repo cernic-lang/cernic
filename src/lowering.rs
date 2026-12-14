@@ -1,4 +1,5 @@
 //! Lower checked identities/types/conversions without resolving source names.
+use crate::aggregate::ProjectionPath;
 use crate::{
     ast,
     ir::*,
@@ -97,7 +98,11 @@ impl Records {
     fn new(info: &FunctionSemantics) -> Self {
         Self {
             types: info.expressions.iter().map(|e| (e.span, e.ty)).collect(),
-            uses: info.uses.iter().map(|u| (u.span, u.target)).collect(),
+            uses: info
+                .uses
+                .iter()
+                .map(|u| (u.span, u.target.clone()))
+                .collect(),
             widenings: info.widenings.iter().map(|w| (w.span, w.clone())).collect(),
             declarations: info
                 .locals
@@ -320,25 +325,30 @@ impl Builder {
             }
             ast::StatementKind::Write { target, value } => {
                 let (reference, field) = match &crate::semantic::ungroup(target).kind {
-                    ast::ExprKind::Deref(reference) => (self.records.place(reference.span)?, None),
+                    ast::ExprKind::Deref(reference) => {
+                        (self.records.place(reference.span)?, ProjectionPath::EMPTY)
+                    }
                     ast::ExprKind::Field { owner, field } => {
                         let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
                         else {
                             return Err(bug("field resolution"));
                         };
-                        (self.records.place(owner.span)?, Some(*index))
+                        (self.records.place(owner.span)?, **index)
                     }
                     _ => return Err(bug("borrowed assignment target")),
                 };
                 let borrowed = self.function.places[reference.0].ty.referent().is_some();
-                let protection = match (borrowed, field) {
-                    (true, Some(field)) => InstructionKind::ProtectRefField { reference, field },
-                    (true, None) => InstructionKind::ProtectRef(reference),
-                    (false, Some(field)) => InstructionKind::ProtectField {
+                let protection = if borrowed {
+                    if field.is_empty() {
+                        InstructionKind::ProtectRef(reference)
+                    } else {
+                        InstructionKind::ProtectRefField { reference, field }
+                    }
+                } else {
+                    InstructionKind::ProtectField {
                         place: reference,
                         field,
-                    },
-                    _ => return Err(bug("field assignment target")),
+                    }
                 };
                 self.effect(protection, target.span)?;
                 let value = self.expression(value)?;
@@ -351,7 +361,7 @@ impl Builder {
                 } else {
                     InstructionKind::WriteField {
                         owner: reference,
-                        field: field.unwrap(),
+                        field,
                         value: value.id,
                     }
                 };
@@ -492,26 +502,26 @@ impl Builder {
                     if self.function.places[parent.0].ty.referent().is_some() {
                         InstructionKind::Reborrow {
                             parent,
-                            field: Some(*index),
+                            field: **index,
                             mutable: *mutable,
                         }
                     } else {
                         InstructionKind::Borrow {
                             place: parent,
-                            field: Some(*index),
+                            field: **index,
                             mutable: *mutable,
                         }
                     }
                 } else if let ast::ExprKind::Deref(parent) = &crate::semantic::ungroup(operand).kind
                 {
                     InstructionKind::Reborrow {
-                        field: None,
+                        field: ProjectionPath::EMPTY,
                         parent: self.records.place(parent.span)?,
                         mutable: *mutable,
                     }
                 } else {
                     InstructionKind::Borrow {
-                        field: None,
+                        field: ProjectionPath::EMPTY,
                         place: self.records.place(operand.span)?,
                         mutable: *mutable,
                     }
@@ -521,7 +531,7 @@ impl Builder {
             ast::ExprKind::Deref(reference) => self.emit(
                 InstructionKind::ReadRef {
                     reference: self.records.place(reference.span)?,
-                    field: None,
+                    field: ProjectionPath::EMPTY,
                 },
                 ty,
                 expr.span,
@@ -537,11 +547,11 @@ impl Builder {
                 };
                 let mut saved = Vec::new();
                 for (field, expr) in fields {
-                    let Some(Resolution::Field(_, index)) =
-                        self.records.uses.get(&field.span).copied()
+                    let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
                     else {
                         return Err(bug("field resolution"));
                     };
+                    let index = **index;
                     let value = self.expression(expr)?;
                     saved.push((index, self.save(value, expr.span)?, expr.span));
                 }
@@ -558,17 +568,19 @@ impl Builder {
             }
             ast::ExprKind::Field { owner, field } => {
                 let owner = self.records.place(owner.span)?;
-                let Some(Resolution::Field(_, field)) = self.records.uses.get(&field.span).copied()
-                else {
+                let Some(Resolution::Field(_, field)) = self.records.uses.get(&field.span) else {
                     return Err(bug("field resolution"));
                 };
                 let kind = if self.function.places[owner.0].ty.referent().is_some() {
                     InstructionKind::ReadRef {
                         reference: owner,
-                        field: Some(field),
+                        field: **field,
                     }
                 } else {
-                    InstructionKind::Field { owner, field }
+                    InstructionKind::Field {
+                        owner,
+                        field: **field,
+                    }
                 };
                 self.emit(kind, ty, expr.span)?
             }

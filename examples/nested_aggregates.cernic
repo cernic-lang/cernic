@@ -1,0 +1,18 @@
+struct Point { x: i32, y: i32 }
+struct Rectangle { origin: Point, width: i32 }
+
+// Rectangle needs recursive cleanup even without a destructor of its own.
+drop Point(self) {
+    let observed: i32 = self.x + self.y;
+}
+
+fn transfer(rectangle: Rectangle) -> Rectangle {
+    return move rectangle;
+}
+
+fn main() -> i32 {
+    let origin: Point = Point { x: 20, y: 22 };
+    let rectangle: Rectangle = Rectangle { origin: move origin, width: 100 };
+    let moved: Rectangle = transfer(move rectangle);
+    return moved.origin.x + moved.origin.y;
+}

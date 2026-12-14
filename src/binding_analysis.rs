@@ -1,4 +1,5 @@
 //! Shared source/IR analysis. Fixed points are computed before reporting errors.
+use crate::aggregate::ProjectionPath;
 use crate::{
     diagnostics::{Diagnostic, Phase},
     ir::*,
@@ -29,7 +30,7 @@ pub(crate) fn needs_drop(
     ty: crate::semantic::Type,
     structs: &[crate::semantic::StructType],
 ) -> bool {
-    matches!(ty, crate::semantic::Type::Struct(s) if structs[s].destructor.is_some())
+    crate::aggregate::needs_drop(ty, structs)
 }
 /// Places retain lexical declaration identities; parameter order is explicit in
 /// their kind and does not depend on the physical order of place storage.
@@ -549,7 +550,7 @@ fn validate_cleanup(
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Protection {
     pub borrowed: bool,
-    pub field: Option<usize>,
+    pub field: ProjectionPath,
 }
 pub(crate) type ProtectionState = Vec<std::collections::BTreeSet<Option<Protection>>>;
 pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut ProtectionState) {
@@ -558,28 +559,28 @@ pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut Pro
             p,
             Some(Protection {
                 borrowed: false,
-                field: None,
+                field: ProjectionPath::EMPTY,
             }),
         )),
         InstructionKind::ProtectRef(p) => Some((
             p,
             Some(Protection {
                 borrowed: true,
-                field: None,
+                field: ProjectionPath::EMPTY,
             }),
         )),
         InstructionKind::ProtectField { place, field } => Some((
             place,
             Some(Protection {
                 borrowed: false,
-                field: Some(field),
+                field,
             }),
         )),
         InstructionKind::ProtectRefField { reference, field } => Some((
             reference,
             Some(Protection {
                 borrowed: true,
-                field: Some(field),
+                field,
             }),
         )),
         InstructionKind::WriteField { owner: place, .. }
@@ -646,7 +647,7 @@ fn analyze_protections(
                     owner,
                     Protection {
                         borrowed: false,
-                        field: Some(field),
+                        field,
                     },
                 )),
                 InstructionKind::WriteRef {

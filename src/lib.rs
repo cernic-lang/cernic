@@ -1,4 +1,5 @@
 //! The initial Cernic source frontend. Checking never executes source code.
+pub mod aggregate;
 pub mod ast;
 pub mod backend;
 mod binding_analysis;

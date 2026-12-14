@@ -670,3 +670,49 @@ fn projected_layout_full_width_and_zero_sized_fields_execute() {
     );
     assert_eq!(output.status.code(), Some(42));
 }
+
+#[test]
+fn nested_values_regions_and_returns_execute() {
+    let types = "struct Scene{rect:Rectangle,visible:bool} struct Rectangle{origin:Point,width:i32} struct Point{x:i32,y:i32} fn pair(x:&mut i32,y:&mut i32)->unit{*x=20;*y=22;return;} fn origin(s:&mut Scene)->&mut Point from s.rect.origin {return &mut s.rect.origin;} fn x(p:&Point)->&i32 from p.x{return &p.x;} fn view(s:&Scene)->&i32 from s.rect.origin.x {return x(&s.rect.origin);} fn update(x:&mut i32)->i32{*x=20;return 22;} fn recur(s:&mut Scene,n:i32)->&mut i32 from s.rect.origin.x {if n==0{return &mut s.rect.origin.x;}return mutual(move s,n-1);} fn mutual(s:&mut Scene,n:i32)->&mut i32 from s.rect.origin.x {return recur(move s,n);} fn transfer(s:Scene)->Scene{return move s;}";
+    for body in [
+        "return scene.rect.origin.x+scene.rect.origin.y;",
+        "let moved:Scene=transfer(move scene);return moved.rect.origin.x+moved.rect.origin.y;",
+        "scene.rect.origin.x=21;scene.rect.origin.y=21;return scene.rect.origin.x+scene.rect.origin.y;",
+        "let x:&mut i32=&mut scene.rect.origin.x;let y:&mut i32=&mut scene.rect.origin.y;*x=20;*y=22;return scene.rect.origin.x+scene.rect.origin.y;",
+        "let p:&mut Point=&mut scene.rect.origin;let w:&mut i32=&mut scene.rect.width;p.x=20;*w=22;return p.x+*w;",
+        "let p:&mut Scene=&mut scene;let inner:&mut Point=&mut p.rect.origin;let x:&mut i32=&mut inner.x;p.rect.width=22;inner.y=0;*x=20;return scene.rect.origin.x+scene.rect.width;",
+        "pair(&mut scene.rect.origin.x,&mut scene.rect.origin.y);return scene.rect.origin.x+scene.rect.origin.y;",
+        "let p:&mut Point=origin(&mut scene);p.x=42;return p.x;",
+        "let r:&i32=view(&scene);return *r+scene.rect.origin.y;",
+        "let r:&mut i32=recur(&mut scene,3);*r=42;return scene.rect.origin.x;",
+        "scene.rect.origin.x=update(&mut scene.rect.origin.y);return scene.rect.origin.x+scene.rect.origin.y;",
+        "let p:&mut Scene=&mut scene;p.rect.origin.x=update(&mut p.rect.origin.y);return p.rect.origin.x+p.rect.origin.y;",
+        "var i:i32=0;while i<2 {let r:&mut i32=recur(&mut scene,1);*r=*r+11;i=i+1;}return scene.rect.origin.x;",
+    ] {
+        let text = format!(
+            "{types} fn main()->i32 {{var scene:Scene=Scene{{rect:Rectangle{{origin:Point{{x:20,y:22}},width:100}},visible:true}};{body}}}"
+        );
+        let output = execute_text(&text);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for text in [
+        include_str!("../examples/nested_aggregates.cernic"),
+        include_str!("../examples/nested_borrowing.cernic"),
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42));
+    }
+    let text = "struct P{x:i32,y:i32} struct O{p:P} fn f(flag:bool)->i32{var o:O=O{p:P{x:20,y:22}};let r:&i32;if flag{r=&o.p.x;}else{r=&o.p.y;}let result:i32=*r;o.p.x=0;return result;} fn main()->i32{return f(true)+f(false);}";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+}
+#[test]
+fn nested_recursive_layout_and_zero_payload_paths_execute() {
+    let text = "struct Inner{flag:bool,signed:i64,zero:unit} struct Outer{tag:i32,inner:Inner,unsigned:u64,end:unit} struct Root{prefix:i32,outer:Outer} fn unit()->unit{return;} fn transfer(r:Root)->Root{return move r;} fn projected(r:&mut Root)->&mut Inner from r.outer.inner{return &mut r.outer.inner;} fn tail(r:&mut Root)->&mut unit from r.outer.inner.zero{return &mut r.outer.inner.zero;} fn main()->i32{var r:Root=Root{prefix:1,outer:Outer{tag:2,inner:Inner{flag:false,signed:0,zero:unit()},unsigned:0,end:unit()}};r.outer.inner.signed=4294967297;let p:&mut Inner=projected(&mut r);let n:&mut i64=&mut p.signed;*n=*n+4294967296;p.flag=true;r.outer.unsigned=18446744073709551615;let z:&mut unit=tail(&mut r);*z=unit();let result:Root=transfer(move r);if result.prefix==1 && result.outer.tag==2 && result.outer.inner.flag && result.outer.inner.signed==8589934593 && result.outer.unsigned==18446744073709551615{return 42;}return 1;}";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+    let text = "struct E{a:unit,b:unit} struct Pair{left:E,right:E} struct Root{n:i64,p:Pair,tail:unit} fn unit()->unit{return;} fn right(r:&mut Root)->&mut E from r.p.right{return &mut r.p.right;} fn b(e:&mut E)->&mut unit from e.b{return &mut e.b;} fn main()->i32{var r:Root=Root{n:42,p:Pair{left:E{a:unit(),b:unit()},right:E{a:unit(),b:unit()}},tail:unit()};let left:&mut E=&mut r.p.left;let sibling:&mut E=&mut r.p.right;left.a=unit();sibling.b=unit();let z:&mut unit=b(right(&mut r));*z=unit();r.tail=unit();if r.n==42{return 42;}return 1;}";
+    assert_eq!(execute_text(text).status.code(), Some(42));
+}

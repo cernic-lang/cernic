@@ -1,5 +1,6 @@
 //! Finite forward reference provenance and backward value liveness. Neither
 //! analysis uses machine addresses or assumes a static loan is a dynamic epoch.
+use crate::aggregate::ProjectionPath;
 use crate::{
     binding_analysis,
     diagnostics::{Diagnostic, Phase},
@@ -23,37 +24,34 @@ enum Origin {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Region {
     root: Origin,
-    field: Option<usize>,
+    field: ProjectionPath,
 }
 impl Region {
     fn overlaps(self, other: Self) -> bool {
-        self.root == other.root
-            && (self.field.is_none() || other.field.is_none() || self.field == other.field)
+        self.contains(other) || other.contains(self)
     }
     fn contains(self, other: Self) -> bool {
-        self.root == other.root && (self.field.is_none() || self.field == other.field)
+        self.root == other.root && other.field.as_slice().starts_with(self.field.as_slice())
     }
-    fn project(self, field: Option<usize>) -> Option<Self> {
-        let result = if field.is_some() {
-            Self { field, ..self }
-        } else {
-            self
+    fn project(self, field: ProjectionPath) -> Option<Self> {
+        let result = Self {
+            root: self.root,
+            field: self.field.append(field).ok()?,
         };
-        (field.is_none() || self.field.is_none())
-            .then_some(result)
-            .filter(|r| self.contains(*r))
+        self.contains(result).then_some(result)
     }
 }
+
 fn overlap(a: &BTreeSet<Region>, b: &BTreeSet<Region>) -> bool {
     a.iter().any(|a| b.iter().any(|b| a.overlaps(*b)))
 }
-fn projected(regions: &BTreeSet<Region>, field: Option<usize>) -> BTreeSet<Region> {
+fn projected(regions: &BTreeSet<Region>, field: ProjectionPath) -> BTreeSet<Region> {
     regions.iter().filter_map(|r| r.project(field)).collect()
 }
 struct Loan {
     mutable: bool,
     regions: BTreeSet<Region>,
-    field: Option<usize>,
+    field: ProjectionPath,
     parents: Set,
     parent_place: Option<usize>,
     span: Span,
@@ -307,7 +305,7 @@ fn conflict(span: Span, id: usize, loans: &BTreeMap<usize, Loan>) -> Diagnostic 
 }
 fn owner_access(
     p: usize,
-    field: Option<usize>,
+    field: ProjectionPath,
     write: bool,
     active: &Set,
     loans: &BTreeMap<usize, Loan>,
@@ -328,7 +326,7 @@ fn owner_access(
 }
 fn reference_access(
     access: &Set,
-    field: Option<usize>,
+    field: ProjectionPath,
     write: bool,
     active: &Set,
     loans: &BTreeMap<usize, Loan>,
@@ -404,7 +402,7 @@ pub(crate) fn analyze(
                         field,
                     }]
                     .into(),
-                    field: None,
+                    field: ProjectionPath::EMPTY,
                     parents: Set::new(),
                     parent_place: None,
                     span: i.span,
@@ -426,10 +424,10 @@ pub(crate) fn analyze(
                         mutable,
                         regions: [Region {
                             root: Origin::Parameter(p),
-                            field: None,
+                            field: ProjectionPath::EMPTY,
                         }]
                         .into(),
-                        field: None,
+                        field: ProjectionPath::EMPTY,
                         parents: Set::new(),
                         parent_place: None,
                         span: i.span,
@@ -441,7 +439,7 @@ pub(crate) fn analyze(
                     callee
                         .borrowed_return
                         .filter(|c| {
-                            c.field.is_some()
+                            !c.field.is_empty()
                                 || matches!(
                                     (callee.parameters[c.origin_parameter], callee.result),
                                     (
@@ -612,7 +610,7 @@ pub(crate) fn analyze(
                 }
                 InstructionKind::ProtectRefField { reference, field } => {
                     for id in &state[reference.0] {
-                        protected(&projected(&origins(*id, &loans), Some(*field)), None)?;
+                        protected(&projected(&origins(*id, &loans), *field), None)?;
                     }
                 }
                 InstructionKind::ProtectField { place, field }
@@ -624,7 +622,7 @@ pub(crate) fn analyze(
                     protected(
                         &[Region {
                             root: Origin::Place(place.0),
-                            field: Some(*field),
+                            field: *field,
                         }]
                         .into(),
                         Some(place.0),
@@ -677,17 +675,17 @@ pub(crate) fn analyze(
                 InstructionKind::ReadRef { reference, field } => {
                     reference_access(&state[reference.0], *field, false, &active, &loans, i.span)?
                 }
-                InstructionKind::ProtectRef(reference) => {
-                    reference_access(&state[reference.0], None, false, &active, &loans, i.span)?
-                }
-                InstructionKind::ProtectRefField { reference, field } => reference_access(
+                InstructionKind::ProtectRef(reference) => reference_access(
                     &state[reference.0],
-                    Some(*field),
+                    ProjectionPath::EMPTY,
                     false,
                     &active,
                     &loans,
                     i.span,
                 )?,
+                InstructionKind::ProtectRefField { reference, field } => {
+                    reference_access(&state[reference.0], *field, false, &active, &loans, i.span)?
+                }
                 InstructionKind::WriteRef {
                     reference, field, ..
                 } => reference_access(&state[reference.0], *field, true, &active, &loans, i.span)?,
@@ -695,12 +693,12 @@ pub(crate) fn analyze(
                 | InstructionKind::ProtectField {
                     place: owner,
                     field,
-                } => owner_access(owner.0, Some(*field), false, &active, &loans, i.span)?,
+                } => owner_access(owner.0, *field, false, &active, &loans, i.span)?,
                 InstructionKind::WriteField { owner, field, .. } => {
-                    owner_access(owner.0, Some(*field), true, &active, &loans, i.span)?
+                    owner_access(owner.0, *field, true, &active, &loans, i.span)?
                 }
                 InstructionKind::Load(p) | InstructionKind::Protect(p) if !reference(f, *p) => {
-                    owner_access(p.0, None, false, &active, &loans, i.span)?
+                    owner_access(p.0, ProjectionPath::EMPTY, false, &active, &loans, i.span)?
                 }
                 InstructionKind::Move(p)
                 | InstructionKind::Destroy(p)
@@ -709,7 +707,7 @@ pub(crate) fn analyze(
                     if reference(f, *p) {
                         end_descriptor(p.0, &active, &loans, i.span)?;
                     } else {
-                        owner_access(p.0, None, true, &active, &loans, i.span)?;
+                        owner_access(p.0, ProjectionPath::EMPTY, true, &active, &loans, i.span)?;
                     }
                 }
                 InstructionKind::Store { place, .. }
@@ -718,7 +716,14 @@ pub(crate) fn analyze(
                     if reference(f, *place) {
                         end_descriptor(place.0, &active, &loans, i.span)?;
                     } else {
-                        owner_access(place.0, None, true, &active, &loans, i.span)?;
+                        owner_access(
+                            place.0,
+                            ProjectionPath::EMPTY,
+                            true,
+                            &active,
+                            &loans,
+                            i.span,
+                        )?;
                     }
                 }
                 InstructionKind::EnterScope(s) | InstructionKind::ExitScope(s) => {
@@ -744,7 +749,14 @@ pub(crate) fn analyze(
                             if reference(f, PlaceId(p)) {
                                 end_descriptor(p, &descriptor_active, &loans, i.span)?;
                             } else {
-                                owner_access(p, None, true, &active, &loans, i.span)?;
+                                owner_access(
+                                    p,
+                                    ProjectionPath::EMPTY,
+                                    true,
+                                    &active,
+                                    &loans,
+                                    i.span,
+                                )?;
                             }
                         }
                     }
@@ -757,7 +769,14 @@ pub(crate) fn analyze(
                         .collect();
                     for (index, access) in arguments.iter().enumerate() {
                         let write = access.iter().any(|id| loans[id].mutable);
-                        reference_access(access, None, write, &active, &loans, i.span)?;
+                        reference_access(
+                            access,
+                            ProjectionPath::EMPTY,
+                            write,
+                            &active,
+                            &loans,
+                            i.span,
+                        )?;
                         for other in &arguments[..index] {
                             for a in *access {
                                 for b in *other {

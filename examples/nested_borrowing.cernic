@@ -1,0 +1,28 @@
+struct Point { x: i32, y: i32 }
+struct Rectangle { origin: Point, width: i32 }
+
+fn origin(rectangle: &mut Rectangle) -> &mut Point from rectangle.origin {
+    return &mut rectangle.origin;
+}
+
+fn x(point: &mut Point) -> &mut i32 from point.x {
+    return &mut point.x;
+}
+
+fn rectangle_x(rectangle: &mut Rectangle) -> &mut i32 from rectangle.origin.x {
+    return x(origin(move rectangle));
+}
+
+fn main() -> i32 {
+    var rectangle: Rectangle = Rectangle {
+        origin: Point { x: 0, y: 0 },
+        width: 100,
+    };
+    let point: &mut Point = &mut rectangle.origin;
+    let width: &mut i32 = &mut rectangle.width;
+    point.y = 22;
+    *width = 200;
+    let value: &mut i32 = rectangle_x(&mut rectangle);
+    *value = 20;
+    return rectangle.origin.x + rectangle.origin.y;
+}
