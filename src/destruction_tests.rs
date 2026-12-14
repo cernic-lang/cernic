@@ -588,3 +588,17 @@ fn zero_component_copies_and_noncopy_array_cleanup_remain_distinct() {
     assert!(output.status.success());
     assert_eq!(events, [2, 1, 42]);
 }
+
+#[test]
+fn evaluated_constants_preserve_recursive_cleanup_and_copy_snapshots() {
+    let (events, output) = native(
+        "struct R{id:i32,a:[i32;1+1]} drop R(self){record(self.id);} struct O{items:[R;4/2]} drop O(self){record(100);} fn record(n:i32)->unit{return;} fn take(a:[R;2+0])->[R;3-1]{return move a;} fn f(yes:bool)->unit{var a:[R;1+1];if yes{a=[R{id:1,a:[20,22]},R{id:2,a:[0,0]}];let b:[i32;4/2]=a[1-1].a;record(b[0]+b[2-1]);a[1+0].id=3;}a=[R{id:4,a:[0,0]},R{id:5,a:[0,0]}];let o:O=O{items:take(move a)};return;} fn main()->unit{f(true);f(false);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [42, 3, 1, 100, 5, 4, 100, 5, 4]);
+    let (events, output) = native(
+        "struct E{u:unit} drop E(self){record(7);} fn record(n:i32)->unit{return;} fn u()->unit{return;} fn get(a:&mut [i32;2*1])->&mut i32 from a[2-1]{let empty:[E;2-2]=[];let local:[E;1+1]=[E{u:u()},E{u:u()}];return &mut a[3-2];} fn main()->unit{var a:[i32;4/2]=[0,42];let r:&mut i32=get(&mut a);record(*r);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [7, 7, 42]);
+}

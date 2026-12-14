@@ -16,6 +16,9 @@ pub fn parse(text: &str) -> Result<Program, Diagnostic> {
         statement_depth: 0,
         type_annotations: Vec::new(),
         type_depth: 0,
+        required_constants: Vec::new(),
+        constant_depth: 0,
+        required_nodes: 0,
     }
     .program()
 }
@@ -27,10 +30,21 @@ struct Parser<'a> {
     depth: usize,
     nodes: usize,
     statement_depth: usize,
-    type_annotations: Vec<Name>,
+    type_annotations: Vec<TypeAnnotation>,
     type_depth: usize,
+    required_constants: Vec<std::sync::Arc<Expr>>,
+    constant_depth: usize,
+    required_nodes: usize,
 }
 impl Parser<'_> {
+    // These recursive paths can be nested inside one another. Independent limits
+    // alone do not bound the native parser stack on supported platforms.
+    fn nesting_limit(&self) -> Result<(), Diagnostic> {
+        if self.depth + self.statement_depth + self.type_depth >= 64 {
+            return Err(self.error("combined parser nesting resource limit exceeded (64)"));
+        }
+        Ok(())
+    }
     fn current(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -72,60 +86,107 @@ impl Parser<'_> {
             span: token.span,
         })
     }
-    fn decimal(&mut self) -> Result<Name, Diagnostic> {
-        let token = self.expect(Kind::Integer)?;
-        let text = &self.text[token.span.start..token.span.end];
-        let number = text.parse::<usize>().map_err(|_| {
-            Diagnostic::new(
-                Phase::Syntax,
-                token.span,
-                "decimal length/index is unrepresentable",
-            )
-        })?;
-        Ok(Name {
-            text: number.to_string(),
-            span: token.span,
-        })
+    fn required_expression(&mut self) -> Result<std::sync::Arc<Expr>, Diagnostic> {
+        if self.constant_depth != 0 {
+            return self.expression(0).map(std::sync::Arc::new);
+        }
+        let saved = self.nodes;
+        self.nodes = 0;
+        self.constant_depth = 1;
+        let result = self.expression(0)?;
+        self.required_nodes = self
+            .required_nodes
+            .checked_add(self.nodes)
+            .filter(|n| *n <= crate::const_eval::MAX_WORK)
+            .ok_or_else(|| {
+                self.error("cumulative required constant parsing work limit exceeded (262144)")
+            })?;
+        self.nodes = saved;
+        self.constant_depth = 0;
+        let result = std::sync::Arc::new(result);
+        self.required_constants.push(result.clone());
+        Ok(result)
     }
     fn projection(&mut self) -> Result<Projection, Diagnostic> {
         if self.eat(Kind::Dot) {
-            Ok(Projection::Field(self.name()?))
+            let name = self.name()?;
+            Ok(Projection {
+                span: name.span,
+                kind: ProjectionKind::Field(name),
+            })
         } else {
             self.expect(Kind::LBracket)?;
-            let index = self.decimal()?;
+            let index = self.required_expression()?;
             self.expect(Kind::RBracket)?;
-            Ok(Projection::Index(index))
+            Ok(Projection {
+                span: index.span,
+                kind: ProjectionKind::Index(index),
+            })
         }
     }
-    fn type_annotation(&mut self) -> Result<Name, Diagnostic> {
+    fn type_annotation(&mut self) -> Result<TypeAnnotation, Diagnostic> {
         if self.type_depth > crate::aggregate::MAX_DEPTH {
             return Err(self.error("type annotation depth resource limit exceeded"));
         }
+        self.nesting_limit()?;
         self.type_depth += 1;
         let ty = if self.at(Kind::Amp) {
             let start = self.take().span;
             let mutable = self.eat(Kind::Mut);
             let base = self.type_annotation()?;
-            Name {
-                text: format!("&{}{}", if mutable { "mut " } else { "" }, base.text),
+            TypeAnnotation {
                 span: start.through(base.span),
+                kind: TypeAnnotationKind::Reference {
+                    mutable,
+                    base: Box::new(base),
+                },
             }
         } else if self.at(Kind::LBracket) {
             let start = self.take().span;
             let element = self.type_annotation()?;
             self.expect(Kind::Semi)?;
-            let length = self.decimal()?;
+            let length = self.required_expression()?;
             let end = self.expect(Kind::RBracket)?.span;
-            Name {
-                text: format!("[{};{}]", element.text, length.text),
+            TypeAnnotation {
                 span: start.through(end),
+                kind: TypeAnnotationKind::Array {
+                    element: Box::new(element),
+                    length,
+                },
             }
         } else {
-            self.name()?
+            TypeAnnotation::named(self.name()?)
         };
         self.type_depth -= 1;
         self.type_annotations.push(ty.clone());
         Ok(ty)
+    }
+    fn node_limit(&self) -> usize {
+        if self.constant_depth != 0 {
+            crate::const_eval::MAX_NODES
+        } else {
+            512
+        }
+    }
+    fn size_error(&self) -> Diagnostic {
+        self.error(format!(
+            "expression exceeds the frontend size limit ({} nodes)",
+            self.node_limit()
+        ))
+    }
+    fn ast_depth(&self, expr: &Expr) -> Result<(), Diagnostic> {
+        let mut pending = vec![(expr, 1usize)];
+        while let Some((e, depth)) = pending.pop() {
+            if depth > 128 {
+                return Err(Diagnostic::new(
+                    Phase::Syntax,
+                    e.span,
+                    "expression AST depth exceeds the frontend limit (128)",
+                ));
+            }
+            pending.extend(e.children().into_iter().map(|c| (c, depth + 1)));
+        }
+        Ok(())
     }
     fn program(mut self) -> Result<Program, Diagnostic> {
         let mut functions = Vec::new();
@@ -162,6 +223,13 @@ impl Parser<'_> {
                 let receiver = self.name()?;
                 self.expect(Kind::RParen)?;
                 let body = self.block()?;
+                let receiver_ty = TypeAnnotation::named(target.clone());
+                let result_ty = TypeAnnotation::named(Name {
+                    text: "unit".into(),
+                    span: start,
+                });
+                self.type_annotations
+                    .extend([receiver_ty.clone(), result_ty.clone()]);
                 functions.push(Function {
                     destructor: Some(target.clone()),
                     name: Name {
@@ -170,12 +238,9 @@ impl Parser<'_> {
                     },
                     parameters: vec![Parameter {
                         name: receiver,
-                        ty: target,
+                        ty: receiver_ty,
                     }],
-                    result: Name {
-                        text: "unit".into(),
-                        span: start,
-                    },
+                    result: result_ty,
                     return_origin: None,
                     return_field: Vec::new(),
                     span: start.through(body.span),
@@ -189,6 +254,7 @@ impl Parser<'_> {
             functions,
             structs,
             type_annotations: self.type_annotations,
+            required_constants: self.required_constants,
         })
     }
     fn function(&mut self) -> Result<Function, Diagnostic> {
@@ -250,6 +316,7 @@ impl Parser<'_> {
         if self.statement_depth >= 64 {
             return Err(self.error("statement nesting exceeds the frontend limit (64)"));
         }
+        self.nesting_limit()?;
         self.statement_depth += 1;
         let result = self.statement_inner();
         self.statement_depth -= 1;
@@ -386,13 +453,11 @@ impl Parser<'_> {
             self.nodes = 0;
         }
         self.nodes += 1;
-        if self.nodes > 512 {
-            return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
+        if self.nodes > self.node_limit() {
+            return Err(self.size_error());
         }
         // Bound syntax depth before recursive parsing, checking, debug printing or drop.
-        if self.depth >= 128 {
-            return Err(self.error("expression nesting exceeds the frontend limit (128)"));
-        }
+        self.nesting_limit()?;
         self.depth += 1;
         let result = self.expression_inner(min);
         self.depth -= 1;
@@ -527,6 +592,7 @@ impl Parser<'_> {
                 ));
             }
         };
+        self.ast_depth(&left)?;
         let mut chain = 0;
         while self.at(Kind::Dot) || self.at(Kind::LBracket) {
             chain += 1;
@@ -535,10 +601,10 @@ impl Parser<'_> {
                 return Err(self.error("projection path resource limit exceeded (64)"));
             }
             if chain + self.depth >= 128 {
-                return Err(self.error("expression nesting exceeds the frontend limit (128)"));
+                return Err(self.error("expression AST depth exceeds the frontend limit (128)"));
             }
-            if self.nodes > 512 {
-                return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
+            if self.nodes > self.node_limit() {
+                return Err(self.size_error());
             }
             let field = self.projection()?;
             let span = left.span.through(field.span);
@@ -549,6 +615,7 @@ impl Parser<'_> {
                 },
                 span,
             };
+            self.ast_depth(&left)?;
         }
         while let Some((op, precedence)) = binary(self.current().kind) {
             if precedence < min {
@@ -557,14 +624,14 @@ impl Parser<'_> {
             // A flat left-associated chain also creates a recursive AST.
             chain += 1;
             if chain + self.depth >= 128 {
-                return Err(self.error("expression nesting exceeds the frontend limit (128)"));
+                return Err(self.error("expression AST depth exceeds the frontend limit (128)"));
             }
             self.take();
             let right = self.expression(precedence + 1)?;
             let span = left.span.through(right.span);
             self.nodes += 1;
-            if self.nodes > 512 {
-                return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
+            if self.nodes > self.node_limit() {
+                return Err(self.size_error());
             }
             left = Expr {
                 kind: ExprKind::Binary {
@@ -574,7 +641,9 @@ impl Parser<'_> {
                 },
                 span,
             };
+            self.ast_depth(&left)?;
         }
+        self.ast_depth(&left)?;
         Ok(left)
     }
 }

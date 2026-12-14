@@ -1,0 +1,24 @@
+copy struct Cell { flag: bool, value: u64 }
+
+fn duplicate(values: &[Cell; (2 - 4) + 6]) -> [Cell; 8 / 2] {
+    return *values;
+}
+
+fn main() -> i32 {
+    let empty: [[i32; 3 - 3]; 1 + 1] = [[], []];
+    let cells: [Cell; 2 * 2] = [
+        Cell { flag: true, value: 18446744073709551615 },
+        Cell { flag: false, value: 20 },
+        Cell { flag: true, value: 22 },
+        Cell { flag: false, value: 0 }
+    ];
+    var snapshot: [Cell; 4] = duplicate(&cells);
+    snapshot[2 - 1].value = 99;
+    let length: u64 = cells.len;
+    if length == 4 && empty.len == 2 && cells[1 - 1].value == 18446744073709551615 {
+        if cells[1 + 0].value + cells[4 / 2].value == 42 && snapshot[1].value == 99 {
+            return 42;
+        }
+    }
+    return 1;
+}

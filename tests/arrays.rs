@@ -172,7 +172,6 @@ fn array_dependency_and_resource_limits_include_empty_types() {
     for ty in [
         "[i32;-1]",
         "[i32;n]",
-        "[i32;1+1]",
         "[i32;999999999999999999999999999999999999999]",
     ] {
         assert!(
@@ -183,7 +182,7 @@ fn array_dependency_and_resource_limits_include_empty_types() {
             .is_err()
         );
     }
-    for index in ["-1", "n", "0+0", "99999999999999999999999999999999999999"] {
+    for index in ["-1", "n", "99999999999999999999999999999999999999"] {
         assert!(
             check(&Source::new(
                 "invalid",

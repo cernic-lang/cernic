@@ -8,7 +8,8 @@ pub struct Name {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub functions: Vec<Function>,
-    pub type_annotations: Vec<Name>,
+    pub type_annotations: Vec<TypeAnnotation>,
+    pub required_constants: Vec<std::sync::Arc<Expr>>,
     pub structs: Vec<Struct>,
 }
 #[derive(Debug, Clone)]
@@ -22,7 +23,7 @@ pub struct Function {
     pub destructor: Option<Name>,
     pub name: Name,
     pub parameters: Vec<Parameter>,
-    pub result: Name,
+    pub result: TypeAnnotation,
     pub return_origin: Option<Name>,
     pub return_field: Vec<Projection>,
     pub body: Vec<Statement>,
@@ -31,7 +32,7 @@ pub struct Function {
 #[derive(Debug, Clone)]
 pub struct Parameter {
     pub name: Name,
-    pub ty: Name,
+    pub ty: TypeAnnotation,
 }
 #[derive(Debug, Clone)]
 pub struct Statement {
@@ -61,7 +62,7 @@ pub enum StatementKind {
     Binding {
         mutable: bool,
         name: Name,
-        ty: Name,
+        ty: TypeAnnotation,
         value: Option<Expr>,
     },
     Assign {
@@ -140,15 +141,62 @@ pub enum BinaryOp {
 
 /// Syntactic projections retain kind and source span before typed resolution.
 #[derive(Debug, Clone)]
-pub enum Projection {
-    Field(Name),
-    Index(Name),
+pub struct Projection {
+    pub kind: ProjectionKind,
+    pub span: Span,
 }
-impl std::ops::Deref for Projection {
-    type Target = Name;
-    fn deref(&self) -> &Name {
-        match self {
-            Self::Field(n) | Self::Index(n) => n,
+#[derive(Debug, Clone)]
+pub enum ProjectionKind {
+    Field(Name),
+    Index(std::sync::Arc<Expr>),
+}
+#[derive(Debug, Clone)]
+pub struct TypeAnnotation {
+    pub kind: TypeAnnotationKind,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum TypeAnnotationKind {
+    Named(Name),
+    Reference {
+        mutable: bool,
+        base: Box<TypeAnnotation>,
+    },
+    Array {
+        element: Box<TypeAnnotation>,
+        length: std::sync::Arc<Expr>,
+    },
+}
+impl TypeAnnotation {
+    pub fn named(name: Name) -> Self {
+        Self {
+            span: name.span,
+            kind: TypeAnnotationKind::Named(name),
+        }
+    }
+}
+impl Expr {
+    /// Source-tree children, including required indices, for bounded AST handling.
+    pub(crate) fn children(&self) -> Vec<&Expr> {
+        match &self.kind {
+            ExprKind::Borrow { operand, .. }
+            | ExprKind::Deref(operand)
+            | ExprKind::Move(operand)
+            | ExprKind::Group(operand)
+            | ExprKind::Unary { operand, .. } => vec![operand],
+            ExprKind::Binary { left, right, .. } => vec![left, right],
+            ExprKind::Field { owner, field } => {
+                let mut v = vec![owner.as_ref()];
+                if let ProjectionKind::Index(e) = &field.kind {
+                    v.push(e);
+                }
+                v
+            }
+            ExprKind::Call { arguments, .. } | ExprKind::Array(arguments) => {
+                arguments.iter().collect()
+            }
+            ExprKind::Construct { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
+            _ => vec![],
         }
     }
 }

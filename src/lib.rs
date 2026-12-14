@@ -4,6 +4,7 @@ pub mod ast;
 pub mod backend;
 mod binding_analysis;
 mod cleanup;
+pub mod const_eval;
 #[cfg(all(
     test,
     target_arch = "x86_64",

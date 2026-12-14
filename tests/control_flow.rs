@@ -121,7 +121,7 @@ fn block_and_else_if_nesting_limits_are_diagnostics() {
         cernic::check(&Source::new("deep", text))
             .unwrap_err()
             .message
-            .contains("statement nesting")
+            .contains("nesting")
     );
     let text = format!(
         "fn f() -> unit {{ {} {{ return; }} }}",
@@ -131,6 +131,6 @@ fn block_and_else_if_nesting_limits_are_diagnostics() {
         cernic::check(&Source::new("chain", text))
             .unwrap_err()
             .message
-            .contains("statement nesting")
+            .contains("nesting")
     );
 }
