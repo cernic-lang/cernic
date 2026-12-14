@@ -1,4 +1,4 @@
-use crate::aggregate::ProjectionPath;
+use crate::aggregate::{ProjectionPath, ProjectionStep, Types};
 use crate::{
     ir,
     semantic::Type,
@@ -19,31 +19,32 @@ fn machine_type(ty: Type) -> Option<cl::Type> {
         Type::I32 | Type::U32 => Some(types::I32),
         Type::I64 | Type::U64 => Some(types::I64),
         Type::Bool => Some(types::I8),
-        Type::Unit | Type::Struct(_) => None,
+        Type::Unit | Type::Struct(_) | Type::Array(_) => None,
     }
 }
 fn signed(ty: Type) -> bool {
     matches!(ty, Type::I32 | Type::I64)
 }
-fn components(ty: Type, structs: &[crate::semantic::StructType]) -> Vec<Type> {
-    if let Type::Struct(s) = ty {
-        structs[s]
-            .fields
-            .iter()
-            .flat_map(|(_, t)| components(*t, structs))
+fn components(ty: Type, structs: Types<'_>) -> Vec<Type> {
+    if ty.is_aggregate() {
+        structs
+            .children(ty)
+            .into_iter()
+            .flat_map(|t| components(t, structs))
             .collect()
     } else {
         vec![ty]
     }
 }
+
 fn signature(
     module: &ObjectModule,
     parameters: &[Type],
     result: Type,
-    structs: &[crate::semantic::StructType],
+    structs: Types<'_>,
 ) -> Signature {
     let mut sig = module.make_signature();
-    if matches!(result, Type::Struct(_)) {
+    if result.is_aggregate() {
         sig.params
             .push(AbiParam::new(module.target_config().pointer_type()));
     }
@@ -181,7 +182,7 @@ pub fn object(
     let runtime = runtime(&mut module)?;
     let mut ids = Vec::new();
     for (id, f) in program.program().functions.iter().enumerate() {
-        let sig = signature(&module, &f.parameters, f.result, &program.program().structs);
+        let sig = signature(&module, &f.parameters, f.result, program.program().types());
         ids.push(
             module
                 .declare_function(&format!("__cernic_fn_{id}"), Linkage::Local, &sig)
@@ -196,14 +197,22 @@ pub fn object(
             ids[index],
             function,
             source,
-            &program.program().structs,
+            program.program().types(),
         )?;
     }
     if let Some(entry) = entry {
         if super::executable_entry(program)? != entry {
             return Err("backend implementation error: inconsistent entry identity".into());
         }
-        let sig = signature(&module, &[], Type::I32, &[]);
+        let sig = signature(
+            &module,
+            &[],
+            Type::I32,
+            Types {
+                structs: &[],
+                arrays: &[],
+            },
+        );
         let wrapper = module
             .declare_function("main", Linkage::Export, &sig)
             .map_err(|e| e.to_string())?;
@@ -244,8 +253,8 @@ struct Layout {
     size: u32,
     align_shift: u8,
 }
-fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, String> {
-    let Type::Struct(s) = ty else {
+fn layout(ty: Type, structs: Types<'_>) -> Result<Layout, String> {
+    if !ty.is_aggregate() {
         let size = machine_type(ty).map_or(0, |t| t.bytes());
         return Ok(Layout {
             offsets: vec![0],
@@ -254,13 +263,49 @@ fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, S
             size,
             align_shift: size.max(1).trailing_zeros() as u8,
         });
-    };
+    }
+    if let Type::Array(a) = ty {
+        let a = structs.arrays[a];
+        let child = layout(a.element, structs)?;
+        let alignment = 1u32 << child.align_shift;
+        let size = u32::try_from(a.length)
+            .map_err(|_| "array length too large")?
+            .checked_mul(child.size)
+            .ok_or("array layout too large")?;
+        let size = size.max(alignment); // Minimum aligned storage for a zero-extent root/subobject.
+        if size > crate::aggregate::MAX_LAYOUT_BYTES {
+            return Err("native aggregate layout resource limit exceeded".into());
+        }
+        let mut offsets = Vec::new();
+        for index in 0..a.length {
+            let base = u32::try_from(index)
+                .map_err(|_| "array index too large")?
+                .checked_mul(child.size)
+                .ok_or("array offset too large")?;
+            for offset in &child.offsets {
+                offsets.push(
+                    i32::try_from(base)
+                        .map_err(|_| "array offset too large")?
+                        .checked_add(*offset)
+                        .ok_or("array offset too large")?,
+                );
+            }
+        }
+        return Ok(Layout {
+            offsets,
+            field_offsets: vec![],
+            starts: vec![],
+            size,
+            align_shift: child.align_shift,
+        });
+    }
+    let children = structs.children(ty);
     let mut offset = 0u32;
     let mut alignment = 1u32;
     let mut offsets = Vec::new();
     let mut field_offsets = Vec::new();
     let mut starts = Vec::new();
-    for (_, ty) in &structs[s].fields {
+    for ty in &children {
         let child = layout(*ty, structs)?;
         let align = 1u32 << child.align_shift;
         alignment = alignment.max(align);
@@ -290,9 +335,7 @@ fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, S
     if size > crate::aggregate::MAX_LAYOUT_BYTES {
         return Err("native aggregate layout resource limit exceeded".into());
     }
-    // Only zero-size primitive fields can sit at the end. A nested aggregate
-    // reserves its complete extent (at least one byte), never a clamped prefix.
-    for (index, (_, ty)) in structs[s].fields.iter().enumerate() {
+    for (index, ty) in children.iter().enumerate() {
         if *ty == Type::Unit {
             field_offsets[index] = field_offsets[index].min((size - 1) as i32);
             offsets[starts[index]] = field_offsets[index];
@@ -309,20 +352,42 @@ fn layout(ty: Type, structs: &[crate::semantic::StructType]) -> Result<Layout, S
 fn projection(
     mut ty: Type,
     path: ProjectionPath,
-    structs: &[crate::semantic::StructType],
+    structs: Types<'_>,
     layouts: &[Layout],
 ) -> (i32, usize) {
     let mut offset = 0i32;
-    let mut component = 0;
-    for field in path.as_slice() {
-        let Type::Struct(s) = ty else {
-            unreachable!("validated projection")
+    let mut component = 0usize;
+    for step in path.as_slice() {
+        let (relative, start, next) = match (*step, ty) {
+            (ProjectionStep::Field(field), Type::Struct(s)) => (
+                layouts[s].field_offsets[field],
+                layouts[s].starts[field],
+                structs.structs[s].fields[field].1,
+            ),
+            (ProjectionStep::Index(index), Type::Array(a)) => {
+                let element = structs.arrays[a].element;
+                let child = layout(element, structs).expect("validated layout budget");
+                let offset = index
+                    .checked_mul(child.size as usize)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .expect("validated array layout budget");
+                (
+                    offset,
+                    index
+                        .checked_mul(child.offsets.len())
+                        .expect("validated component budget"),
+                    element,
+                )
+            }
+            _ => unreachable!("validated typed projection"),
         };
         offset = offset
-            .checked_add(layouts[s].field_offsets[*field])
+            .checked_add(relative)
             .expect("validated layout budget");
-        component += layouts[s].starts[*field];
-        ty = structs[s].fields[*field].1;
+        component = component
+            .checked_add(start)
+            .expect("validated component budget");
+        ty = next;
     }
     (offset, component)
 }
@@ -351,37 +416,32 @@ fn read_fields(
 // A conditional effect refers to exactly one place's cleanup state. No raw
 // flag identity or arbitrary flag mutation is exposed by the IR.
 fn destruction_sequence(
-    s: usize,
-    structs: &[crate::semantic::StructType],
-    layouts: &[Layout],
+    ty: Type,
+    structs: Types<'_>,
     ids: &[FuncId],
 ) -> Vec<(FuncId, std::ops::Range<usize>)> {
     fn visit(
-        s: usize,
+        ty: Type,
         base: usize,
-        structs: &[crate::semantic::StructType],
-        layouts: &[Layout],
+        structs: Types<'_>,
         ids: &[FuncId],
         out: &mut Vec<(FuncId, std::ops::Range<usize>)>,
     ) {
-        if let Some(d) = structs[s].destructor {
-            out.push((ids[d], base..base + layouts[s].offsets.len()));
+        if let Type::Struct(s) = ty
+            && let Some(d) = structs.structs[s].destructor
+        {
+            out.push((ids[d], base..base + components(ty, structs).len()));
         }
-        for (index, (_, ty)) in structs[s].fields.iter().enumerate().rev() {
-            if let Type::Struct(child) = ty {
-                visit(
-                    *child,
-                    base + layouts[s].starts[index],
-                    structs,
-                    layouts,
-                    ids,
-                    out,
-                );
+        let mut end = base + components(ty, structs).len();
+        for child in structs.children(ty).into_iter().rev() {
+            end -= components(child, structs).len();
+            if child.is_aggregate() {
+                visit(child, end, structs, ids, out);
             }
         }
     }
     let mut out = Vec::new();
-    visit(s, 0, structs, layouts, ids, &mut out);
+    visit(ty, 0, structs, ids, &mut out);
     out
 }
 fn destroy_place(
@@ -418,7 +478,7 @@ fn lower_function(
     id: FuncId,
     f: &ir::Function,
     source: &Source,
-    structs: &[crate::semantic::StructType],
+    structs: Types<'_>,
 ) -> Result<(), String> {
     let mut ctx = module.make_context();
     ctx.func.signature = signature(module, &f.parameters, f.result, structs);
@@ -427,7 +487,7 @@ fn lower_function(
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
     let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
     b.append_block_params_for_function_params(blocks[f.entry.0]);
-    let mut machine_index = usize::from(matches!(f.result, Type::Struct(_)));
+    let mut machine_index = usize::from(f.result.is_aggregate());
     let parameters: Vec<_> = f
         .parameters
         .iter()
@@ -449,7 +509,7 @@ fn lower_function(
         .places
         .iter()
         .map(|p| {
-            if matches!(p.ty, Type::Struct(_)) {
+            if p.ty.is_aggregate() {
                 components(p.ty, structs)
                     .into_iter()
                     .map(|t| machine_type(t).map(|t| b.declare_var(t)))
@@ -464,11 +524,13 @@ fn lower_function(
         .iter()
         .map(|p| layout(p.ty, structs))
         .collect::<Result<Vec<_>, _>>()?;
-    let struct_layouts = (0..structs.len())
-        .map(|s| layout(Type::Struct(s), structs))
+    let struct_layouts = structs
+        .all()
+        .map(|ty| layout(ty, structs))
         .collect::<Result<Vec<_>, _>>()?;
-    let destruction_sequences: Vec<_> = (0..structs.len())
-        .map(|s| destruction_sequence(s, structs, &struct_layouts, ids))
+    let destruction_sequences: Vec<_> = structs
+        .all()
+        .map(|ty| destruction_sequence(ty, structs, ids))
         .collect();
     let mut slots = vec![None; f.places.len()];
     for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
@@ -533,8 +595,8 @@ fn lower_function(
                 _ => None,
             };
             if let Some((p, conditional)) = destruction
-                && let Type::Struct(s) = f.places[p.0].ty
-                && crate::aggregate::needs_drop(Type::Struct(s), structs)
+                && let Some(s) = structs.index(f.places[p.0].ty)
+                && crate::aggregate::needs_drop(f.places[p.0].ty, structs)
             {
                 destroy_place(
                     &mut b,
@@ -590,7 +652,7 @@ fn lower_function(
             let aggregate_type = instruction
                 .result
                 .map(|v| v.ty)
-                .filter(|t| matches!(t, Type::Struct(_)));
+                .filter(|t| t.is_aggregate());
             if let Some(ty) = aggregate_type {
                 let fields = match &instruction.kind {
                     ir::InstructionKind::Parameter(i) => {
@@ -613,7 +675,10 @@ fn lower_function(
                         &aggregate_variables[p.0],
                         &components(ty, structs),
                     ),
-                    ir::InstructionKind::Construct { fields, .. } => fields
+                    ir::InstructionKind::Construct { fields, .. }
+                    | ir::InstructionKind::Array {
+                        elements: fields, ..
+                    } => fields
                         .iter()
                         .flat_map(|v| {
                             aggregates
@@ -712,6 +777,14 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                ir::InstructionKind::Length(p) => {
+                    let ty = f.places[p.0].ty;
+                    let Type::Array(a) = ty.referent().unwrap_or(ty) else {
+                        unreachable!("validated length query");
+                    };
+                    Some(b.ins().iconst(types::I64, structs.arrays[a].length as i64))
+                }
+
                 ir::InstructionKind::Borrow { place, field, .. } => {
                     let offset =
                         projection(f.places[place.0].ty, *field, structs, &struct_layouts).0;
@@ -859,7 +932,9 @@ fn lower_function(
                         }
                     })
                 }
-                ir::InstructionKind::Construct { .. } => unreachable!("aggregate handled above"),
+                ir::InstructionKind::Construct { .. } | ir::InstructionKind::Array { .. } => {
+                    unreachable!("aggregate handled above")
+                }
                 ir::InstructionKind::Field { owner, field } => aggregate_variables[owner.0]
                     [projection(f.places[owner.0].ty, *field, structs, &struct_layouts).1]
                     .map(|v| {

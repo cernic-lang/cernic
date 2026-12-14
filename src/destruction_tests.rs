@@ -516,3 +516,58 @@ fn recursive_zero_payload_destruction_keeps_distinct_obligations() {
     assert!(output.status.success());
     assert_eq!(events, [1, 8, 7, 7]);
 }
+#[test]
+fn array_cleanup_follows_source_construction_and_recursive_reverse_indices() {
+    let text = "struct R{id:i32} drop R(self){record(self.id);} struct C{id:i32,items:[R;2]} drop C(self){record(self.id*100);} struct O{first:R,cells:[C;2]} drop O(self){record(900);} fn record(n:i32)->unit{return;} fn make(n:i32)->R{record(n+1000);return R{id:n};} fn main()->unit{let o:O=O{cells:[C{id:1,items:[make(1),make(2)]},C{id:2,items:[make(3),make(4)]}],first:make(8)};return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(
+        events,
+        [1001, 1002, 1003, 1004, 1008, 900, 200, 4, 3, 100, 2, 1, 8]
+    );
+    let text = "struct R{id:i32} drop R(self){record(self.id);} struct O{items:[R;2]} fn record(n:i32)->unit{return;} fn make()->[R;2]{return [R{id:1},R{id:2}];} fn transfer(a:[R;2])->[R;2]{return move a;} fn main()->unit{let a:[R;2]=make();let o:O=O{items:transfer(move a)};record(0);drop o;make();return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [0, 2, 1, 2, 1]);
+}
+#[test]
+fn array_cleanup_conditional_replacement_mutation_and_pending_initializers() {
+    let text = "struct R{id:i32,flag:bool} drop R(self){record(self.id);} fn record(n:i32)->unit{return;} fn flag()->bool{record(9);return true;} fn make(n:i32)->R{record(n+100);return R{id:n,flag:true};} fn run(yes:bool)->unit{var a:[R;2];if yes{a=[make(1),R{id:2,flag:false||flag()}];a[0].id=3;let r:&mut i32=&mut a[1].id;*r=4;}a=[make(5),make(6)];let p:&mut [R;2]=&mut a;p[0].id=7;return;} fn optional(yes:bool)->unit{var a:[R;1];if yes{a=[R{id:8,flag:true}];}return;} fn main()->unit{run(true);run(false);optional(false);optional(true);return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [101, 9, 105, 106, 4, 3, 6, 7, 105, 106, 6, 7, 8]);
+    let text = "struct R{id:i32} drop R(self){record(self.id);} fn record(n:i32)->unit{return;} fn main()->unit{var i:i32=0;loop{var a:[R;1];if i==0{a=[R{id:1}];i=1;continue;}break;}return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [1]);
+}
+#[test]
+fn array_cleanup_precedes_borrowed_delivery_and_empty_arrays_have_no_elements() {
+    let text = "struct E{u:unit} drop E(self){record(7);} struct O{empty:[E;0],items:[E;3]} fn record(n:i32)->unit{return;} fn unit()->unit{return;} fn empty(a:[E;0])->[E;0]{return move a;} fn f(a:&mut [i32;2])->&mut i32 from a[1]{let local:O=O{empty:empty([]),items:[E{u:unit()},E{u:unit()},E{u:unit()}]};{let p:&mut [i32;2]=&mut *a;return &mut p[1];}} fn main()->unit{var a:[i32;2]=[0,42];let r:&mut i32=f(&mut a);record(*r);let empty:[E;0]=empty([]);drop empty;return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [7, 7, 7, 42]);
+}
+#[test]
+fn array_panics_stop_recursive_cleanup_replacement_and_return_delivery() {
+    for (body, expected) in [
+        (
+            "var a:[R;3]=[R{id:1},R{id:2},R{id:3}];a=[R{id:4},R{id:5},R{id:6}];record(999);return;",
+            vec![3, 2],
+        ),
+        ("let a:O=O{items:[R{id:1},R{id:3}]};return;", vec![100]),
+        (
+            "let a:[i32;1]=[42];let r:&i32=f(&a);record(*r);return;",
+            vec![3, 2],
+        ),
+        ("let a:[R;2]=[R{id:1},R{id:1/0}];return;", vec![]),
+    ] {
+        let text = format!(
+            "struct R{{id:i32}} drop R(self){{record(self.id);if self.id==2{{let fail:i32=1/0;}}}} struct O{{items:[R;2]}} drop O(self){{record(100);let fail:i32=1/0;}} fn record(n:i32)->unit{{return;}} fn f(a:&[i32;1])->&i32 from a[0]{{let local:[R;3]=[R{{id:1}},R{{id:2}},R{{id:3}}];return &a[0];}} fn main()->unit{{{body}}}"
+        );
+        let (events, output) = native(&text);
+        assert!(!output.status.success());
+        assert_eq!(events, expected);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
+    }
+}

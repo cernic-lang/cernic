@@ -80,6 +80,7 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
         functions.push(builder.function);
     }
     Ok(Program {
+        arrays: checked.arrays.clone(),
         functions,
         structs: checked.structs.clone(),
     })
@@ -317,7 +318,7 @@ impl Builder {
             }
             ast::StatementKind::Call(expr) => {
                 let value = self.expression(expr)?;
-                if matches!(value.ty, Type::Struct(_)) {
+                if value.ty.is_aggregate() {
                     let place = self.save(value, expr.span)?;
                     self.effect(InstructionKind::Destroy(place), expr.span)?;
                 }
@@ -541,6 +542,28 @@ impl Builder {
                 ty,
                 expr.span,
             )?,
+            ast::ExprKind::Array(elements) => {
+                let Type::Array(array) = ty else {
+                    return Err(bug("array literal type"));
+                };
+                let mut saved = Vec::new();
+                for expr in elements {
+                    let value = self.expression(expr)?;
+                    saved.push((self.save(value, expr.span)?, expr.span));
+                }
+                let mut values = Vec::new();
+                for (place, span) in saved {
+                    values.push(self.load(place, span)?.id);
+                }
+                self.emit(
+                    InstructionKind::Array {
+                        array,
+                        elements: values,
+                    },
+                    ty,
+                    expr.span,
+                )?
+            }
             ast::ExprKind::Construct { fields, .. } => {
                 let Type::Struct(nominal) = ty else {
                     return Err(bug("constructor type"));
@@ -567,6 +590,9 @@ impl Builder {
                 )?
             }
             ast::ExprKind::Field { owner, field } => {
+                if let Some(Resolution::Length(local)) = self.records.uses.get(&expr.span) {
+                    return self.emit(InstructionKind::Length(PlaceId(*local)), ty, expr.span);
+                }
                 let owner = self.records.place(owner.span)?;
                 let Some(Resolution::Field(_, field)) = self.records.uses.get(&field.span) else {
                     return Err(bug("field resolution"));

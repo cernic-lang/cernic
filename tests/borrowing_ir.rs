@@ -78,6 +78,7 @@ fn place(ty: Type) -> Place {
 }
 fn base(mutable: bool) -> Program {
     Program {
+        arrays: vec![],
         structs: vec![],
         functions: vec![Function {
             borrowed_return: None,
@@ -185,14 +186,109 @@ fn nested_fixture(mut p: Program) -> Program {
     }
     p
 }
+// Reinterpret a homogeneous nominal fixture root as a structural array. This
+// preserves independent IR control flow while replacing each root Field step
+// with an Index step; embedding first also exercises mixed paths.
+fn array_fixture(mut p: Program) -> Program {
+    use cernic::aggregate::{ProjectionPath as Path, ProjectionStep};
+    let fields = &p.structs[0].fields;
+    let element = fields[0].1;
+    assert!(fields.iter().all(|(_, t)| *t == element));
+    let array = p.arrays.len();
+    p.arrays.push(cernic::semantic::ArrayType {
+        element,
+        length: fields.len(),
+    });
+    let convert = |ty: Type| match ty {
+        Type::Struct(0) => Type::Array(array),
+        Type::Reference {
+            mutable,
+            to: cernic::semantic::Referent::Struct(0),
+        } => Type::Array(array).reference(mutable).unwrap(),
+        _ => ty,
+    };
+    let path = |p: &mut Path| {
+        let mut new = Path::EMPTY;
+        for (i, step) in p.as_slice().iter().enumerate() {
+            let step = if i == 0 {
+                let ProjectionStep::Field(n) = step else {
+                    panic!("nominal fixture");
+                };
+                ProjectionStep::Index(*n)
+            } else {
+                *step
+            };
+            new = new.append(Path::step(step)).unwrap();
+        }
+        *p = new;
+    };
+    for f in &mut p.functions {
+        if let Some(c) = &mut f.borrowed_return
+            && f.parameters[c.origin_parameter].referent() == Some(Type::Struct(0))
+        {
+            path(&mut c.field);
+        }
+        for b in &mut f.blocks {
+            for i in &mut b.instructions {
+                let target = match &mut i.kind {
+                    InstructionKind::Borrow { place, field, .. }
+                    | InstructionKind::ProtectField { place, field } => Some((*place, field)),
+                    InstructionKind::Field { owner, field }
+                    | InstructionKind::WriteField { owner, field, .. } => Some((*owner, field)),
+                    InstructionKind::Reborrow { parent, field, .. } => Some((*parent, field)),
+                    InstructionKind::ReadRef { reference, field }
+                    | InstructionKind::WriteRef {
+                        reference, field, ..
+                    }
+                    | InstructionKind::ProtectRefField { reference, field } => {
+                        Some((*reference, field))
+                    }
+                    _ => None,
+                };
+                if let Some((place, p)) = target {
+                    let ty = f.places[place.0].ty;
+                    if ty.referent().unwrap_or(ty) == Type::Struct(0) {
+                        path(p);
+                    }
+                }
+                if let InstructionKind::Construct { nominal: 0, fields } = &mut i.kind {
+                    i.kind = InstructionKind::Array {
+                        array,
+                        elements: std::mem::take(fields),
+                    };
+                }
+                if let Some(v) = &mut i.result {
+                    v.ty = convert(v.ty);
+                }
+            }
+        }
+        for ty in &mut f.parameters {
+            *ty = convert(*ty);
+        }
+        f.result = convert(f.result);
+        for p in &mut f.places {
+            p.ty = convert(p.ty);
+        }
+    }
+    p
+}
 fn deep_accepts(p: &Program) {
     validate(p).unwrap();
+    validate(&array_fixture(p.clone())).unwrap();
+    validate(&array_fixture(nested_fixture(p.clone()))).unwrap();
     let nested = nested_fixture(p.clone());
     validate(&nested).unwrap();
     validate(&nested_fixture(nested)).unwrap();
 }
 fn deep_rejects(p: &Program, reason: &str) {
     rejects(p, reason);
+    let indexed_reason = if reason == "field" {
+        "out of bounds"
+    } else {
+        reason
+    };
+    rejects(&array_fixture(p.clone()), indexed_reason);
+    rejects(&array_fixture(nested_fixture(p.clone())), reason);
     let nested = nested_fixture(p.clone());
     rejects(&nested, reason);
     rejects(&nested_fixture(nested), reason);
@@ -1015,6 +1111,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
 }
 fn returning_program(mutable: bool) -> Program {
     Program {
+        arrays: vec![],
         functions: vec![returned_function(mutable, false)],
         structs: vec![],
     }
@@ -1509,6 +1606,7 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
     ] {
         for (input_mutable, result_mutable) in [(false, false), (true, true), (true, false)] {
             let mut p = Program {
+                arrays: vec![],
                 functions: vec![returned_function(
                     input_mutable,
                     input_mutable != result_mutable,
@@ -1704,6 +1802,7 @@ fn projected_function(mutable: bool, output_mutable: bool) -> Function {
 fn raw_projected_signature_and_actual_return_region() {
     for (input, output) in [(false, false), (true, false), (true, true)] {
         let p = Program {
+            arrays: vec![],
             structs: vec![point_type()],
             functions: vec![projected_function(input, output)],
         };
@@ -1730,6 +1829,7 @@ fn raw_projected_signature_and_actual_return_region() {
         deep_rejects(&bad, "contract");
     }
     let mut p = Program {
+        arrays: vec![],
         structs: vec![point_type()],
         functions: vec![projected_function(false, false)],
     };
@@ -2151,6 +2251,7 @@ fn projected_scope_instances_and_entry_capabilities_do_not_revive() {
     p.functions[0].blocks[1].instructions.insert(6, last);
     deep_accepts(&p);
     let mut p = Program {
+        arrays: vec![],
         structs: vec![point_type()],
         functions: vec![projected_function(true, true)],
     };
@@ -2169,6 +2270,7 @@ fn recursive_owner() -> Program {
     receiver.kind = PlaceKind::Receiver;
     receiver.mutable = false;
     Program {
+        arrays: vec![],
         structs: vec![
             cernic::semantic::StructType {
                 name: "Resource".into(),
@@ -2445,6 +2547,7 @@ fn raw_nested_graphs_and_expansion_limits_precede_body_analysis() {
         destructor: None,
     };
     let mut p = Program {
+        arrays: vec![],
         functions: vec![],
         structs: vec![structure(
             "A".into(),
@@ -2541,7 +2644,7 @@ fn raw_intermediate_aggregate_reborrows_compose_relative_paths() {
         if let InstructionKind::Borrow { field, mutable, .. } = i.kind {
             i.kind = InstructionKind::Reborrow {
                 parent: PlaceId(3),
-                field: Path::single(field.as_slice()[1]),
+                field: Path::step(field.as_slice()[1]),
                 mutable,
             };
         }
@@ -2607,6 +2710,7 @@ fn raw_intermediate_aggregate_reborrows_compose_relative_paths() {
         .ty = Type::Struct(1);
     rejects(&bad, "aggregate field extraction");
     let mut p = nested_fixture(Program {
+        arrays: vec![],
         structs: vec![point_type()],
         functions: vec![projected_function(true, true)],
     });
@@ -2622,4 +2726,418 @@ fn raw_intermediate_aggregate_reborrows_compose_relative_paths() {
     p.structs[2].name = "SameShapeDifferentIdentity".into();
     p.functions[0].result = Type::Struct(2).reference(true).unwrap();
     rejects(&p, "referent must match");
+}
+
+fn array_owner() -> Program {
+    let mut p = recursive_owner();
+    p.arrays.push(cernic::semantic::ArrayType {
+        element: Type::Struct(0),
+        length: 2,
+    });
+    let f = &mut p.functions[0];
+    f.places[0].ty = Type::Array(0);
+    f.blocks[0].instructions[3] = value(
+        3,
+        Type::Array(0),
+        InstructionKind::Array {
+            array: 0,
+            elements: vec![ValueId(1), ValueId(2)],
+        },
+    );
+    p
+}
+#[test]
+fn raw_array_tables_require_canonical_valid_acyclic_bounded_types() {
+    use cernic::semantic::ArrayType as A;
+    let mut p = Program {
+        structs: vec![],
+        functions: vec![],
+        arrays: vec![A {
+            element: Type::I32,
+            length: 0,
+        }],
+    };
+    validate(&p).unwrap();
+    p.arrays.push(p.arrays[0]);
+    rejects(&p, "noncanonical duplicate");
+    p.arrays[1].element = Type::Bool;
+    validate(&p).unwrap();
+    for bad in [Type::Array(usize::MAX), Type::Struct(usize::MAX), r(false)] {
+        p.arrays[0].element = bad;
+        rejects(
+            &p,
+            if bad.referent().is_some() {
+                "reference fields or array elements"
+            } else {
+                "invalid nominal"
+            },
+        );
+    }
+    p.arrays[0].element = Type::Array(0);
+    rejects(&p, "recursive by-value");
+    p.arrays[0].element = Type::Array(1);
+    p.arrays[1].element = Type::Array(0);
+    rejects(&p, "recursive by-value");
+    p.arrays = vec![A {
+        element: Type::Struct(0),
+        length: 0,
+    }];
+    p.structs = vec![cernic::semantic::StructType {
+        name: "Cycle".into(),
+        fields: vec![("array".into(), Type::Array(0))],
+        destructor: None,
+    }];
+    rejects(&p, "recursive by-value");
+    p.structs[0].fields[0].1 = Type::I32;
+    validate(&p).unwrap();
+    p.arrays[0].length = usize::MAX;
+    rejects(&p, "array length resource limit");
+    p.arrays[0].length = 1025;
+    rejects(&p, "component resource limit");
+    p.arrays = vec![
+        A {
+            element: Type::Unit,
+            length: 0,
+        },
+        A {
+            element: Type::Array(0),
+            length: 4095,
+        },
+    ];
+    validate(&p).unwrap();
+    p.arrays[1].length = 4096;
+    rejects(&p, "array length resource limit");
+    p.arrays[1].length = 4095;
+    p.functions.push(base(false).functions.remove(0));
+    p.functions[0].parameters = vec![Type::Array(0); 1024];
+    rejects(&p, "function component resource limit");
+}
+#[test]
+fn raw_array_construction_consumes_owned_and_zero_component_values() {
+    let p = array_owner();
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    let mut consumer = bad.functions[1].clone();
+    consumer.name = "consume".into();
+    consumer.places[0].kind = PlaceKind::Parameter(0);
+    consumer.blocks[0].instructions = vec![
+        value(0, Type::Struct(0), InstructionKind::Parameter(0)),
+        op(InstructionKind::Initialize {
+            place: PlaceId(0),
+            value: ValueId(0),
+        }),
+        op(InstructionKind::Cleanup(PlaceId(0))),
+    ];
+    bad.functions.push(consumer);
+    bad.functions[0].blocks[0].instructions.insert(
+        4,
+        value(
+            4,
+            Type::Unit,
+            InstructionKind::Call {
+                function: FunctionId(2),
+                arguments: vec![ValueId(1)],
+            },
+        ),
+    );
+    rejects(&bad, "consumed twice");
+    // A separately constructed argument is a valid counterpart.
+    bad.functions[0].blocks[0].instructions.insert(
+        4,
+        value(
+            5,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0)],
+            },
+        ),
+    );
+    if let InstructionKind::Call { arguments, .. } =
+        &mut bad.functions[0].blocks[0].instructions[5].kind
+    {
+        arguments[0] = ValueId(5);
+    }
+    validate(&bad).unwrap();
+
+    for elements in [
+        vec![],
+        vec![ValueId(1)],
+        vec![ValueId(1), ValueId(2), ValueId(1)],
+    ] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions[3].kind =
+            InstructionKind::Array { array: 0, elements };
+        rejects(&bad, "initializer count");
+    }
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[3].kind = InstructionKind::Array {
+        array: 0,
+        elements: vec![ValueId(0), ValueId(2)],
+    };
+    rejects(&bad, "initializer type");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[3].kind = InstructionKind::Array {
+        array: 0,
+        elements: vec![ValueId(1), ValueId(1)],
+    };
+    rejects(&bad, "consumed twice");
+    let mut bad = p.clone();
+    bad.functions[0].places.push(place(Type::Struct(0)));
+    bad.functions[0].blocks[0].instructions.insert(
+        4,
+        op(InstructionKind::Initialize {
+            place: PlaceId(1),
+            value: ValueId(1),
+        }),
+    );
+    rejects(&bad, "consumed twice");
+    let mut bad = p.clone();
+    bad.functions[0].result = Type::Struct(0);
+    bad.functions[0].blocks[0].terminator.as_mut().unwrap().kind =
+        TerminatorKind::Return(Some(ValueId(1)));
+    rejects(&bad, "consumed twice");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.truncate(4);
+    rejects(&bad, "no transfer or destruction");
+    bad.functions[0].blocks[0]
+        .instructions
+        .push(op(InstructionKind::EndExpression));
+    rejects(&bad, "outstanding owned intermediate");
+    // No machine components and no destructor obligations still do not permit
+    // unsupported array copying or duplicate ownership transfer in this compiler.
+    let mut empty = p;
+    empty.arrays.push(cernic::semantic::ArrayType {
+        element: Type::Unit,
+        length: 0,
+    });
+    empty.arrays[0].element = Type::Array(1);
+    for id in [1, 2] {
+        empty.functions[0].blocks[0].instructions[id] = value(
+            id,
+            Type::Array(1),
+            InstructionKind::Array {
+                array: 1,
+                elements: vec![],
+            },
+        );
+    }
+    empty.functions[0].blocks[0].instructions[4] = store(0, 3);
+    empty.functions[0].blocks[0].instructions.pop();
+    validate(&empty).unwrap();
+    if let InstructionKind::Array { elements, .. } =
+        &mut empty.functions[0].blocks[0].instructions[3].kind
+    {
+        elements[1] = ValueId(1);
+    }
+    rejects(&empty, "consumed twice");
+}
+#[test]
+fn raw_array_cleanup_and_length_are_independent_of_machine_payload() {
+    let p = array_owner();
+    validate(&p).unwrap();
+    let mut conditional = p.clone();
+    let mut initialized = conditional.functions[0].blocks[0].instructions.clone();
+    initialized.pop();
+    conditional.functions[0].blocks = vec![
+        block(
+            vec![value(
+                10,
+                Type::Bool,
+                InstructionKind::Const(Constant::Boolean(true)),
+            )],
+            TerminatorKind::Branch {
+                condition: ValueId(10),
+                then_block: BlockId(1),
+                else_block: BlockId(2),
+            },
+        ),
+        block(initialized, TerminatorKind::Jump(BlockId(3))),
+        block(vec![], TerminatorKind::Jump(BlockId(3))),
+        block(
+            vec![op(InstructionKind::CleanupIf(PlaceId(0)))],
+            TerminatorKind::Return(None),
+        ),
+    ];
+    validate(&conditional).unwrap();
+    conditional.functions[0].blocks[3].instructions[0].kind = InstructionKind::Cleanup(PlaceId(0));
+    rejects(&conditional, "uninitialized");
+    let mut replacement = p.clone();
+    let f = &mut replacement.functions[0];
+    f.places[0].kind = PlaceKind::Local;
+    f.places[0].name = Some("array".into());
+    f.blocks[0]
+        .instructions
+        .insert(0, op(InstructionKind::Declare(PlaceId(0))));
+    f.blocks[0].instructions.splice(
+        6..6,
+        [
+            op(InstructionKind::Protect(PlaceId(0))),
+            value(
+                4,
+                Type::Struct(0),
+                InstructionKind::Construct {
+                    nominal: 0,
+                    fields: vec![ValueId(0)],
+                },
+            ),
+            value(
+                5,
+                Type::Struct(0),
+                InstructionKind::Construct {
+                    nominal: 0,
+                    fields: vec![ValueId(0)],
+                },
+            ),
+            value(
+                6,
+                Type::Array(0),
+                InstructionKind::Array {
+                    array: 0,
+                    elements: vec![ValueId(4), ValueId(5)],
+                },
+            ),
+            op(InstructionKind::Replace {
+                place: PlaceId(0),
+                value: ValueId(6),
+                conditional: false,
+            }),
+        ],
+    );
+    validate(&replacement).unwrap();
+    let mut bad = replacement.clone();
+    bad.functions[0].blocks[0].instructions[10].kind = InstructionKind::Replace {
+        place: PlaceId(0),
+        value: ValueId(6),
+        conditional: true,
+    };
+    rejects(&bad, "occupancy mode");
+    replacement.functions[0].blocks[0].instructions[10].kind = InstructionKind::Initialize {
+        place: PlaceId(0),
+        value: ValueId(6),
+    };
+    rejects(&replacement, "overwrite a live owner");
+
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[4] = store(0, 3);
+    rejects(&bad, "generic store");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.pop();
+    rejects(&bad, "outstanding destruction obligation");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[5] = op(InstructionKind::CleanupIf(PlaceId(0)));
+    rejects(&bad, "mixed active occupancy");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0]
+        .instructions
+        .insert(5, op(InstructionKind::EndExpression));
+    rejects(&bad, "outstanding temporary owner");
+    let mut empty = p;
+    empty.arrays[0].length = 0;
+    empty.functions[0].blocks[0].instructions = vec![
+        value(
+            0,
+            Type::Array(0),
+            InstructionKind::Array {
+                array: 0,
+                elements: vec![],
+            },
+        ),
+        store(0, 0),
+    ];
+    validate(&empty).unwrap();
+    empty.functions[0].blocks[0]
+        .instructions
+        .push(op(InstructionKind::Cleanup(PlaceId(0))));
+    rejects(&empty, "invalid automatic cleanup owner");
+    let mut length = empty;
+    let f = &mut length.functions[0];
+    f.places[0].kind = PlaceKind::Local;
+    f.places[0].name = Some("array".into());
+    f.result = Type::U64;
+    f.blocks[0] = block(
+        vec![
+            op(InstructionKind::Declare(PlaceId(0))),
+            value(0, Type::U64, InstructionKind::Length(PlaceId(0))),
+        ],
+        TerminatorKind::Return(Some(ValueId(0))),
+    );
+    validate(&length).unwrap();
+    let mut bad = length.clone();
+    bad.functions[0].blocks[0].instructions.remove(0);
+    rejects(&bad, "inactive");
+    let mut bad = length.clone();
+    bad.functions[0].places[0].ty = Type::Array(0).reference(false).unwrap();
+    rejects(&bad, "initialized reference descriptor");
+    let mut bad = length.clone();
+    bad.functions[0].places[0].ty = Type::I32;
+    rejects(&bad, "length requires an array");
+    length.functions[0].blocks[0].instructions[1]
+        .result
+        .as_mut()
+        .unwrap()
+        .ty = Type::I32;
+    rejects(&length, "type");
+}
+#[test]
+fn raw_typed_index_paths_reject_kind_bounds_and_parent_expansion() {
+    use cernic::aggregate::ProjectionPath as P;
+    let p = array_fixture(field_program());
+    validate(&p).unwrap();
+    for path in [
+        P::single(0),
+        P::index(2),
+        P::index(usize::MAX),
+        P::index(0).append(P::index(0)).unwrap(),
+    ] {
+        let mut bad = p.clone();
+        if let InstructionKind::Borrow { field, .. } =
+            &mut bad.functions[0].blocks[0].instructions[3].kind
+        {
+            *field = path;
+        }
+        rejects(
+            &bad,
+            if path == P::single(0) {
+                "nominal struct"
+            } else if path.as_slice().len() == 2 {
+                "requires an array"
+            } else {
+                "out of bounds"
+            },
+        );
+    }
+    let mut bad = field_program();
+    if let InstructionKind::Borrow { field, .. } =
+        &mut bad.functions[0].blocks[0].instructions[3].kind
+    {
+        *field = P::index(0);
+    }
+    rejects(&bad, "requires an array");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0]
+        .instructions
+        .insert(7, op(InstructionKind::Destroy(PlaceId(0))));
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.insert(
+        5,
+        value(
+            30,
+            Type::Array(0).reference(true).unwrap(),
+            InstructionKind::Reborrow {
+                parent: PlaceId(1),
+                field: P::EMPTY,
+                mutable: true,
+            },
+        ),
+    );
+    rejects(&bad, "type");
+    let mut bad = p;
+    bad.functions[0].blocks[0].instructions[3]
+        .result
+        .as_mut()
+        .unwrap()
+        .ty = Type::I64.reference(true).unwrap();
+    rejects(&bad, "type");
 }

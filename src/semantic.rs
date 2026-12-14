@@ -1,4 +1,4 @@
-use crate::aggregate::ProjectionPath;
+use crate::aggregate::{ProjectionPath, ProjectionStep, Types};
 use crate::{
     ast::*,
     diagnostics::{Diagnostic, Phase},
@@ -6,7 +6,7 @@ use crate::{
 };
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Reference { mutable: bool, to: Referent },
     I32,
@@ -16,9 +16,10 @@ pub enum Type {
     Bool,
     Unit,
     Struct(usize),
+    Array(usize),
 }
 /// A reference cannot itself be a referent in this milestone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Referent {
     I32,
     I64,
@@ -27,6 +28,7 @@ pub enum Referent {
     Bool,
     Unit,
     Struct(usize),
+    Array(usize),
 }
 impl Referent {
     pub fn ty(self) -> Type {
@@ -38,6 +40,7 @@ impl Referent {
             Self::Bool => Type::Bool,
             Self::Unit => Type::Unit,
             Self::Struct(s) => Type::Struct(s),
+            Self::Array(a) => Type::Array(a),
         }
     }
 }
@@ -51,6 +54,7 @@ impl Type {
             Self::Bool => Referent::Bool,
             Self::Unit => Referent::Unit,
             Self::Struct(s) => Referent::Struct(s),
+            Self::Array(a) => Referent::Array(a),
             Self::Reference { .. } => return None,
         };
         Some(Self::Reference { mutable, to })
@@ -62,10 +66,14 @@ impl Type {
             None
         }
     }
+    pub fn is_aggregate(self) -> bool {
+        matches!(self, Self::Struct(_) | Self::Array(_))
+    }
+    /// Compiler-supported copying; structural array Copy remains deferred.
     pub fn is_copy(self) -> bool {
         !matches!(
             self,
-            Self::Struct(_) | Self::Reference { mutable: true, .. }
+            Self::Struct(_) | Self::Array(_) | Self::Reference { mutable: true, .. }
         )
     }
     pub fn is_integer(self) -> bool {
@@ -87,6 +95,9 @@ impl std::fmt::Display for Type {
         if let Self::Reference { mutable, to } = self {
             return write!(f, "&{}{}", if *mutable { "mut " } else { "" }, to.ty());
         }
+        if let Self::Array(id) = self {
+            return write!(f, "array#{id}");
+        }
         if let Self::Struct(id) = self {
             return write!(f, "struct#{id}");
         }
@@ -97,7 +108,7 @@ impl std::fmt::Display for Type {
             Self::U64 => "u64",
             Self::Bool => "bool",
             Self::Unit => "unit",
-            Self::Struct(_) => unreachable!(),
+            Self::Struct(_) | Self::Array(_) => unreachable!(),
             Self::Reference { .. } => unreachable!(),
         })
     }
@@ -119,20 +130,58 @@ pub struct BorrowedReturnContract {
 
 pub(crate) fn projected_type(
     mut ty: Type,
-    field: ProjectionPath,
-    structs: &[StructType],
+    path: ProjectionPath,
+    types: Types<'_>,
 ) -> Result<Type, &'static str> {
-    for index in field.as_slice() {
-        let Type::Struct(s) = ty else {
-            return Err("field projection requires a nominal struct");
+    for step in path.as_slice() {
+        ty = match (*step, ty) {
+            (ProjectionStep::Field(n), Type::Struct(s)) => types
+                .structs
+                .get(s)
+                .and_then(|s| s.fields.get(n))
+                .map(|(_, t)| *t)
+                .ok_or("invalid field identity")?,
+            (ProjectionStep::Index(n), Type::Array(a)) => {
+                let a = types.arrays.get(a).ok_or("invalid array type identity")?;
+                if n >= a.length {
+                    return Err("array index out of bounds");
+                }
+                a.element
+            }
+            (ProjectionStep::Field(_), _) => {
+                return Err("field projection requires a nominal struct");
+            }
+            (ProjectionStep::Index(_), _) => return Err("index projection requires an array"),
         };
-        ty = structs
-            .get(s)
-            .and_then(|s| s.fields.get(*index))
-            .map(|(_, t)| *t)
-            .ok_or("invalid field identity")?;
     }
     Ok(ty)
+}
+fn resolve_projection(
+    ty: Type,
+    field: &Projection,
+    types: Types<'_>,
+) -> Result<(ProjectionStep, Type), Diagnostic> {
+    let step = match field {
+        Projection::Index(n) => ProjectionStep::Index(
+            n.text
+                .parse()
+                .map_err(|_| error(n.span, "unrepresentable array index"))?,
+        ),
+        Projection::Field(n) => {
+            let Type::Struct(s) = ty else {
+                return Err(error(n.span, "field access requires a struct"));
+            };
+            let index = types.structs[s]
+                .fields
+                .iter()
+                .position(|(name, _)| name == &n.text)
+                .ok_or_else(|| error(n.span, "unknown field"))?;
+            ProjectionStep::Field(index)
+        }
+    };
+    let result =
+        projected_type(ty, ProjectionPath::step(step), types).map_err(|e| error(field.span, e))?;
+    Ok((step, result))
 }
 
 /// Shared by signature resolution and raw IR validation; never infers a contract.
@@ -140,7 +189,7 @@ pub(crate) fn validate_return_contract(
     parameters: &[Type],
     result: Type,
     contract: Option<BorrowedReturnContract>,
-    structs: &[StructType],
+    types: Types<'_>,
 ) -> Result<(), &'static str> {
     let Type::Reference { mutable, to } = result else {
         return if contract.is_some() {
@@ -160,7 +209,7 @@ pub(crate) fn validate_return_contract(
     else {
         return Err("borrowed return origin must be a reference parameter");
     };
-    if projected_type(input_to.ty(), contract.field, structs)? != to.ty() {
+    if projected_type(input_to.ty(), contract.field, types)? != to.ty() {
         return Err("borrowed return referent must match its origin parameter");
     }
     if mutable && !input_mutable {
@@ -186,6 +235,7 @@ pub enum Resolution {
     Function(usize),
     Local(usize),
     Field(usize, Box<ProjectionPath>),
+    Length(usize),
 }
 #[derive(Debug, Clone)]
 pub struct ResolvedUse {
@@ -218,8 +268,14 @@ pub struct StructType {
     pub name: String,
     pub fields: Vec<(String, Type)>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayType {
+    pub element: Type,
+    pub length: usize,
+}
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
+    pub arrays: Vec<ArrayType>,
     pub structs: Vec<StructType>,
     pub syntax: Program,
     /// Function IDs are indices in these parallel vectors and syntax.functions.
@@ -230,7 +286,7 @@ pub struct CheckedProgram {
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
-fn type_name(name: &Name, structs: &[StructType]) -> Result<Type, Diagnostic> {
+fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
     if let Some(target) = name.text.strip_prefix('&') {
         let mutable = target.starts_with("mut ");
         let text = target.strip_prefix("mut ").unwrap_or(target);
@@ -239,11 +295,36 @@ fn type_name(name: &Name, structs: &[StructType]) -> Result<Type, Diagnostic> {
                 text: text.into(),
                 span: name.span,
             },
-            structs,
+            types,
         )?;
         return ty
             .reference(mutable)
             .ok_or_else(|| error(name.span, "references to references are unsupported"));
+    }
+    if let Some(inner) = name
+        .text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let (element, length) = inner
+            .rsplit_once(';')
+            .ok_or_else(|| error(name.span, "invalid array type"))?;
+        let element = type_name(
+            &Name {
+                text: element.into(),
+                span: name.span,
+            },
+            types,
+        )?;
+        let length = length
+            .parse::<usize>()
+            .map_err(|_| error(name.span, "invalid array length"))?;
+        return types
+            .arrays
+            .iter()
+            .position(|a| a.element == element && a.length == length)
+            .map(Type::Array)
+            .ok_or_else(|| error(name.span, "unresolved array type"));
     }
     Ok(match name.text.as_str() {
         "i32" => Type::I32,
@@ -252,7 +333,8 @@ fn type_name(name: &Name, structs: &[StructType]) -> Result<Type, Diagnostic> {
         "u64" => Type::U64,
         "bool" => Type::Bool,
         "unit" => Type::Unit,
-        _ => structs
+        _ => types
+            .structs
             .iter()
             .position(|s| s.name == name.text)
             .map(Type::Struct)
@@ -265,10 +347,78 @@ fn type_name(name: &Name, structs: &[StructType]) -> Result<Type, Diagnostic> {
     })
 }
 
+fn intern_annotation(
+    name: &Name,
+    structs: &[StructType],
+    arrays: &mut Vec<ArrayType>,
+) -> Result<Type, Diagnostic> {
+    if name.text.matches('[').count() > crate::aggregate::MAX_DEPTH {
+        return Err(error(
+            name.span,
+            "array dependency depth resource limit exceeded",
+        ));
+    }
+    if let Some(target) = name.text.strip_prefix('&') {
+        let mutable = target.starts_with("mut ");
+        return intern_annotation(
+            &Name {
+                text: target.strip_prefix("mut ").unwrap_or(target).into(),
+                span: name.span,
+            },
+            structs,
+            arrays,
+        )?
+        .reference(mutable)
+        .ok_or_else(|| error(name.span, "references to references are unsupported"));
+    }
+    if let Some(inner) = name
+        .text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let (element, length) = inner
+            .rsplit_once(';')
+            .ok_or_else(|| error(name.span, "invalid array type"))?;
+        let element = intern_annotation(
+            &Name {
+                text: element.into(),
+                span: name.span,
+            },
+            structs,
+            arrays,
+        )?;
+        let length = length
+            .parse::<usize>()
+            .map_err(|_| error(name.span, "unrepresentable array length"))?;
+        let array = ArrayType { element, length };
+        if let Some(id) = arrays.iter().position(|a| *a == array) {
+            return Ok(Type::Array(id));
+        }
+        if arrays.len() + structs.len() >= crate::aggregate::MAX_SUBOBJECTS {
+            return Err(error(
+                name.span,
+                "aggregate type table resource limit exceeded",
+            ));
+        }
+        arrays.push(array);
+        return Ok(Type::Array(arrays.len() - 1));
+    }
+    type_name(name, Types { structs, arrays })
+}
+
 pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     let mut structs = Vec::new();
+    let mut arrays = Vec::new();
     for declaration in &syntax.structs {
-        if type_name(&declaration.name, &structs).is_ok() {
+        if type_name(
+            &declaration.name,
+            Types {
+                structs: &structs,
+                arrays: &arrays,
+            },
+        )
+        .is_ok()
+        {
             return Err(error(
                 declaration.name.span,
                 "duplicate or reserved struct name",
@@ -286,13 +436,22 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             fields: Vec::new(),
         });
     }
+    for annotation in &syntax.type_annotations {
+        intern_annotation(annotation, &structs, &mut arrays)?;
+    }
     for (id, declaration) in syntax.structs.iter().enumerate() {
         let mut fields = Vec::new();
         for field in &declaration.fields {
             if fields.iter().any(|(name, _)| name == &field.name.text) {
                 return Err(error(field.name.span, "duplicate field"));
             }
-            let ty = type_name(&field.ty, &structs)?;
+            let ty = type_name(
+                &field.ty,
+                Types {
+                    structs: &structs,
+                    arrays: &arrays,
+                },
+            )?;
             if ty.referent().is_some() {
                 return Err(error(field.ty.span, "reference fields are unsupported"));
             }
@@ -300,12 +459,34 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         }
         structs[id].fields = fields;
     }
-    let shapes = crate::aggregate::validate_graph(&structs).map_err(|(id, msg)| {
+    let shapes = crate::aggregate::validate_graph(Types {
+        structs: &structs,
+        arrays: &arrays,
+    })
+    .map_err(|(id, msg)| {
         error(
             syntax
                 .structs
                 .get(id)
-                .map_or(Span::new(0, 0), |s| s.name.span),
+                .map(|s| s.name.span)
+                .or_else(|| {
+                    syntax
+                        .type_annotations
+                        .iter()
+                        .find(|name| {
+                            type_name(
+                                name,
+                                Types {
+                                    structs: &structs,
+                                    arrays: &arrays,
+                                },
+                            )
+                            .ok()
+                                == id.checked_sub(structs.len()).map(Type::Array)
+                        })
+                        .map(|name| name.span)
+                })
+                .unwrap_or(Span::new(0, 0)),
             msg,
         )
     })?;
@@ -313,7 +494,14 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     let mut signatures = Vec::new();
     for (id, function) in syntax.functions.iter().enumerate() {
         if let Some(target) = &function.destructor {
-            let Type::Struct(s) = type_name(target, &structs)? else {
+            let Type::Struct(s) = type_name(
+                target,
+                Types {
+                    structs: &structs,
+                    arrays: &arrays,
+                },
+            )?
+            else {
                 return Err(error(
                     target.span,
                     "destructor requires a nominal struct type",
@@ -357,7 +545,13 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             let contract = borrowed_return
                 .as_mut()
                 .ok_or_else(|| error(function.span, "projected return requires an origin"))?;
-            let input = type_name(&function.parameters[contract.origin_parameter].ty, &structs)?;
+            let input = type_name(
+                &function.parameters[contract.origin_parameter].ty,
+                Types {
+                    structs: &structs,
+                    arrays: &arrays,
+                },
+            )?;
             let mut ty = input.referent().ok_or_else(|| {
                 error(
                     function.span,
@@ -365,22 +559,31 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 )
             })?;
             for field in &function.return_field {
-                let Type::Struct(nominal) = ty else {
-                    return Err(error(
-                        field.span,
-                        "projected return requires a borrowed nominal struct input",
-                    ));
-                };
-                let index = structs[nominal]
-                    .fields
-                    .iter()
-                    .position(|(name, _)| *name == field.text)
-                    .ok_or_else(|| error(field.span, "unknown return origin field"))?;
+                let (step, next) = resolve_projection(
+                    ty,
+                    field,
+                    Types {
+                        structs: &structs,
+                        arrays: &arrays,
+                    },
+                )
+                .map_err(|e| {
+                    error(
+                        e.span,
+                        if e.message == "unknown field" {
+                            "unknown return origin field".into()
+                        } else if e.message == "field access requires a struct" {
+                            "projected return requires a borrowed nominal struct input".into()
+                        } else {
+                            format!("invalid return origin field/index: {}", e.message)
+                        },
+                    )
+                })?;
                 contract.field = contract
                     .field
-                    .append(ProjectionPath::single(index))
+                    .append(ProjectionPath::step(step))
                     .map_err(|e| error(field.span, e))?;
-                ty = structs[nominal].fields[index].1;
+                ty = next;
             }
         }
         let signature = Signature {
@@ -388,9 +591,23 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             parameters: function
                 .parameters
                 .iter()
-                .map(|p| type_name(&p.ty, &structs))
+                .map(|p| {
+                    type_name(
+                        &p.ty,
+                        Types {
+                            structs: &structs,
+                            arrays: &arrays,
+                        },
+                    )
+                })
                 .collect::<Result<_, _>>()?,
-            result: type_name(&function.result, &structs)?,
+            result: type_name(
+                &function.result,
+                Types {
+                    structs: &structs,
+                    arrays: &arrays,
+                },
+            )?,
             borrowed_return,
             declaration: function.name.span,
         };
@@ -398,7 +615,10 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             &signature.parameters,
             signature.result,
             borrowed_return,
-            &structs,
+            Types {
+                structs: &structs,
+                arrays: &arrays,
+            },
         )
         .map_err(|message| {
             error(
@@ -409,8 +629,16 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                 message,
             )
         })?;
-        crate::aggregate::validate_signature(&signature.parameters, signature.result, &shapes)
-            .map_err(|e| error(function.span, e))?;
+        crate::aggregate::validate_signature(
+            &signature.parameters,
+            signature.result,
+            &shapes,
+            Types {
+                structs: &structs,
+                arrays: &arrays,
+            },
+        )
+        .map_err(|e| error(function.span, e))?;
         signatures.push(signature);
     }
     let mut functions = Vec::new();
@@ -419,6 +647,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             receiver: function.destructor.is_some(),
             signatures: &signatures,
             structs: &structs,
+            arrays: &arrays,
             names: &names,
             locals: vec![HashMap::new()],
             scope: 0,
@@ -445,6 +674,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         functions.push(checker.info);
     }
     Ok(CheckedProgram {
+        arrays,
         structs,
         syntax,
         signatures,
@@ -479,6 +709,7 @@ impl Flow {
 struct Checker<'a> {
     receiver: bool,
     structs: &'a [StructType],
+    arrays: &'a [ArrayType],
     signatures: &'a [Signature],
     names: &'a HashMap<String, usize>,
     locals: Vec<HashMap<String, usize>>,
@@ -487,6 +718,12 @@ struct Checker<'a> {
     info: FunctionSemantics,
 }
 impl Checker<'_> {
+    fn types(&self) -> Types<'_> {
+        Types {
+            structs: self.structs,
+            arrays: self.arrays,
+        }
+    }
     fn statements(
         &mut self,
         statements: &[Statement],
@@ -579,7 +816,7 @@ impl Checker<'_> {
                 value,
             } => {
                 self.unique(name)?;
-                let ty = type_name(ty, self.structs)?;
+                let ty = type_name(ty, self.types())?;
                 if let Some(value) = value {
                     self.expected(value, ty, "incompatible initializer type")?;
                 }
@@ -602,7 +839,7 @@ impl Checker<'_> {
                     ExprKind::Field { owner, field } => {
                         let (local, index, ty) = self.field(owner, field)?;
                         self.field_permission(local, true, target.span)?;
-                        if matches!(ty, Type::Struct(_)) {
+                        if ty.is_aggregate() {
                             return Err(error(
                                 target.span,
                                 "aggregate-field replacement is unsupported",
@@ -628,7 +865,7 @@ impl Checker<'_> {
                 if !ty.is_copy() {
                     return Err(error(
                         target.span,
-                        "whole-struct replacement through references is unsupported",
+                        "whole-aggregate replacement through references is unsupported",
                     ));
                 }
                 self.expected(value, ty, "incompatible borrowed assignment type")?;
@@ -754,15 +991,19 @@ impl Checker<'_> {
     /// This does not evaluate expressions or assign default types prematurely.
     fn established(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
         Ok(match &expr.kind {
-            ExprKind::Borrow { .. } => None,
+            ExprKind::Borrow { .. } | ExprKind::Array(_) => None,
             ExprKind::Deref(reference) => {
                 let name = place_name(reference).ok_or_else(|| {
                     error(reference.span, "dereference requires a reference binding")
                 })?;
                 self.info.locals[self.local(name)?].ty.referent()
             }
-            ExprKind::Construct { name, .. } => Some(type_name(name, self.structs)?),
-            ExprKind::Field { owner, field } => Some(self.field(owner, field)?.2),
+            ExprKind::Construct { name, .. } => Some(type_name(name, self.types())?),
+            ExprKind::Field { owner, field } => Some(if self.length(owner, field)?.is_some() {
+                Type::U64
+            } else {
+                self.field(owner, field)?.2
+            }),
             ExprKind::Move(operand) => {
                 let name = place_name(operand).ok_or_else(|| {
                     error(
@@ -793,7 +1034,7 @@ impl Checker<'_> {
     fn field(
         &self,
         owner: &Expr,
-        field: &Name,
+        field: &Projection,
     ) -> Result<(usize, ProjectionPath, Type), Diagnostic> {
         let (local, path, ty) = if let ExprKind::Field { owner: base, field } = &ungroup(owner).kind
         {
@@ -816,21 +1057,28 @@ impl Checker<'_> {
             }
             (local, ProjectionPath::EMPTY, ty.referent().unwrap_or(ty))
         };
-        let Type::Struct(s) = ty else {
-            return Err(error(field.span, "field access requires a struct"));
-        };
-        let index = self.structs[s]
-            .fields
-            .iter()
-            .position(|(n, _)| n == &field.text)
-            .ok_or_else(|| error(field.span, "unknown field"))?;
+        let (step, next) = resolve_projection(ty, field, self.types())?;
         Ok((
             local,
-            path.append(ProjectionPath::single(index))
+            path.append(ProjectionPath::step(step))
                 .map_err(|e| error(field.span, e))?,
-            self.structs[s].fields[index].1,
+            next,
         ))
     }
+    fn length(&self, owner: &Expr, field: &Projection) -> Result<Option<usize>, Diagnostic> {
+        if !matches!(field, Projection::Field(_)) || field.text != "len" {
+            return Ok(None);
+        }
+        if let Some(name) = place_name(owner) {
+            let local = self.local(name)?;
+            let ty = self.info.locals[local].ty;
+            if matches!(ty.referent().unwrap_or(ty), Type::Array(_)) {
+                return Ok(Some(local));
+            }
+        }
+        Ok(None)
+    }
+
     fn field_permission(&self, local: usize, mutable: bool, span: Span) -> Result<(), Diagnostic> {
         self.owned_place(local, span)?;
         let local = &self.info.locals[local];
@@ -924,7 +1172,11 @@ impl Checker<'_> {
                 if !ty.is_copy() {
                     return Err(error(
                         expr.span,
-                        "cannot extract a non-Copy owner through a reference",
+                        if matches!(ty, Type::Array(_)) {
+                            "array copying through references is not implemented"
+                        } else {
+                            "cannot extract a non-Copy owner through a reference"
+                        },
                     ));
                 }
                 ty
@@ -944,8 +1196,27 @@ impl Checker<'_> {
                 });
                 self.info.locals[local].ty
             }
+            ExprKind::Array(elements) => {
+                let Some(Type::Array(id)) = context else {
+                    return Err(error(
+                        expr.span,
+                        "array literal requires an expected array type",
+                    ));
+                };
+                let array = self.arrays[id];
+                if elements.len() != array.length {
+                    return Err(error(
+                        expr.span,
+                        "array initializer count does not match declared length",
+                    ));
+                }
+                for element in elements {
+                    self.expected(element, array.element, "incompatible array initializer")?;
+                }
+                Type::Array(id)
+            }
             ExprKind::Construct { name, fields } => {
-                let Type::Struct(s) = type_name(name, self.structs)? else {
+                let Type::Struct(s) = type_name(name, self.types())? else {
                     return Err(error(name.span, "construction requires a struct type"));
                 };
                 let mut seen = std::collections::HashSet::new();
@@ -974,8 +1245,15 @@ impl Checker<'_> {
                 Type::Struct(s)
             }
             ExprKind::Field { owner, field } => {
+                if let Some(local) = self.length(owner, field)? {
+                    self.info.uses.push(ResolvedUse {
+                        span: expr.span,
+                        target: Resolution::Length(local),
+                    });
+                    return Ok(self.record(expr, Type::U64));
+                }
                 let (local, index, ty) = self.field(owner, field)?;
-                if matches!(ty, Type::Struct(_)) {
+                if ty.is_aggregate() {
                     return Err(error(
                         expr.span,
                         "owned aggregate field extraction is unsupported",
@@ -1005,7 +1283,14 @@ impl Checker<'_> {
                 });
                 let ty = self.info.locals[id].ty;
                 if !ty.is_copy() {
-                    return Err(error(name.span, "non-Copy owner requires explicit move"));
+                    return Err(error(
+                        name.span,
+                        if matches!(ty, Type::Array(_)) {
+                            "array copying is not implemented; use explicit move"
+                        } else {
+                            "non-Copy owner requires explicit move"
+                        },
+                    ));
                 }
                 ty
             }

@@ -18,7 +18,10 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
                 if let InstructionKind::ExitScope(scope) = i.kind {
                     append_cleanup(
                         f,
-                        &program.structs,
+                        crate::aggregate::Types {
+                            structs: &program.structs,
+                            arrays: &program.arrays,
+                        },
                         &state,
                         scope,
                         i.span,
@@ -27,7 +30,13 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
                 }
                 let mut lowered = i.clone();
                 if let InstructionKind::Store { place, value } = i.kind
-                    && needs_drop(f.places[place.0].ty, &program.structs)
+                    && needs_drop(
+                        f.places[place.0].ty,
+                        crate::aggregate::Types {
+                            structs: &program.structs,
+                            arrays: &program.arrays,
+                        },
+                    )
                 {
                     lowered.kind = if state[place.0] & INITIALIZED == 0 {
                         InstructionKind::Initialize { place, value }
@@ -44,7 +53,17 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
             }
             let term = f.blocks[bid].terminator.as_ref().unwrap();
             if matches!(term.kind, TerminatorKind::Return(_)) {
-                append_cleanup(f, &program.structs, &state, 0, term.span, &mut instructions);
+                append_cleanup(
+                    f,
+                    crate::aggregate::Types {
+                        structs: &program.structs,
+                        arrays: &program.arrays,
+                    },
+                    &state,
+                    0,
+                    term.span,
+                    &mut instructions,
+                );
             }
             f.blocks[bid].instructions = instructions;
         }
@@ -53,7 +72,7 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
 }
 fn append_cleanup(
     f: &Function,
-    structs: &[crate::semantic::StructType],
+    structs: crate::aggregate::Types<'_>,
     state: &[u8],
     scope: usize,
     span: crate::source::Span,

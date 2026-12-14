@@ -1,0 +1,21 @@
+// A container inherits cleanup from its resource elements.
+struct Resource { value: i32 }
+struct Bundle { values: [Resource; 2] }
+
+drop Resource(self) {
+    let observed: i32 = self.value;
+}
+
+fn transfer(values: [Resource; 2]) -> [Resource; 2] {
+    return move values;
+}
+
+fn main() -> i32 {
+    let values: [Resource; 2] = [Resource { value: 20 }, Resource { value: 22 }];
+    let bundle: Bundle = Bundle { values: transfer(move values) };
+    // Length is type-derived, even after the named owner has moved.
+    if values.len == 2 {
+        return bundle.values[0].value + bundle.values[1].value;
+    }
+    return 1;
+}

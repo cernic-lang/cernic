@@ -14,6 +14,8 @@ pub fn parse(text: &str) -> Result<Program, Diagnostic> {
         depth: 0,
         nodes: 0,
         statement_depth: 0,
+        type_annotations: Vec::new(),
+        type_depth: 0,
     }
     .program()
 }
@@ -25,6 +27,8 @@ struct Parser<'a> {
     depth: usize,
     nodes: usize,
     statement_depth: usize,
+    type_annotations: Vec<Name>,
+    type_depth: usize,
 }
 impl Parser<'_> {
     fn current(&self) -> &Token {
@@ -68,18 +72,60 @@ impl Parser<'_> {
             span: token.span,
         })
     }
+    fn decimal(&mut self) -> Result<Name, Diagnostic> {
+        let token = self.expect(Kind::Integer)?;
+        let text = &self.text[token.span.start..token.span.end];
+        let number = text.parse::<usize>().map_err(|_| {
+            Diagnostic::new(
+                Phase::Syntax,
+                token.span,
+                "decimal length/index is unrepresentable",
+            )
+        })?;
+        Ok(Name {
+            text: number.to_string(),
+            span: token.span,
+        })
+    }
+    fn projection(&mut self) -> Result<Projection, Diagnostic> {
+        if self.eat(Kind::Dot) {
+            Ok(Projection::Field(self.name()?))
+        } else {
+            self.expect(Kind::LBracket)?;
+            let index = self.decimal()?;
+            self.expect(Kind::RBracket)?;
+            Ok(Projection::Index(index))
+        }
+    }
     fn type_annotation(&mut self) -> Result<Name, Diagnostic> {
-        if self.at(Kind::Amp) {
+        if self.type_depth > crate::aggregate::MAX_DEPTH {
+            return Err(self.error("type annotation depth resource limit exceeded"));
+        }
+        self.type_depth += 1;
+        let ty = if self.at(Kind::Amp) {
             let start = self.take().span;
             let mutable = self.eat(Kind::Mut);
-            let base = self.name()?; // References to references are not in this grammar.
-            Ok(Name {
+            let base = self.type_annotation()?;
+            Name {
                 text: format!("&{}{}", if mutable { "mut " } else { "" }, base.text),
                 span: start.through(base.span),
-            })
+            }
+        } else if self.at(Kind::LBracket) {
+            let start = self.take().span;
+            let element = self.type_annotation()?;
+            self.expect(Kind::Semi)?;
+            let length = self.decimal()?;
+            let end = self.expect(Kind::RBracket)?.span;
+            Name {
+                text: format!("[{};{}]", element.text, length.text),
+                span: start.through(end),
+            }
         } else {
-            self.name()
-        }
+            self.name()?
+        };
+        self.type_depth -= 1;
+        self.type_annotations.push(ty.clone());
+        Ok(ty)
     }
     fn program(mut self) -> Result<Program, Diagnostic> {
         let mut functions = Vec::new();
@@ -130,7 +176,11 @@ impl Parser<'_> {
                 functions.push(self.function()?);
             }
         }
-        Ok(Program { functions, structs })
+        Ok(Program {
+            functions,
+            structs,
+            type_annotations: self.type_annotations,
+        })
     }
     fn function(&mut self) -> Result<Function, Diagnostic> {
         let start = self.expect(Kind::Fn)?.span;
@@ -161,11 +211,11 @@ impl Parser<'_> {
             None
         };
         let mut return_field = Vec::new();
-        while return_origin.is_some() && self.eat(Kind::Dot) {
+        while return_origin.is_some() && (self.at(Kind::Dot) || self.at(Kind::LBracket)) {
             if return_field.len() >= crate::aggregate::MAX_DEPTH {
                 return Err(self.error("projection path resource limit exceeded (64)"));
             }
-            return_field.push(self.name()?);
+            return_field.push(self.projection()?);
         }
         self.expect(Kind::LBrace)?;
         let mut body = Vec::new();
@@ -415,6 +465,20 @@ impl Parser<'_> {
                     }
                 }
             }
+            Kind::LBracket => {
+                let mut elements = Vec::new();
+                while !self.at(Kind::RBracket) {
+                    elements.push(self.expression(0)?);
+                    if !self.eat(Kind::Comma) {
+                        break;
+                    }
+                }
+                let end = self.expect(Kind::RBracket)?.span;
+                Expr {
+                    kind: ExprKind::Array(elements),
+                    span: token.span.through(end),
+                }
+            }
             Kind::LParen => {
                 let expr = self.expression(0)?;
                 let end = self.expect(Kind::RParen)?.span;
@@ -455,7 +519,7 @@ impl Parser<'_> {
             }
         };
         let mut chain = 0;
-        while self.eat(Kind::Dot) {
+        while self.at(Kind::Dot) || self.at(Kind::LBracket) {
             chain += 1;
             self.nodes += 1;
             if chain > crate::aggregate::MAX_DEPTH {
@@ -467,7 +531,7 @@ impl Parser<'_> {
             if self.nodes > 512 {
                 return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
             }
-            let field = self.name()?;
+            let field = self.projection()?;
             let span = left.span.through(field.span);
             left = Expr {
                 kind: ExprKind::Field {

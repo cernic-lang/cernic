@@ -1,4 +1,4 @@
-//! Typed primitive IR. Places are semantic locations, not physical stack slots.
+//! Typed primitive and aggregate IR. Places are semantic locations, not physical stack slots.
 //! Vector positions are unique function/place/block/scope identities. Value IDs
 //! are function-local but each result can only be used in its defining block.
 use crate::aggregate::ProjectionPath;
@@ -19,8 +19,17 @@ pub struct BlockId(pub usize);
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub arrays: Vec<crate::semantic::ArrayType>,
     pub functions: Vec<Function>,
     pub structs: Vec<crate::semantic::StructType>,
+}
+impl Program {
+    pub(crate) fn types(&self) -> crate::aggregate::Types<'_> {
+        crate::aggregate::Types {
+            structs: &self.structs,
+            arrays: &self.arrays,
+        }
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -96,6 +105,12 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    /// Type-derived length. Checks descriptor state, but never uses its capability.
+    Length(PlaceId),
+    Array {
+        array: usize,
+        elements: Vec<ValueId>,
+    },
     Borrow {
         field: ProjectionPath,
         place: PlaceId,
@@ -176,7 +191,7 @@ pub enum InstructionKind {
     Const(Constant),
     Load(PlaceId),
     /// Pre-cleanup value installation, also retained for trivial types. Validated
-    /// IR requires Initialize/Replace for owners with custom destruction.
+    /// IR requires Initialize/Replace for recursively destructible owners.
     Store {
         place: PlaceId,
         value: ValueId,
@@ -255,6 +270,9 @@ impl fmt::Display for Program {
             }
             writeln!(f, "}}")?;
         }
+        for (id, a) in self.arrays.iter().enumerate() {
+            writeln!(f, "array#{id} = [{}; {}]", a.element, a.length)?;
+        }
         for (fid, function) in self.functions.iter().enumerate() {
             write!(f, "fn #{} {}(", fid, function.name)?;
             for (i, ty) in function.parameters.iter().enumerate() {
@@ -293,6 +311,10 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::Length(p) => format!("type_length @{}", p.0),
+                        InstructionKind::Array { array, elements } => {
+                            format!("array#{array} {elements:?}")
+                        }
                         InstructionKind::Borrow {
                             field,
                             place,

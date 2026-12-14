@@ -1,0 +1,23 @@
+struct Grid { rows: [[i32; 2]; 2] }
+
+fn row(grid: &mut Grid) -> &mut [i32; 2] from grid.rows[1] {
+    return &mut grid.rows[1];
+}
+fn first(values: &mut [i32; 2]) -> &mut i32 from values[0] {
+    return &mut values[0];
+}
+fn selected(grid: &mut Grid) -> &mut i32 from grid.rows[1][0] {
+    return first(row(move grid));
+}
+
+fn main() -> i32 {
+    var grid: Grid = Grid { rows: [[0, 0], [0, 0]] };
+    let values: &mut [i32; 2] = &mut grid.rows[1];
+    let a: &mut i32 = &mut values[0];
+    let b: &mut i32 = &mut values[1];
+    *a = 20;
+    *b = 22;
+    let result: &mut i32 = selected(&mut grid);
+    *result = 20;
+    return grid.rows[1][0] + grid.rows[1][1];
+}
