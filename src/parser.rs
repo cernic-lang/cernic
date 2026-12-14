@@ -122,7 +122,7 @@ impl Parser<'_> {
                         span: start,
                     },
                     return_origin: None,
-                    return_field: None,
+                    return_field: Vec::new(),
                     span: start.through(body.span),
                     body: body.statements,
                 });
@@ -160,11 +160,13 @@ impl Parser<'_> {
         } else {
             None
         };
-        let return_field = if return_origin.is_some() && self.eat(Kind::Dot) {
-            Some(self.name()?)
-        } else {
-            None
-        };
+        let mut return_field = Vec::new();
+        while return_origin.is_some() && self.eat(Kind::Dot) {
+            if return_field.len() >= crate::aggregate::MAX_DEPTH {
+                return Err(self.error("projection path resource limit exceeded (64)"));
+            }
+            return_field.push(self.name()?);
+        }
         self.expect(Kind::LBrace)?;
         let mut body = Vec::new();
         while !self.at(Kind::RBrace) {
@@ -452,7 +454,19 @@ impl Parser<'_> {
                 ));
             }
         };
-        if self.eat(Kind::Dot) {
+        let mut chain = 0;
+        while self.eat(Kind::Dot) {
+            chain += 1;
+            self.nodes += 1;
+            if chain > crate::aggregate::MAX_DEPTH {
+                return Err(self.error("projection path resource limit exceeded (64)"));
+            }
+            if chain + self.depth >= 128 {
+                return Err(self.error("expression nesting exceeds the frontend limit (128)"));
+            }
+            if self.nodes > 512 {
+                return Err(self.error("expression exceeds the frontend size limit (512 nodes)"));
+            }
             let field = self.name()?;
             let span = left.span.through(field.span);
             left = Expr {
@@ -463,7 +477,6 @@ impl Parser<'_> {
                 span,
             };
         }
-        let mut chain = 0;
         while let Some((op, precedence)) = binary(self.current().kind) {
             if precedence < min {
                 break;

@@ -1,6 +1,7 @@
 //! Typed primitive IR. Places are semantic locations, not physical stack slots.
 //! Vector positions are unique function/place/block/scope identities. Value IDs
 //! are function-local but each result can only be used in its defining block.
+use crate::aggregate::ProjectionPath;
 use crate::{
     semantic::{Scope, Type},
     source::Span,
@@ -96,36 +97,36 @@ pub enum BinaryOp {
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
     Borrow {
-        field: Option<usize>,
+        field: ProjectionPath,
         place: PlaceId,
         mutable: bool,
     },
     Reborrow {
-        field: Option<usize>,
+        field: ProjectionPath,
         parent: PlaceId,
         mutable: bool,
     },
     ReadRef {
         reference: PlaceId,
-        field: Option<usize>,
+        field: ProjectionPath,
     },
     ProtectRef(PlaceId),
     ProtectField {
         place: PlaceId,
-        field: usize,
+        field: ProjectionPath,
     },
     ProtectRefField {
         reference: PlaceId,
-        field: usize,
+        field: ProjectionPath,
     },
     WriteField {
         owner: PlaceId,
-        field: usize,
+        field: ProjectionPath,
         value: ValueId,
     },
     WriteRef {
         reference: PlaceId,
-        field: Option<usize>,
+        field: ProjectionPath,
         value: ValueId,
     },
     /// Full-expression boundary: no pending owned intermediates may remain.
@@ -165,7 +166,7 @@ pub enum InstructionKind {
     },
     Field {
         owner: PlaceId,
-        field: usize,
+        field: ProjectionPath,
     },
     Move(PlaceId),
     /// Protect a user-local assignment destination until its installation.
@@ -265,8 +266,8 @@ impl fmt::Display for Program {
             write!(f, ") -> {}", function.result)?;
             if let Some(contract) = function.borrowed_return {
                 write!(f, " from arg{}", contract.origin_parameter)?;
-                if let Some(field) = contract.field {
-                    write!(f, ".field{field}")?;
+                if !contract.field.is_empty() {
+                    write!(f, "{}", contract.field)?;
                 }
             }
             writeln!(f, " {{ // entry bb{}", function.entry.0)?;
@@ -321,16 +322,16 @@ impl fmt::Display for Program {
                             value,
                         } => format!("write_ref @{} {field:?}, %{}", reference.0, value.0),
                         InstructionKind::ProtectField { place, field } => {
-                            format!("protect_field @{}.field{}", place.0, field)
+                            format!("protect_field @{}{}", place.0, field)
                         }
                         InstructionKind::ProtectRefField { reference, field } => {
-                            format!("protect_ref_field @{}.field{}", reference.0, field)
+                            format!("protect_ref_field @{}{}", reference.0, field)
                         }
                         InstructionKind::WriteField {
                             owner,
                             field,
                             value,
-                        } => format!("write_field @{}.field{}, %{}", owner.0, field, value.0),
+                        } => format!("write_field @{}{}, %{}", owner.0, field, value.0),
                         InstructionKind::ProtectRef(p) => format!("protect_ref @{}", p.0),
                         InstructionKind::EndExpression => "end_expression".into(),
                         InstructionKind::Receiver(p) => format!("receiver @{}", p.0),
