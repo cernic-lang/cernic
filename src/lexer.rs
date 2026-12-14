@@ -27,6 +27,8 @@ pub enum Kind {
     Continue,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     LBrace,
     RBrace,
     Colon,
@@ -134,6 +136,8 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                 match bytes[start] {
                     b'(' => Kind::LParen,
                     b')' => Kind::RParen,
+                    b'[' => Kind::LBracket,
+                    b']' => Kind::RBracket,
                     b'{' => Kind::LBrace,
                     b'}' => Kind::RBrace,
                     b':' => Kind::Colon,

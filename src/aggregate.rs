@@ -1,31 +1,45 @@
 //! Shared nominal graph and projection limits. Validate before expanding layouts
 //! or recursive cleanup; these are compiler budgets, not language semantics.
-use crate::semantic::{StructType, Type};
+use crate::semantic::{ArrayType, StructType, Type};
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_COMPONENTS: usize = 1024;
 pub const MAX_SUBOBJECTS: usize = 4096;
 const MAX_TOTAL_SUBOBJECTS: usize = 65_536;
 pub const MAX_LAYOUT_BYTES: u32 = 1_048_576;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProjectionStep {
+    Field(usize),
+    Index(usize),
+}
 /// A bounded resolved path. Construction and concatenation cannot grow an
 /// unbounded provenance domain, even for independently supplied cyclic IR.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProjectionPath {
-    steps: [usize; MAX_DEPTH],
+    steps: [ProjectionStep; MAX_DEPTH],
     len: usize,
 }
 impl ProjectionPath {
     pub const EMPTY: Self = Self {
-        steps: [0; MAX_DEPTH],
+        steps: [ProjectionStep::Field(0); MAX_DEPTH],
         len: 0,
     };
     pub fn single(field: usize) -> Self {
         let mut p = Self::EMPTY;
-        p.steps[0] = field;
+        p.steps[0] = ProjectionStep::Field(field);
         p.len = 1;
         p
     }
-    pub fn as_slice(&self) -> &[usize] {
+    pub fn step(step: ProjectionStep) -> Self {
+        let mut p = Self::EMPTY;
+        p.steps[0] = step;
+        p.len = 1;
+        p
+    }
+    pub fn index(index: usize) -> Self {
+        Self::step(ProjectionStep::Index(index))
+    }
+    pub fn as_slice(&self) -> &[ProjectionStep] {
         &self.steps[..self.len]
     }
     pub fn is_empty(self) -> bool {
@@ -50,7 +64,9 @@ impl TryFrom<&[usize]> for ProjectionPath {
             return Err("projection path resource limit exceeded (64)");
         }
         let mut p = Self::EMPTY;
-        p.steps[..fields.len()].copy_from_slice(fields);
+        for (slot, field) in p.steps.iter_mut().zip(fields) {
+            *slot = ProjectionStep::Field(*field);
+        }
         p.len = fields.len();
         Ok(p)
     }
@@ -63,7 +79,10 @@ impl std::fmt::Debug for ProjectionPath {
 impl std::fmt::Display for ProjectionPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for field in self.as_slice() {
-            write!(f, ".field{field}")?;
+            match field {
+                ProjectionStep::Field(n) => write!(f, ".field{n}")?,
+                ProjectionStep::Index(n) => write!(f, "[{n}]")?,
+            }
         }
         Ok(())
     }
@@ -75,69 +94,134 @@ pub(crate) struct Shape {
     pub components: usize,
     subobjects: usize,
 }
-pub(crate) fn validate_graph(structs: &[StructType]) -> Result<Vec<Shape>, (usize, String)> {
-    if structs.len() > MAX_SUBOBJECTS {
-        return Err((0, "nominal type resource limit exceeded (4096)".into()));
+/// The tables remain separate: nominal IDs and structural IDs are never interchangeable.
+#[derive(Clone, Copy)]
+pub(crate) struct Types<'a> {
+    pub structs: &'a [StructType],
+    pub arrays: &'a [ArrayType],
+}
+impl Types<'_> {
+    pub fn index(self, ty: Type) -> Option<usize> {
+        match ty {
+            Type::Struct(n) => Some(n),
+            Type::Array(n) => Some(self.structs.len() + n),
+            _ => None,
+        }
+    }
+    pub fn all(self) -> impl Iterator<Item = Type> {
+        (0..self.structs.len())
+            .map(Type::Struct)
+            .chain((0..self.arrays.len()).map(Type::Array))
+    }
+    pub fn valid(self, ty: Type) -> bool {
+        match ty.referent().unwrap_or(ty) {
+            Type::Struct(n) => n < self.structs.len(),
+            Type::Array(n) => n < self.arrays.len(),
+            _ => true,
+        }
+    }
+    // Called only after graph validation. Repetition is bounded before enumeration.
+    pub fn children(self, ty: Type) -> Vec<Type> {
+        match ty {
+            Type::Struct(n) => self.structs[n].fields.iter().map(|(_, t)| *t).collect(),
+            Type::Array(n) => vec![self.arrays[n].element; self.arrays[n].length],
+            _ => vec![],
+        }
+    }
+}
+pub(crate) fn validate_graph(types: Types<'_>) -> Result<Vec<Shape>, (usize, String)> {
+    let count = types
+        .structs
+        .len()
+        .checked_add(types.arrays.len())
+        .ok_or((0, "type table resource limit".into()))?;
+    if count > MAX_SUBOBJECTS {
+        return Err((
+            0,
+            "aggregate type table resource limit exceeded (4096)".into(),
+        ));
+    }
+    let mut canonical = std::collections::HashSet::new();
+    for (index, a) in types.arrays.iter().enumerate() {
+        if !canonical.insert((a.element, a.length)) {
+            return Err((
+                types.structs.len() + index,
+                "noncanonical duplicate array type".into(),
+            ));
+        }
+        if a.length >= MAX_SUBOBJECTS {
+            return Err((
+                types.structs.len() + index,
+                "array length resource limit exceeded (4095)".into(),
+            ));
+        }
     }
     fn visit(
-        id: usize,
-        structs: &[StructType],
+        ty: Type,
+        types: Types<'_>,
         state: &mut [u8],
         shapes: &mut [Shape],
-        stack: &mut Vec<usize>,
+        depth: usize,
     ) -> Result<Shape, (usize, String)> {
+        if !types.valid(ty) {
+            return Err((0, "invalid nominal type or array identity".into()));
+        }
+        if ty.referent().is_some() {
+            return Err((
+                0,
+                "reference fields or array elements are unsupported".into(),
+            ));
+        }
+        let Some(id) = types.index(ty) else {
+            return Ok(Shape {
+                depth: 0,
+                components: 1,
+                subobjects: 1,
+            });
+        };
+        if state[id] == 1 {
+            return Err((id, "recursive by-value type dependency".into()));
+        }
         if state[id] == 2 {
             return Ok(shapes[id]);
         }
-        if state[id] == 1 {
-            return Err((
-                id,
-                format!(
-                    "recursive by-value type dependency involving '{}'",
-                    structs[id].name
-                ),
-            ));
-        }
-        if stack.len() >= MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             return Err((
                 id,
                 "aggregate dependency depth resource limit exceeded (64)".into(),
             ));
         }
         state[id] = 1;
-        stack.push(id);
         let mut shape = Shape {
             depth: 1,
             components: 0,
             subobjects: 1,
         };
-        for (_, ty) in &structs[id].fields {
-            let child = match ty {
-                Type::Struct(child) if *child < structs.len() => {
-                    visit(*child, structs, state, shapes, stack)?
-                }
-                Type::Struct(_) => return Err((id, "invalid nominal field type identity".into())),
-                Type::Reference { .. } => {
-                    return Err((id, "reference fields are unsupported".into()));
-                }
-                _ => Shape {
-                    depth: 0,
-                    components: 1,
-                    subobjects: 1,
-                },
-            };
+        let children: Vec<(Type, usize)> = match ty {
+            Type::Struct(n) => types.structs[n]
+                .fields
+                .iter()
+                .map(|(_, t)| (*t, 1))
+                .collect(),
+            Type::Array(n) => vec![(types.arrays[n].element, types.arrays[n].length)],
+            _ => unreachable!(),
+        };
+        for (child, repeats) in children {
+            let child = visit(child, types, state, shapes, depth + 1)?;
             shape.depth = shape.depth.max(child.depth + 1);
-            shape.components = shape
+            shape.components = child
                 .components
-                .checked_add(child.components)
+                .checked_mul(repeats)
+                .and_then(|n| shape.components.checked_add(n))
                 .filter(|n| *n <= MAX_COMPONENTS)
                 .ok_or((
                     id,
                     "aggregate component resource limit exceeded (1024, including unit)".into(),
                 ))?;
-            shape.subobjects = shape
+            shape.subobjects = child
                 .subobjects
-                .checked_add(child.subobjects)
+                .checked_mul(repeats)
+                .and_then(|n| shape.subobjects.checked_add(n))
                 .filter(|n| *n <= MAX_SUBOBJECTS)
                 .ok_or((
                     id,
@@ -150,21 +234,20 @@ pub(crate) fn validate_graph(structs: &[StructType]) -> Result<Vec<Shape>, (usiz
                 "aggregate dependency depth resource limit exceeded (64)".into(),
             ));
         }
-        stack.pop();
         state[id] = 2;
         shapes[id] = shape;
         Ok(shape)
     }
-    let mut shapes = vec![Shape::default(); structs.len()];
-    let mut state = vec![0; structs.len()];
+    let mut state = vec![0; count];
+    let mut shapes = vec![Shape::default(); count];
     let mut total = 0usize;
-    for id in 0..structs.len() {
-        let shape = visit(id, structs, &mut state, &mut shapes, &mut Vec::new())?;
+    for ty in types.all() {
+        let s = visit(ty, types, &mut state, &mut shapes, 0)?;
         total = total
-            .checked_add(shape.subobjects)
+            .checked_add(s.subobjects)
             .filter(|n| *n <= MAX_TOTAL_SUBOBJECTS)
             .ok_or((
-                id,
+                0,
                 "total aggregate expansion resource limit exceeded (65536)".into(),
             ))?;
     }
@@ -174,14 +257,14 @@ pub(crate) fn validate_signature(
     parameters: &[Type],
     result: Type,
     shapes: &[Shape],
+    types: Types<'_>,
 ) -> Result<(), &'static str> {
     let mut count = 0usize;
     for ty in parameters.iter().chain(std::iter::once(&result)) {
-        let n = if let Type::Struct(id) = ty {
-            shapes.get(*id).ok_or("invalid nominal type")?.components
-        } else {
-            1
-        };
+        if !types.valid(*ty) {
+            return Err("invalid nominal type or array identity");
+        }
+        let n = types.index(*ty).map_or(1, |i| shapes[i].components.max(1));
         count = count
             .checked_add(n)
             .filter(|n| *n <= MAX_COMPONENTS)
@@ -189,27 +272,23 @@ pub(crate) fn validate_signature(
     }
     Ok(())
 }
-pub(crate) fn needs_drop(ty: Type, structs: &[StructType]) -> bool {
-    let Type::Struct(root) = ty else {
-        return false;
-    };
-    let mut pending = vec![root];
-    let mut visited = vec![false; structs.len()];
-    while let Some(id) = pending.pop() {
-        if visited[id] {
+pub(crate) fn needs_drop(ty: Type, types: Types<'_>) -> bool {
+    let mut pending = vec![ty];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(ty) = pending.pop() {
+        if !visited.insert(ty) {
             continue;
         }
-        visited[id] = true;
-        if structs[id].destructor.is_some() {
-            return true;
-        }
-        pending.extend(structs[id].fields.iter().filter_map(|(_, ty)| {
-            if let Type::Struct(s) = ty {
-                Some(*s)
-            } else {
-                None
+        match ty {
+            Type::Struct(n) => {
+                if types.structs[n].destructor.is_some() {
+                    return true;
+                }
+                pending.extend(types.structs[n].fields.iter().map(|(_, t)| *t));
             }
-        }));
+            Type::Array(n) if types.arrays[n].length != 0 => pending.push(types.arrays[n].element),
+            _ => {}
+        }
     }
     false
 }

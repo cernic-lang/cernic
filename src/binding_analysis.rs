@@ -26,10 +26,7 @@ pub(crate) struct Analysis {
     pub inputs: Vec<Vec<u8>>,
     pub reachable: Vec<bool>,
 }
-pub(crate) fn needs_drop(
-    ty: crate::semantic::Type,
-    structs: &[crate::semantic::StructType],
-) -> bool {
+pub(crate) fn needs_drop(ty: crate::semantic::Type, structs: crate::aggregate::Types<'_>) -> bool {
     crate::aggregate::needs_drop(ty, structs)
 }
 /// Places retain lexical declaration identities; parameter order is explicit in
@@ -44,7 +41,7 @@ pub(crate) fn cleanup_order(f: &Function, id: usize) -> (u8, usize) {
 }
 pub(crate) fn analyze(
     f: &Function,
-    cleanup: Option<&[crate::semantic::StructType]>,
+    cleanup: Option<crate::aggregate::Types<'_>>,
 ) -> Result<Analysis, Diagnostic> {
     // Scope stacks must agree exactly across every reachable CFG edge. Unlike
     // initialization facts, this is a structural invariant, not a lattice join.
@@ -87,6 +84,7 @@ pub(crate) fn analyze(
                 | InstructionKind::Protect(p)
                 | InstructionKind::Field { owner: p, .. }
                 | InstructionKind::Load(p)
+                | InstructionKind::Length(p)
                 | InstructionKind::Replace { place: p, .. }
                 | InstructionKind::Initialize { place: p, .. }
                 | InstructionKind::Store { place: p, .. } => Some(p),
@@ -287,6 +285,19 @@ pub(crate) fn analyze(
                 transfer(f, i, &mut state);
                 continue;
             }
+            if let InstructionKind::Length(p) = i.kind {
+                if state[p.0] & INACTIVE != 0 {
+                    return Err(error(i.span, "inactive length-query binding"));
+                }
+                if f.places[p.0].ty.referent().is_some() && state[p.0] & !PROTECTION != INITIALIZED
+                {
+                    return Err(error(
+                        i.span,
+                        "length query requires an initialized reference descriptor; it may be moved-from or destroyed",
+                    ));
+                }
+                continue;
+            }
             let (p, read, declare) = match i.kind {
                 InstructionKind::Borrow { place: p, .. }
                 | InstructionKind::Reborrow { parent: p, .. }
@@ -429,7 +440,7 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
 
 fn validate_cleanup(
     f: &Function,
-    structs: &[crate::semantic::StructType],
+    structs: crate::aggregate::Types<'_>,
     block: &BasicBlock,
     index: usize,
     state: &[u8],

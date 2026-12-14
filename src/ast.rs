@@ -8,6 +8,7 @@ pub struct Name {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub functions: Vec<Function>,
+    pub type_annotations: Vec<Name>,
     pub structs: Vec<Struct>,
 }
 #[derive(Debug, Clone)]
@@ -22,7 +23,7 @@ pub struct Function {
     pub parameters: Vec<Parameter>,
     pub result: Name,
     pub return_origin: Option<Name>,
-    pub return_field: Vec<Name>,
+    pub return_field: Vec<Projection>,
     pub body: Vec<Statement>,
     pub span: Span,
 }
@@ -91,9 +92,10 @@ pub enum ExprKind {
         name: Name,
         fields: Vec<(Name, Expr)>,
     },
+    Array(Vec<Expr>),
     Field {
         owner: Box<Expr>,
-        field: Name,
+        field: Projection,
     },
     Integer(String),
     Boolean(bool),
@@ -133,4 +135,19 @@ pub enum BinaryOp {
     GreaterEqual,
     ShortCircuitAnd,
     ShortCircuitOr,
+}
+
+/// Syntactic projections retain kind and source span before typed resolution.
+#[derive(Debug, Clone)]
+pub enum Projection {
+    Field(Name),
+    Index(Name),
+}
+impl std::ops::Deref for Projection {
+    type Target = Name;
+    fn deref(&self) -> &Name {
+        match self {
+            Self::Field(n) | Self::Index(n) => n,
+        }
+    }
 }

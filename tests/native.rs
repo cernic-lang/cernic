@@ -716,3 +716,56 @@ fn nested_recursive_layout_and_zero_payload_paths_execute() {
     let text = "struct E{a:unit,b:unit} struct Pair{left:E,right:E} struct Root{n:i64,p:Pair,tail:unit} fn unit()->unit{return;} fn right(r:&mut Root)->&mut E from r.p.right{return &mut r.p.right;} fn b(e:&mut E)->&mut unit from e.b{return &mut e.b;} fn main()->i32{var r:Root=Root{n:42,p:Pair{left:E{a:unit(),b:unit()},right:E{a:unit(),b:unit()}},tail:unit()};let left:&mut E=&mut r.p.left;let sibling:&mut E=&mut r.p.right;left.a=unit();sibling.b=unit();let z:&mut unit=b(right(&mut r));*z=unit();r.tail=unit();if r.n==42{return 42;}return 1;}";
     assert_eq!(execute_text(text).status.code(), Some(42));
 }
+#[test]
+fn arrays_indexed_regions_and_owned_returns_execute() {
+    let prefix = "struct P{x:i32,y:i32} struct O{points:[P;2],rows:[[i32;2];2]} fn update(x:&mut i32)->i32{*x=20;return 22;} fn pair(a:&mut i32,b:&mut i32)->unit{*a=20;*b=22;return;} fn row(o:&mut O)->&mut [i32;2] from o.rows[0]{return &mut o.rows[0];} fn first(a:&mut [i32;2])->&mut i32 from a[0]{return &mut a[0];} fn composed(o:&mut O)->&mut i32 from o.rows[0][0]{return first(row(move o));} fn recur(o:&mut O,n:i32)->&mut i32 from o.points[0].x{if n==0{return &mut o.points[0].x;}return other(move o,n-1);} fn other(o:&mut O,n:i32)->&mut i32 from o.points[0].x{return recur(move o,n);} fn transfer(a:[[i32;2];2])->[[i32;2];2]{return move a;}";
+    for body in [
+        "return o.points[0].x+o.points[0].y;",
+        "let a:[[i32;2];2]=transfer([[10,12],[8,12]]);return a[0][0]+a[0][1]+a[1][0]+a[1][1];",
+        "let a:[i32;2]=[20,22];let b:[i32;2]=move a;if a.len==2{return b[0]+b[1];}return 1;",
+        "o.rows[0][0]=21;o.rows[0][1]=21;return o.rows[0][0]+o.rows[0][1];",
+        "let a:&mut P=&mut o.points[0];let b:&mut P=&mut o.points[1];a.x=20;b.x=22;return a.x+b.x;",
+        "let parent:&mut O=&mut o;let rows:&mut [[i32;2];2]=&mut parent.rows;let row:&mut [i32;2]=&mut rows[0];let x:&mut i32=&mut row[0];rows[1][0]=22;row[1]=20;*x=22;return rows[0][0]+rows[0][1];",
+        "let a:&mut i32=&mut o.rows[0][0];let b:&mut i32=&mut o.rows[0][1];*a=20;o.rows[0][0]=21;*b=21;return o.rows[0][0]+o.rows[0][1];",
+        "pair(&mut o.rows[0][0],&mut o.rows[1][0]);return o.rows[0][0]+o.rows[1][0];",
+        "o.points[0].x=update(&mut o.points[1].x);return o.points[0].x+o.points[1].x;",
+        "let p:&mut [P;2]=&mut o.points;p[0].x=update(&mut p[1].x);return p[0].x+p[1].x;",
+        "let r:&mut i32=composed(&mut o);*r=42;return o.rows[0][0];",
+        "let r:&mut i32=recur(&mut o,2);*r=42;return o.points[0].x;",
+        "let p:&mut O=&mut o;let r:&mut i32=&mut (*p).rows[0][0];*r=42;return o.rows[0][0];",
+    ] {
+        let text = format!(
+            "{prefix} fn main()->i32{{var o:O=O{{points:[P{{x:20,y:22}},P{{x:8,y:12}}],rows:[[20,22],[8,12]]}};{body}}}"
+        );
+        let output = execute_text(&text);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for text in [
+        include_str!("../examples/fixed_arrays.cernic"),
+        include_str!("../examples/indexed_borrowing.cernic"),
+        "fn f(flag:bool)->i32{var a:[i32;2]=[20,22];let r:&i32;if flag{r=&a[0];}else{r=&a[1];}let n:i32=*r;a[0]=0;return n;} fn main()->i32{return f(true)+f(false);}",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42));
+    }
+}
+#[test]
+fn arrays_native_layout_stride_and_zero_component_transfers_execute() {
+    for text in [
+        "struct P{flag:bool,wide:i64,empty:[i64;0],unsigned:u64,end:unit} struct O{prefix:i32,items:[P;3],tail:[unit;3],after:i64} fn unit()->unit{return;} fn make()->P{return P{flag:false,wide:0,empty:[],unsigned:0,end:unit()};} fn select(o:&mut O)->&mut P from o.items[1]{return &mut o.items[1];} fn transfer(o:O)->O{return move o;} fn main()->i32{var o:O=O{prefix:1,items:[make(),make(),make()],tail:[unit(),unit(),unit()],after:9};o.items[0].wide=4294967297;let p:&mut P=select(&mut o);p.wide=8589934593;p.unsigned=18446744073709551615;p.flag=true;let r:&mut i64=&mut o.items[2].wide;*r=12884901889;let a:&mut unit=&mut o.tail[0];let b:&mut unit=&mut o.tail[2];*a=unit();*b=unit();let result:O=transfer(move o);if result.prefix==1 && result.after==9 && result.items[0].wide==4294967297 && result.items[1].wide==8589934593 && result.items[2].wide==12884901889 && result.items[1].unsigned==18446744073709551615 && result.items[1].flag{return 42;}return 1;}",
+        "fn empty(a:[i64;0])->[i64;0]{return move a;} fn reference(a:&mut [i64;0])->&mut [i64;0] from a{return move a;} fn row(a:&mut [[i64;0];3])->&mut [i64;0] from a[2]{return &mut a[2];} fn main()->i32{let initial:[i64;0]=empty([]);var a:[[i64;0];3]=[move initial,empty([]),[]];let x:&mut [i64;0]=&mut a[0];let y:&mut [i64;0]=&mut a[1];if x.len==0 && y.len==0{let z:&mut [i64;0]=reference(row(&mut a));if z.len==0 && a.len==3{return 42;}}return 1;}",
+        "fn main()->i32{let a:[i32;42];var b:[i32;2]=[1,2];let r:&mut [i32;2]=&mut b;drop b;if a.len==42 && r.len==2{return 42;}return 1;}",
+    ] {
+        let output = execute_text(text);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{text}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

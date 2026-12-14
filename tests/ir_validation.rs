@@ -50,6 +50,7 @@ fn place() -> Place {
 }
 fn base() -> Program {
     Program {
+        arrays: vec![],
         structs: vec![],
         functions: vec![Function {
             borrowed_return: None,

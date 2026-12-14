@@ -21,17 +21,17 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
-    let shapes = crate::aggregate::validate_graph(&program.structs)
-        .map_err(|(id, msg)| ValidationError(format!("struct #{id}: {msg}")))?;
+    let shapes = crate::aggregate::validate_graph(program.types())
+        .map_err(|(id, msg)| ValidationError(format!("aggregate #{id}: {msg}")))?;
     // Resolve every contract before any body or call is analyzed (also forward calls).
     for f in &program.functions {
-        crate::aggregate::validate_signature(&f.parameters, f.result, &shapes)
+        crate::aggregate::validate_signature(&f.parameters, f.result, &shapes, program.types())
             .map_err(|msg| ValidationError(format!("function {}: {msg}", f.name)))?;
         crate::semantic::validate_return_contract(
             &f.parameters,
             f.result,
             f.borrowed_return,
-            &program.structs,
+            program.types(),
         )
         .map_err(|message| ValidationError(format!("function {}: {message}", f.name)))?;
     }
@@ -89,9 +89,10 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
         .chain(std::iter::once(&f.result))
         .chain(f.places.iter().map(|p| &p.ty))
     {
-        if let Type::Struct(id) = ty.referent().unwrap_or(*ty) {
-            require(id < program.structs.len(), "invalid nominal type")?;
-        }
+        require(
+            program.types().valid(*ty),
+            "invalid nominal type or array identity",
+        )?;
     }
     require(!f.scopes.is_empty(), "missing function scope")?;
     for (id, scope) in f.scopes.iter().enumerate() {
@@ -165,6 +166,39 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::Length(p) => {
+                    let ty = place_type(*p)?;
+                    require(
+                        matches!(ty.referent().unwrap_or(ty), Type::Array(_)),
+                        "length requires an array binding",
+                    )?;
+                    require(
+                        matches!(
+                            f.places[p.0].kind,
+                            PlaceKind::Local | PlaceKind::Parameter(_)
+                        ),
+                        "length requires a named binding",
+                    )?;
+                    Some(Type::U64)
+                }
+                InstructionKind::Array { array, elements } => {
+                    let a = program
+                        .arrays
+                        .get(*array)
+                        .ok_or_else(|| ValidationError("invalid array identity".into()))?;
+                    require(
+                        elements.len() == a.length,
+                        "array initializer count mismatch",
+                    )?;
+                    for value in elements {
+                        require(
+                            value_type(*value)? == a.element,
+                            "array initializer type mismatch",
+                        )?;
+                    }
+                    Some(Type::Array(*array))
+                }
+
                 InstructionKind::Borrow {
                     field,
                     place,
@@ -180,7 +214,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         "exclusive borrow requires mutable owner",
                     )?;
                     Some(
-                        crate::semantic::projected_type(ty, *field, &program.structs)
+                        crate::semantic::projected_type(ty, *field, program.types())
                             .map_err(|e| ValidationError(e.into()))?
                             .reference(*mutable)
                             .ok_or_else(|| {
@@ -204,7 +238,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         !*mutable || permission,
                         "cannot derive exclusive access from shared reference",
                     )?;
-                    crate::semantic::projected_type(to.ty(), *field, &program.structs)
+                    crate::semantic::projected_type(to.ty(), *field, program.types())
                         .map_err(|e| ValidationError(e.into()))?
                         .reference(*mutable)
                 }
@@ -229,12 +263,15 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     let ty = crate::semantic::projected_type(
                         place_type(*place)?,
                         *field,
-                        &program.structs,
+                        program.types(),
                     )
                     .map_err(|e| ValidationError(e.into()))?;
                     require(
                         !field.is_empty()
-                            && !matches!(ty, Type::Struct(_) | Type::Reference { .. }),
+                            && !matches!(
+                                ty,
+                                Type::Struct(_) | Type::Array(_) | Type::Reference { .. }
+                            ),
                         "aggregate-field replacement is unsupported",
                     )?;
                     if let InstructionKind::WriteField { value, .. } = instruction.kind {
@@ -354,7 +391,14 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 }
                 InstructionKind::Load(p) => {
                     let ty = place_type(*p)?;
-                    require(ty.is_copy(), "cannot copy non-Copy owner")?;
+                    require(
+                        ty.is_copy(),
+                        if matches!(ty, Type::Array(_)) {
+                            "array copying is not implemented"
+                        } else {
+                            "cannot copy non-Copy owner"
+                        },
+                    )?;
                     Some(ty)
                 }
                 InstructionKind::Move(p) => {
@@ -387,12 +431,15 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     let ty = crate::semantic::projected_type(
                         place_type(*owner)?,
                         *field,
-                        &program.structs,
+                        program.types(),
                     )
                     .map_err(|e| ValidationError(e.into()))?;
                     require(
                         !field.is_empty()
-                            && !matches!(ty, Type::Struct(_) | Type::Reference { .. }),
+                            && !matches!(
+                                ty,
+                                Type::Struct(_) | Type::Array(_) | Type::Reference { .. }
+                            ),
                         "owned aggregate field extraction is unsupported",
                     )?;
                     Some(ty)
@@ -487,6 +534,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 | InstructionKind::Replace { value, .. } => vec![*value],
                 InstructionKind::Call { arguments, .. } => arguments.clone(),
                 InstructionKind::Construct { fields, .. } => fields.clone(),
+                InstructionKind::Array { elements, .. } => elements.clone(),
                 _ => vec![],
             };
             for operand in operands {
@@ -552,7 +600,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
-    let facts = crate::binding_analysis::analyze(f, Some(&program.structs))
+    let facts = crate::binding_analysis::analyze(f, Some(program.types()))
         .map_err(|d| ValidationError(d.message))?;
     crate::loan_analysis::analyze(program, f, &facts).map_err(|d| ValidationError(d.message))
 }
@@ -569,11 +617,11 @@ fn reference_target(
         ));
     };
     require(!write || mutable, "cannot mutate through shared reference")?;
-    let ty = crate::semantic::projected_type(to.ty(), field, &program.structs)
+    let ty = crate::semantic::projected_type(to.ty(), field, program.types())
         .map_err(|e| ValidationError(e.into()))?;
     require(
-        !matches!(ty, Type::Struct(_)),
-        "whole-struct dereference access is unsupported",
+        !ty.is_aggregate(),
+        "whole-aggregate dereference access is unsupported",
     )?;
     Ok(ty)
 }

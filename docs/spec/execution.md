@@ -86,3 +86,11 @@ Track use liveness, ownership, destruction and loan liveness separately. Custom 
 Preserve results, external effects, observable mutation, allocation contracts, resource lifecycle, required intermediate checks/failure ordering, numeric behavior and defined synchronization/foreign contracts. Storage, moves, checks or allocations may be eliminated only when this behavior is preserved; there is no blanket allocator-elision license. Debug/release may differ in diagnostics and performance, not legality or safety semantics. Abort-only panic has no cleanup guarantee.
 
 Dispatch registry mutation respects active access; deferred mutation requests are an initial library strategy, not an aliasing exception. Libraries must specify dispatch order, mutation timing, partial progress, early stopping, retry and acknowledgment where applicable.
+
+### Implemented array construction and cleanup (v0.11)
+
+Explicit array initializers evaluate left to right in ascending source index order. Completed values retain ownership in internal places while later initializers call or branch, then transfer once into the complete array. A later panic aborts without unwinding completed initializers. Zero-length construction evaluates no element expressions and establishes a complete owner.
+
+An array needs cleanup exactly when it is nonempty and its element type recursively needs cleanup. Destroy elements from the greatest index to zero, completing each recursive element sequence before its predecessor. Struct custom destructors still precede reverse-field cleanup, so mixed array/struct compositions preserve depth-first semantic order. A zero-length array of resources executes no element destructors; nonempty zero-payload resource arrays execute every applicable event. Restricted receivers may inspect indexed primitive leaves, but cannot borrow, mutate, extract or destroy receiver-owned subobjects.
+
+Whole-owner flags handle mixed occupancy and reset at scope reentry. Whole-array replacement completes its RHS, destroys the occupied old array, then installs the result and discharges protection. A destructor panic stops remaining elements, outer cleanup, installation and return/caller delivery. No element flags or recoverable partial-construction machinery are added.
