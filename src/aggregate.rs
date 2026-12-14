@@ -1,4 +1,4 @@
-//! Shared nominal graph and projection limits. Validate before expanding layouts
+//! Shared aggregate graph, capabilities and projection limits. Validate before expanding layouts
 //! or recursive cleanup; these are compiler budgets, not language semantics.
 use crate::semantic::{ArrayType, StructType, Type};
 pub const MAX_DEPTH: usize = 64;
@@ -272,23 +272,91 @@ pub(crate) fn validate_signature(
     }
     Ok(())
 }
-pub(crate) fn needs_drop(ty: Type, types: Types<'_>) -> bool {
-    let mut pending = vec![ty];
-    let mut visited = std::collections::HashSet::new();
-    while let Some(ty) = pending.pop() {
-        if !visited.insert(ty) {
-            continue;
-        }
+/// Derived only from a validated acyclic graph, never serialized in raw IR.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TypeCapabilities {
+    pub copy: bool,
+    pub needs_drop: bool,
+}
+#[derive(Debug, Clone)]
+pub(crate) struct Capabilities {
+    nominal_count: usize,
+    aggregates: Vec<TypeCapabilities>,
+}
+impl Capabilities {
+    pub fn get(&self, ty: Type) -> TypeCapabilities {
         match ty {
-            Type::Struct(n) => {
-                if types.structs[n].destructor.is_some() {
-                    return true;
-                }
-                pending.extend(types.structs[n].fields.iter().map(|(_, t)| *t));
-            }
-            Type::Array(n) if types.arrays[n].length != 0 => pending.push(types.arrays[n].element),
-            _ => {}
+            Type::Struct(n) => self.aggregates[n],
+            Type::Array(n) => self.aggregates[self.nominal_count + n],
+            Type::Reference { mutable, .. } => TypeCapabilities {
+                copy: !mutable,
+                needs_drop: false,
+            },
+            _ => TypeCapabilities {
+                copy: true,
+                needs_drop: false,
+            },
         }
     }
-    false
+    /// Call after graph validation and after all destructor associations are known.
+    pub fn derive(types: Types<'_>) -> Result<Self, (usize, String)> {
+        fn visit(
+            ty: Type,
+            types: Types<'_>,
+            memo: &mut [Option<TypeCapabilities>],
+        ) -> Result<TypeCapabilities, (usize, String)> {
+            let Some(id) = types.index(ty) else {
+                return Ok(TypeCapabilities {
+                    copy: !matches!(ty, Type::Reference { mutable: true, .. }),
+                    needs_drop: false,
+                });
+            };
+            if let Some(caps) = memo[id] {
+                return Ok(caps);
+            }
+            let caps = match ty {
+                Type::Array(n) => {
+                    let a = types.arrays[n];
+                    let child = visit(a.element, types, memo)?;
+                    TypeCapabilities {
+                        copy: child.copy,
+                        needs_drop: a.length != 0 && child.needs_drop,
+                    }
+                }
+                Type::Struct(n) => {
+                    let s = &types.structs[n];
+                    if s.copy && s.destructor.is_some() {
+                        return Err((n, "Copy declaration cannot have a custom destructor".into()));
+                    }
+                    let mut needs_drop = s.destructor.is_some();
+                    for (name, ty) in &s.fields {
+                        let child = visit(*ty, types, memo)?;
+                        if s.copy && !child.copy {
+                            return Err((
+                                n,
+                                format!("Copy declaration has non-Copy field '{name}'"),
+                            ));
+                        }
+                        needs_drop |= child.needs_drop;
+                    }
+                    TypeCapabilities {
+                        copy: s.copy,
+                        needs_drop,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            debug_assert!(!caps.copy || !caps.needs_drop);
+            memo[id] = Some(caps);
+            Ok(caps)
+        }
+        let mut memo = vec![None; types.structs.len() + types.arrays.len()];
+        for ty in types.all() {
+            visit(ty, types, &mut memo)?;
+        }
+        Ok(Self {
+            nominal_count: types.structs.len(),
+            aggregates: memo.into_iter().map(Option::unwrap).collect(),
+        })
+    }
 }

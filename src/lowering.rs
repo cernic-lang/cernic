@@ -24,6 +24,7 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
             .get(index)
             .ok_or_else(|| bug("missing signature"))?;
         let mut builder = Builder {
+            capabilities: &checked.capabilities,
             function: Function {
                 name: signature.name.clone(),
                 parameters: signature.parameters.clone(),
@@ -137,7 +138,8 @@ struct LoopContext {
     scope: usize,
     exit: Option<BlockId>,
 }
-struct Builder {
+struct Builder<'a> {
+    capabilities: &'a crate::aggregate::Capabilities,
     function: Function,
     records: Records,
     current: Option<BlockId>,
@@ -145,7 +147,7 @@ struct Builder {
     next_value: usize,
     loops: Vec<LoopContext>,
 }
-impl Builder {
+impl Builder<'_> {
     fn effect(&mut self, kind: InstructionKind, span: Span) -> Result<(), ValidationError> {
         let block = self.current.ok_or_else(|| bug("effect after terminator"))?;
         self.function.blocks[block.0]
@@ -248,7 +250,7 @@ impl Builder {
             .ok_or_else(|| bug("invalid checked place"))?
             .ty;
         self.emit(
-            if !ty.is_copy() {
+            if !self.capabilities.get(ty).copy {
                 InstructionKind::Move(place)
             } else {
                 InstructionKind::Load(place)

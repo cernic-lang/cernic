@@ -261,7 +261,12 @@ impl fmt::Display for ValidatedProgram {
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (id, structure) in self.structs.iter().enumerate() {
-            writeln!(f, "struct #{id} {} {{", structure.name)?;
+            writeln!(
+                f,
+                "{}struct #{id} {} {{",
+                if structure.copy { "copy " } else { "" },
+                structure.name
+            )?;
             if let Some(destructor) = structure.destructor {
                 writeln!(f, "    destructor fn #{destructor}")?;
             }

@@ -6,6 +6,8 @@ use crate::{
 };
 
 pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError> {
+    let capabilities = crate::aggregate::Capabilities::derive(program.types())
+        .map_err(|(_, message)| ValidationError(message))?;
     for f in &mut program.functions {
         let facts = binding_analysis::analyze(f, None).map_err(|e| ValidationError(e.message))?;
         for bid in 0..f.blocks.len() {
@@ -16,27 +18,11 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
             let mut instructions = Vec::new();
             for i in &f.blocks[bid].instructions {
                 if let InstructionKind::ExitScope(scope) = i.kind {
-                    append_cleanup(
-                        f,
-                        crate::aggregate::Types {
-                            structs: &program.structs,
-                            arrays: &program.arrays,
-                        },
-                        &state,
-                        scope,
-                        i.span,
-                        &mut instructions,
-                    );
+                    append_cleanup(f, &capabilities, &state, scope, i.span, &mut instructions);
                 }
                 let mut lowered = i.clone();
                 if let InstructionKind::Store { place, value } = i.kind
-                    && needs_drop(
-                        f.places[place.0].ty,
-                        crate::aggregate::Types {
-                            structs: &program.structs,
-                            arrays: &program.arrays,
-                        },
-                    )
+                    && needs_drop(f.places[place.0].ty, &capabilities)
                 {
                     lowered.kind = if state[place.0] & INITIALIZED == 0 {
                         InstructionKind::Initialize { place, value }
@@ -53,17 +39,7 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
             }
             let term = f.blocks[bid].terminator.as_ref().unwrap();
             if matches!(term.kind, TerminatorKind::Return(_)) {
-                append_cleanup(
-                    f,
-                    crate::aggregate::Types {
-                        structs: &program.structs,
-                        arrays: &program.arrays,
-                    },
-                    &state,
-                    0,
-                    term.span,
-                    &mut instructions,
-                );
+                append_cleanup(f, &capabilities, &state, 0, term.span, &mut instructions);
             }
             f.blocks[bid].instructions = instructions;
         }
@@ -72,7 +48,7 @@ pub(crate) fn elaborate(mut program: Program) -> Result<Program, ValidationError
 }
 fn append_cleanup(
     f: &Function,
-    structs: crate::aggregate::Types<'_>,
+    structs: &crate::aggregate::Capabilities,
     state: &[u8],
     scope: usize,
     span: crate::source::Span,

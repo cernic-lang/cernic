@@ -480,6 +480,8 @@ fn lower_function(
     source: &Source,
     structs: Types<'_>,
 ) -> Result<(), String> {
+    let capabilities =
+        crate::aggregate::Capabilities::derive(structs).expect("validated capabilities");
     let mut ctx = module.make_context();
     ctx.func.signature = signature(module, &f.parameters, f.result, structs);
     ctx.func.name = UserFuncName::user(0, id.as_u32());
@@ -596,7 +598,7 @@ fn lower_function(
             };
             if let Some((p, conditional)) = destruction
                 && let Some(s) = structs.index(f.places[p.0].ty)
-                && crate::aggregate::needs_drop(f.places[p.0].ty, structs)
+                && capabilities.get(f.places[p.0].ty).needs_drop
             {
                 destroy_place(
                     &mut b,
@@ -668,13 +670,57 @@ fn lower_function(
                             })
                             .collect()
                     }
-                    ir::InstructionKind::Move(p) => read_fields(
+                    ir::InstructionKind::Load(p) | ir::InstructionKind::Move(p) => read_fields(
                         &mut b,
                         slots[p.0],
                         &layouts[p.0],
                         &aggregate_variables[p.0],
                         &components(ty, structs),
                     ),
+                    ir::InstructionKind::Field { owner, field } => {
+                        let (offset, start) =
+                            projection(f.places[owner.0].ty, *field, structs, &struct_layouts);
+                        let child = layout(ty, structs)?;
+                        components(ty, structs)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                machine_type(t).map(|t| {
+                                    if let Some(slot) = slots[owner.0] {
+                                        let offset = offset
+                                            .checked_add(child.offsets[i])
+                                            .expect("validated layout budget");
+                                        b.ins().stack_load(types::I64, t, slot, offset)
+                                    } else {
+                                        b.use_var(aggregate_variables[owner.0][start + i].unwrap())
+                                    }
+                                })
+                            })
+                            .collect()
+                    }
+                    ir::InstructionKind::ReadRef { reference, field } => {
+                        let pointer = b.use_var(variables[reference.0].unwrap());
+                        let offset = projection(
+                            f.places[reference.0].ty.referent().unwrap(),
+                            *field,
+                            structs,
+                            &struct_layouts,
+                        )
+                        .0;
+                        let child = layout(ty, structs)?;
+                        components(ty, structs)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                machine_type(t).map(|t| {
+                                    let offset = offset
+                                        .checked_add(child.offsets[i])
+                                        .expect("validated layout budget");
+                                    b.ins().load(t, cl::MemFlagsData::new(), pointer, offset)
+                                })
+                            })
+                            .collect()
+                    }
                     ir::InstructionKind::Construct { fields, .. }
                     | ir::InstructionKind::Array {
                         elements: fields, ..

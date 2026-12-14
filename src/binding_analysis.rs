@@ -26,8 +26,11 @@ pub(crate) struct Analysis {
     pub inputs: Vec<Vec<u8>>,
     pub reachable: Vec<bool>,
 }
-pub(crate) fn needs_drop(ty: crate::semantic::Type, structs: crate::aggregate::Types<'_>) -> bool {
-    crate::aggregate::needs_drop(ty, structs)
+pub(crate) fn needs_drop(
+    ty: crate::semantic::Type,
+    structs: &crate::aggregate::Capabilities,
+) -> bool {
+    structs.get(ty).needs_drop
 }
 /// Places retain lexical declaration identities; parameter order is explicit in
 /// their kind and does not depend on the physical order of place storage.
@@ -41,7 +44,7 @@ pub(crate) fn cleanup_order(f: &Function, id: usize) -> (u8, usize) {
 }
 pub(crate) fn analyze(
     f: &Function,
-    cleanup: Option<crate::aggregate::Types<'_>>,
+    cleanup: Option<&crate::aggregate::Capabilities>,
 ) -> Result<Analysis, Diagnostic> {
     // Scope stacks must agree exactly across every reachable CFG edge. Unlike
     // initialization facts, this is a structural invariant, not a lattice join.
@@ -440,7 +443,7 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
 
 fn validate_cleanup(
     f: &Function,
-    structs: crate::aggregate::Types<'_>,
+    structs: &crate::aggregate::Capabilities,
     block: &BasicBlock,
     index: usize,
     state: &[u8],

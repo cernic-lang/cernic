@@ -769,3 +769,31 @@ fn arrays_native_layout_stride_and_zero_component_transfers_execute() {
         );
     }
 }
+
+#[test]
+fn structural_copy_native_values_and_borrowed_regions() {
+    for text in [
+        "fn main()->i32{var a:[i32;2]=[20,22];var b:[i32;2]=a;b[0]=100;return a[0]+b[1];}",
+        "copy struct P{x:i32,y:i32} struct C{p:P,rows:[[i32;2];2]} fn main()->i32{let c:C=C{p:P{x:20,y:22},rows:[[1,2],[20,22]]};let p:P=c.p;var row:[i32;2]=c.rows[1];row[0]=0;return p.x+c.rows[1][1];}",
+        "fn copy(a:[i32;2])->[i32;2]{return a;} fn main()->i32{var a:[i32;2];a=[20,22];a=a;let b:[i32;2]=copy(a);let c:[i32;2]=move a;a=c;drop c;return a[0]+b[1];}",
+        "fn duplicate(a:&[i32;2])->[i32;2]{return *a;} fn main()->i32{var a:[i32;2]=[20,22];var b:[i32;2]=duplicate(&a);let x:&mut i32=&mut a[0];let y:&mut i32=&mut b[0];*x=10;*y=20;return b[0]+a[1];}",
+        "fn row(a:&mut [[i32;2];2])->&mut [i32;2] from a[1]{return &mut a[1];} fn main()->i32{var a:[[i32;2];2]=[[1,2],[0,22]];let r:&mut [i32;2]=row(&mut a);r[0]=20;let b:[i32;2]=*r;r[0]=0;return b[0]+b[1];}",
+        "fn main()->i32{var a:[[i32;2];2]=[[20,22],[0,0]];let p:&mut [[i32;2];2]=&mut a;let r:&mut [i32;2]=&mut p[1];let b:[i32;2]=p[0];r[0]=9;return b[0]+b[1];}",
+        "fn f(flag:bool)->i32{var a:[[i32;2];2]=[[20,22],[22,20]];let r:&[i32;2];if flag{r=&a[0];}else{r=&a[1];}let b:[i32;2]=*r;drop a;return b[0]+b[1];} fn main()->i32{if f(true)==42&&f(false)==42{return 42;}return 1;}",
+        "fn unit()->unit{return;} copy struct U{a:unit,b:[i32;0]} fn empty(a:[U;2])->[U;2]{return a;} fn main()->i32{let u:U=U{a:unit(),b:[]};let a:[U;2]=[u,u];let b:[U;2]=empty(a);let c:U=b[1];drop a;drop c;var z:[i32;0]=[];let r:&mut [i32;0]=&mut z;let q:[i32;0]=*r;drop z;let w:[i32;0]=q;return 42;}",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
+}
+#[test]
+fn structural_copy_native_snapshots_and_padded_relative_paths() {
+    for text in [
+        "fn change(a:&mut [i32;2])->i32{a[0]=99;return 0;} fn sum(a:[i32;2],n:i32)->i32{return a[0]+a[1];} fn main()->i32{var a:[i32;2]=[20,22];return sum(a,change(&mut a));}",
+        "fn change(a:&mut [i32;2])->[i32;2]{a[0]=99;return [1,2];} fn main()->i32{var a:[i32;2]=[20,22];let b:[[i32;2];2]=[a,change(&mut a)];return b[0][0]+b[0][1];}",
+        "struct C{a:[i32;2],b:bool} fn change(a:&mut [i32;2])->bool{a[0]=99;return true;} fn main()->i32{var a:[i32;2]=[20,22];let c:C=C{a:a,b:false||change(&mut a)};return c.a[0]+c.a[1];}",
+        "fn change(a:&mut [i32;2])->bool{a[0]=99;return true;} fn sum(a:[i32;2],b:bool)->i32{return a[0]+a[1];} fn main()->i32{var a:[i32;2]=[20,22];return sum(a,false||change(&mut a));}",
+        "fn unit()->unit{return;} copy struct P{b:bool,x:i64,z:[i32;0],y:u64,u:unit} struct C{prefix:i32,a:[P;3]} fn main()->i32{let p:P=P{b:true,x:5000000000,z:[],y:18446744073709551615,u:unit()};var c:C=C{prefix:7,a:[p,p,p]};let view:&mut [P;3]=&mut c.a;view[1].x=-5000000000;let q:P=view[1];let shared:&[P;3]=&*view;let a:[P;3]=*shared;var b:[P;3]=a;let r:&mut i64=&mut b[1].x;*r=7;if q.x==-5000000000&&q.y==18446744073709551615&&q.b&&a[1].x==-5000000000&&a[2].x==5000000000&&b[1].x==7&&c.a[0].x==5000000000{return 42;}return 1;}",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
+}

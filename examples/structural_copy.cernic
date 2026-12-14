@@ -1,0 +1,20 @@
+// Structural arrays and explicitly opted-in nominal values copy independently.
+copy struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Container {
+    points: [Point; 2],
+}
+
+fn main() -> i32 {
+    let point: Point = Point { x: 20, y: 22 };
+    let owner: Container = Container { points: [point, point] };
+    let points: [Point; 2] = owner.points;
+    var duplicate: [Point; 2] = points;
+    duplicate[0].x = 100;
+    let transferred: [Point; 2] = move duplicate;
+    drop transferred;
+    return points[0].x + owner.points[1].y;
+}
