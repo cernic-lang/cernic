@@ -69,13 +69,6 @@ impl Type {
     pub fn is_aggregate(self) -> bool {
         matches!(self, Self::Struct(_) | Self::Array(_))
     }
-    /// Compiler-supported copying; structural array Copy remains deferred.
-    pub fn is_copy(self) -> bool {
-        !matches!(
-            self,
-            Self::Struct(_) | Self::Array(_) | Self::Reference { mutable: true, .. }
-        )
-    }
     pub fn is_integer(self) -> bool {
         matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
     }
@@ -264,6 +257,8 @@ pub struct FunctionSemantics {
 }
 #[derive(Debug, Clone)]
 pub struct StructType {
+    /// Declaration opt-in, not proof of Copy eligibility.
+    pub copy: bool,
     pub destructor: Option<usize>,
     pub name: String,
     pub fields: Vec<(String, Type)>,
@@ -275,6 +270,7 @@ pub struct ArrayType {
 }
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
+    pub(crate) capabilities: crate::aggregate::Capabilities,
     pub arrays: Vec<ArrayType>,
     pub structs: Vec<StructType>,
     pub syntax: Program,
@@ -431,6 +427,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             ));
         }
         structs.push(StructType {
+            copy: declaration.copy,
             destructor: None,
             name: declaration.name.text.clone(),
             fields: Vec::new(),
@@ -641,9 +638,15 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         .map_err(|e| error(function.span, e))?;
         signatures.push(signature);
     }
+    let capabilities = crate::aggregate::Capabilities::derive(Types {
+        structs: &structs,
+        arrays: &arrays,
+    })
+    .map_err(|(id, message)| error(syntax.structs[id].name.span, message))?;
     let mut functions = Vec::new();
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
+            capabilities: &capabilities,
             receiver: function.destructor.is_some(),
             signatures: &signatures,
             structs: &structs,
@@ -674,6 +677,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         functions.push(checker.info);
     }
     Ok(CheckedProgram {
+        capabilities,
         arrays,
         structs,
         syntax,
@@ -707,6 +711,7 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    capabilities: &'a crate::aggregate::Capabilities,
     receiver: bool,
     structs: &'a [StructType],
     arrays: &'a [ArrayType],
@@ -862,7 +867,7 @@ impl Checker<'_> {
                         ));
                     }
                 };
-                if !ty.is_copy() {
+                if ty.is_aggregate() {
                     return Err(error(
                         target.span,
                         "whole-aggregate replacement through references is unsupported",
@@ -1169,11 +1174,11 @@ impl Checker<'_> {
             }
             ExprKind::Deref(reference) => {
                 let ty = self.reference_place(reference, false)?.1;
-                if !ty.is_copy() {
+                if !self.capabilities.get(ty).copy {
                     return Err(error(
                         expr.span,
                         if matches!(ty, Type::Array(_)) {
-                            "array copying through references is not implemented"
+                            "cannot copy a non-Copy array through a reference"
                         } else {
                             "cannot extract a non-Copy owner through a reference"
                         },
@@ -1253,10 +1258,16 @@ impl Checker<'_> {
                     return Ok(self.record(expr, Type::U64));
                 }
                 let (local, index, ty) = self.field(owner, field)?;
-                if ty.is_aggregate() {
+                if !self.capabilities.get(ty).copy {
                     return Err(error(
                         expr.span,
-                        "owned aggregate field extraction is unsupported",
+                        "non-Copy aggregate field extraction is unsupported",
+                    ));
+                }
+                if self.receiver && local == 0 && ty.is_aggregate() {
+                    return Err(error(
+                        expr.span,
+                        "restricted receiver permits only primitive field inspection",
                     ));
                 }
                 self.info.uses.push(ResolvedUse {
@@ -1282,11 +1293,11 @@ impl Checker<'_> {
                     target: Resolution::Local(id),
                 });
                 let ty = self.info.locals[id].ty;
-                if !ty.is_copy() {
+                if !self.capabilities.get(ty).copy {
                     return Err(error(
                         name.span,
                         if matches!(ty, Type::Array(_)) {
-                            "array copying is not implemented; use explicit move"
+                            "non-Copy array element capability requires explicit move"
                         } else {
                             "non-Copy owner requires explicit move"
                         },

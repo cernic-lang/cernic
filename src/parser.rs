@@ -131,6 +131,15 @@ impl Parser<'_> {
         let mut functions = Vec::new();
         let mut structs = Vec::new();
         while !self.at(Kind::Eof) {
+            let copy = self.at(Kind::Ident)
+                && &self.text[self.current().span.start..self.current().span.end] == "copy"
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == Kind::Struct);
+            if copy {
+                self.take();
+            }
             if self.eat(Kind::Struct) {
                 let name = self.name()?;
                 self.expect(Kind::LBrace)?;
@@ -145,7 +154,7 @@ impl Parser<'_> {
                     }
                 }
                 self.expect(Kind::RBrace)?;
-                structs.push(Struct { name, fields });
+                structs.push(Struct { copy, name, fields });
             } else if self.at(Kind::Drop) {
                 let start = self.take().span;
                 let target = self.name()?;

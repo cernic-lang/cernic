@@ -40,8 +40,8 @@ fn array_types_construction_ownership_and_primitive_access() {
         "moved",
     );
     rejects(
-        "fn f()->unit{let a:[i32;1]=[1];let r:&[i32;1]=&a;let b:[i32;1]=*r;return;}",
-        "array copying through references",
+        "struct P{x:i32} fn f()->unit{let a:[P;1]=[P{x:1}];let r:&[P;1]=&a;let b:[P;1]=*r;return;}",
+        "non-Copy array through a reference",
     );
     rejects(
         "struct O{items:[i32;1]} drop O(self){self.items[0]=2;}",
@@ -76,12 +76,12 @@ fn array_types_construction_ownership_and_primitive_access() {
             "incompatible array initializer",
         ),
         (
-            "fn f()->unit{let a:[i32;2]=[1,2];let b:[i32;2]=a;return;}",
-            "array copying is not implemented",
+            "struct P{x:i32} fn f()->unit{let a:[P;2]=[P{x:1},P{x:2}];let b:[P;2]=a;return;}",
+            "non-Copy array",
         ),
         (
-            "fn f()->unit{let a:[i32;0]=[];let b:[i32;0]=a;return;}",
-            "array copying is not implemented",
+            "struct P{x:i32} fn f()->unit{let a:[P;0]=[];let b:[P;0]=a;return;}",
+            "non-Copy array",
         ),
         (
             "fn f()->unit{let a:[i32;2]=[1,2];let b:[i64;2]=move a;return;}",

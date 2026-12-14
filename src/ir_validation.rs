@@ -23,6 +23,8 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
     let shapes = crate::aggregate::validate_graph(program.types())
         .map_err(|(id, msg)| ValidationError(format!("aggregate #{id}: {msg}")))?;
+    let capabilities = crate::aggregate::Capabilities::derive(program.types())
+        .map_err(|(id, msg)| ValidationError(format!("struct #{id}: {msg}")))?;
     // Resolve every contract before any body or call is analyzed (also forward calls).
     for f in &program.functions {
         crate::aggregate::validate_signature(&f.parameters, f.result, &shapes, program.types())
@@ -76,12 +78,16 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
             "receiver outside destructor",
         )?;
         require(names.insert(&function.name), "duplicate function name")?;
-        validate_function(program, function)
+        validate_function(program, function, &capabilities)
             .map_err(|e| ValidationError(format!("function #{id} ({}): {e}", function.name)))?;
     }
     Ok(())
 }
-fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationError> {
+fn validate_function(
+    program: &Program,
+    f: &Function,
+    capabilities: &crate::aggregate::Capabilities,
+) -> Result<(), ValidationError> {
     require(f.entry.0 < f.blocks.len(), "invalid entry block")?;
     for ty in f
         .parameters
@@ -244,6 +250,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 }
                 InstructionKind::ReadRef { reference, field } => Some(reference_target(
                     program,
+                    capabilities,
                     place_type(*reference)?,
                     *field,
                     false,
@@ -280,7 +287,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     None
                 }
                 InstructionKind::ProtectRefField { reference, field } => {
-                    reference_target(program, place_type(*reference)?, *field, true)?;
+                    reference_target(program, capabilities, place_type(*reference)?, *field, true)?;
                     None
                 }
                 InstructionKind::ProtectRef(p) => {
@@ -296,8 +303,13 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     value,
                 } => {
                     require(
-                        reference_target(program, place_type(*reference)?, *field, true)?
-                            == value_type(*value)?,
+                        reference_target(
+                            program,
+                            capabilities,
+                            place_type(*reference)?,
+                            *field,
+                            true,
+                        )? == value_type(*value)?,
                         "borrowed write type mismatch",
                     )?;
                     None
@@ -306,7 +318,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     require(
                         values
                             .iter()
-                            .all(|(v, t)| t.is_copy() || consumed.contains(v)),
+                            .all(|(v, t)| capabilities.get(*t).copy || consumed.contains(v)),
                         "outstanding owned intermediate at full-expression boundary",
                     )?;
                     None
@@ -355,7 +367,9 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                         });
                         require(
                             values.iter().all(|(v, t)| {
-                                t.is_copy() || consumed.contains(v) || outgoing == Some(*v)
+                                capabilities.get(*t).copy
+                                    || consumed.contains(v)
+                                    || outgoing == Some(*v)
                             }),
                             "outstanding owned intermediate at scope exit",
                         )?;
@@ -391,14 +405,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 }
                 InstructionKind::Load(p) => {
                     let ty = place_type(*p)?;
-                    require(
-                        ty.is_copy(),
-                        if matches!(ty, Type::Array(_)) {
-                            "array copying is not implemented"
-                        } else {
-                            "cannot copy non-Copy owner"
-                        },
-                    )?;
+                    require(capabilities.get(ty).copy, "cannot copy non-Copy owner")?;
                     Some(ty)
                 }
                 InstructionKind::Move(p) => {
@@ -435,12 +442,12 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                     )
                     .map_err(|e| ValidationError(e.into()))?;
                     require(
-                        !field.is_empty()
-                            && !matches!(
-                                ty,
-                                Type::Struct(_) | Type::Array(_) | Type::Reference { .. }
-                            ),
-                        "owned aggregate field extraction is unsupported",
+                        !field.is_empty() && capabilities.get(ty).copy,
+                        "non-Copy aggregate field extraction is unsupported",
+                    )?;
+                    require(
+                        f.places[owner.0].kind != PlaceKind::Receiver || !ty.is_aggregate(),
+                        "restricted receiver permits only primitive field inspection",
                     )?;
                     Some(ty)
                 }
@@ -538,7 +545,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 _ => vec![],
             };
             for operand in operands {
-                if !value_type(operand)?.is_copy() {
+                if !capabilities.get(value_type(operand)?).copy {
                     require(consumed.insert(operand), "owned temporary consumed twice")?;
                 }
             }
@@ -567,7 +574,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
                 };
                 require(ty == f.result, "return type mismatch")?;
                 if let Some(v) = value
-                    && !ty.is_copy()
+                    && !capabilities.get(ty).copy
                 {
                     require(consumed.insert(v), "owned temporary consumed twice")?;
                 }
@@ -579,7 +586,7 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
             TerminatorKind::Jump(_) => {}
         }
         for (value, ty) in &values {
-            if !ty.is_copy() {
+            if !capabilities.get(*ty).copy {
                 require(
                     consumed.contains(value),
                     "owned temporary has no transfer or destruction",
@@ -600,13 +607,14 @@ fn validate_function(program: &Program, f: &Function) -> Result<(), ValidationEr
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
-    let facts = crate::binding_analysis::analyze(f, Some(program.types()))
+    let facts = crate::binding_analysis::analyze(f, Some(capabilities))
         .map_err(|d| ValidationError(d.message))?;
     crate::loan_analysis::analyze(program, f, &facts).map_err(|d| ValidationError(d.message))
 }
 
 fn reference_target(
     program: &Program,
+    capabilities: &crate::aggregate::Capabilities,
     ty: Type,
     field: ProjectionPath,
     write: bool,
@@ -620,8 +628,16 @@ fn reference_target(
     let ty = crate::semantic::projected_type(to.ty(), field, program.types())
         .map_err(|e| ValidationError(e.into()))?;
     require(
-        !ty.is_aggregate(),
-        "whole-aggregate dereference access is unsupported",
+        if write {
+            !ty.is_aggregate()
+        } else {
+            capabilities.get(ty).copy
+        },
+        if write {
+            "whole-aggregate dereference access is unsupported"
+        } else {
+            "cannot copy non-Copy referent"
+        },
     )?;
     Ok(ty)
 }

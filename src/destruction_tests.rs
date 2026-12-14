@@ -571,3 +571,20 @@ fn array_panics_stop_recursive_cleanup_replacement_and_return_delivery() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("division"));
     }
 }
+
+#[test]
+fn copied_subobjects_preserve_owner_cleanup_and_return_snapshots() {
+    let (events, output) = native(
+        "copy struct P{x:i32,y:i32} struct R{p:P,a:[i32;2]} drop R(self){record(self.p.x);record(self.a[0]);} fn record(n:i32)->unit{return;} fn f()->[i32;2]{let r:R=R{p:P{x:1,y:2},a:[20,22]};let p:P=r.p;record(p.y);return r.a;} fn main()->unit{let a:[i32;2]=f();record(a[0]+a[1]);let b:[i32;2]=a;drop a;record(b[0]+b[1]);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 20, 42, 42]);
+}
+#[test]
+fn zero_component_copies_and_noncopy_array_cleanup_remain_distinct() {
+    let (events, output) = native(
+        "copy struct U{z:[i32;0]} struct R{x:i32} drop R(self){record(self.x);} fn record(n:i32)->unit{return;} fn f()->U{let r:[R;2]=[R{x:1},R{x:2}];let u:U=U{z:[]};let a:[U;2]=[u,u];let b:[U;2]=a;drop a;return b[0];} fn main()->unit{let u:U=f();let v:U=move u;drop v;record(42);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 42]);
+}

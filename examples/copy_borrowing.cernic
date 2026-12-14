@@ -1,0 +1,18 @@
+fn duplicate(values: &[i32; 2]) -> [i32; 2] {
+    return *values;
+}
+
+fn main() -> i32 {
+    var matrix: [[i32; 2]; 2] = [[0, 22], [1, 2]];
+    let parent: &mut [[i32; 2]; 2] = &mut matrix;
+    let second: &mut [i32; 2] = &mut parent[1];
+    let snapshot: [i32; 2] = parent[0];
+    second[0] = 100;
+    parent[0][0] = 20;
+    let first: &[i32; 2] = &parent[0];
+    var owned: [i32; 2] = duplicate(first);
+    let exclusive: &mut [i32; 2] = &mut owned;
+    let independent: [i32; 2] = *exclusive;
+    exclusive[0] = 99;
+    return independent[0] + snapshot[1];
+}

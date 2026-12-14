@@ -13,6 +13,7 @@ pub struct Program {
 }
 #[derive(Debug, Clone)]
 pub struct Struct {
+    pub copy: bool,
     pub name: Name,
     pub fields: Vec<Parameter>,
 }

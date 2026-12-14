@@ -637,6 +637,7 @@ fn borrowed_call_argument_types_are_validated_independently() {
 fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
     let mut p = base(false);
     p.structs.push(cernic::semantic::StructType {
+        copy: false,
         name: "R".into(),
         fields: vec![("id".into(), Type::I32)],
         destructor: Some(1),
@@ -1614,11 +1615,13 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
                 structs: vec![],
             };
             p.structs.push(cernic::semantic::StructType {
+                copy: false,
                 name: "A".into(),
                 fields: vec![("n".into(), Type::I32)],
                 destructor: None,
             });
             p.structs.push(cernic::semantic::StructType {
+                copy: false,
                 name: "B".into(),
                 fields: vec![("n".into(), Type::I32)],
                 destructor: None,
@@ -1647,6 +1650,7 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
 
 fn point_type() -> cernic::semantic::StructType {
     cernic::semantic::StructType {
+        copy: false,
         name: "Point".into(),
         fields: vec![("x".into(), Type::I32), ("y".into(), Type::I32)],
         destructor: None,
@@ -1773,6 +1777,7 @@ fn raw_field_types_overlap_and_whole_owner_invalidation() {
     }
     let mut bad = p.clone();
     bad.structs.push(cernic::semantic::StructType {
+        copy: false,
         name: "Other".into(),
         fields: vec![("z".into(), Type::Bool)],
         destructor: None,
@@ -2273,11 +2278,13 @@ fn recursive_owner() -> Program {
         arrays: vec![],
         structs: vec![
             cernic::semantic::StructType {
+                copy: false,
                 name: "Resource".into(),
                 fields: vec![("id".into(), Type::I32)],
                 destructor: Some(1),
             },
             cernic::semantic::StructType {
+                copy: false,
                 name: "Outer".into(),
                 fields: vec![("left".into(), resource), ("right".into(), resource)],
                 destructor: None,
@@ -2542,6 +2549,7 @@ fn raw_recursive_cleanup_obligations_are_whole_owner_effects() {
 #[test]
 fn raw_nested_graphs_and_expansion_limits_precede_body_analysis() {
     let structure = |name: String, fields| cernic::semantic::StructType {
+        copy: false,
         name,
         fields,
         destructor: None,
@@ -2783,6 +2791,7 @@ fn raw_array_tables_require_canonical_valid_acyclic_bounded_types() {
         length: 0,
     }];
     p.structs = vec![cernic::semantic::StructType {
+        copy: false,
         name: "Cycle".into(),
         fields: vec![("array".into(), Type::Array(0))],
         destructor: None,
@@ -2904,11 +2913,10 @@ fn raw_array_construction_consumes_owned_and_zero_component_values() {
         .instructions
         .push(op(InstructionKind::EndExpression));
     rejects(&bad, "outstanding owned intermediate");
-    // No machine components and no destructor obligations still do not permit
-    // unsupported array copying or duplicate ownership transfer in this compiler.
+    // Zero-length arrays still require their element type to be Copy.
     let mut empty = p;
     empty.arrays.push(cernic::semantic::ArrayType {
-        element: Type::Unit,
+        element: Type::Struct(0),
         length: 0,
     });
     empty.arrays[0].element = Type::Array(1);
@@ -2931,6 +2939,8 @@ fn raw_array_construction_consumes_owned_and_zero_component_values() {
         elements[1] = ValueId(1);
     }
     rejects(&empty, "consumed twice");
+    empty.arrays[1].element = Type::Unit;
+    validate(&empty).unwrap();
 }
 #[test]
 fn raw_array_cleanup_and_length_are_independent_of_machine_payload() {
@@ -3140,4 +3150,446 @@ fn raw_typed_index_paths_reject_kind_bounds_and_parent_expansion() {
         .unwrap()
         .ty = Type::I64.reference(true).unwrap();
     rejects(&bad, "type");
+}
+
+#[test]
+fn raw_copy_declarations_require_independent_capability_validation() {
+    let mut p = Program {
+        structs: vec![point_type()],
+        arrays: vec![],
+        functions: vec![],
+    };
+    p.structs[0].copy = true;
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    bad.structs[0].destructor = Some(0);
+    rejects(&bad, "custom destructor");
+    p.structs.push(cernic::semantic::StructType {
+        copy: true,
+        name: "Outer".into(),
+        fields: vec![("p".into(), Type::Struct(0))],
+        destructor: None,
+    });
+    validate(&p).unwrap();
+    p.structs[0].copy = false;
+    rejects(&p, "non-Copy field");
+    p.arrays.push(cernic::semantic::ArrayType {
+        element: Type::Struct(0),
+        length: 0,
+    });
+    p.structs[1].fields[0].1 = Type::Array(0);
+    rejects(&p, "non-Copy field");
+    p.structs[0].copy = true;
+    validate(&p).unwrap();
+    p.structs[0].fields[0].1 = Type::Struct(1);
+    rejects(&p, "recursive by-value");
+}
+
+fn copy_owner() -> Program {
+    use cernic::{aggregate::ProjectionPath as Path, semantic::ArrayType};
+    let row = Type::Array(0);
+    let root = Type::Array(1);
+    let mut p = base(false);
+    p.arrays = vec![
+        ArrayType {
+            element: Type::I32,
+            length: 2,
+        },
+        ArrayType {
+            element: row,
+            length: 2,
+        },
+    ];
+    let f = &mut p.functions[0];
+    f.result = row;
+    f.places = vec![
+        place(root),
+        place(root.reference(true).unwrap()),
+        place(row.reference(true).unwrap()),
+    ];
+    f.blocks[0] = block(
+        vec![
+            constant(0),
+            value(
+                1,
+                row,
+                InstructionKind::Array {
+                    array: 0,
+                    elements: vec![ValueId(0), ValueId(0)],
+                },
+            ),
+            value(
+                2,
+                root,
+                InstructionKind::Array {
+                    array: 1,
+                    elements: vec![ValueId(1), ValueId(1)],
+                },
+            ),
+            store(0, 2),
+            value(
+                3,
+                row,
+                InstructionKind::Field {
+                    owner: PlaceId(0),
+                    field: Path::index(0),
+                },
+            ),
+        ],
+        TerminatorKind::Return(Some(ValueId(3))),
+    );
+    p
+}
+#[test]
+fn raw_copy_reads_require_capability_type_and_whole_initialization() {
+    use cernic::aggregate::ProjectionPath as Path;
+    let p = copy_owner();
+    validate(&p).unwrap();
+    for path in [Path::index(2), Path::single(0)] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions[4].kind = InstructionKind::Field {
+            owner: PlaceId(0),
+            field: path,
+        };
+        rejects(
+            &bad,
+            if path == Path::index(2) {
+                "out of bounds"
+            } else {
+                "requires a nominal"
+            },
+        );
+    }
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[4]
+        .result
+        .as_mut()
+        .unwrap()
+        .ty = Type::I32;
+    rejects(&bad, "type");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions.remove(3);
+    rejects(&bad, "uninitialized");
+    for operation in [
+        op(InstructionKind::Destroy(PlaceId(0))),
+        value(4, Type::Array(1), InstructionKind::Move(PlaceId(0))),
+    ] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions.insert(4, operation);
+        rejects(&bad, "moved-from or destroyed");
+    }
+    let mut whole = p.clone();
+    whole.functions[0].result = Type::Array(1);
+    whole.functions[0].blocks[0].instructions[4] =
+        value(3, Type::Array(1), InstructionKind::Load(PlaceId(0)));
+    validate(&whole).unwrap();
+    // Reuse of a Copy temporary is valid; explicit movement still vacates its binding.
+    whole.functions[0].blocks[0].instructions.push(store(0, 3));
+    validate(&whole).unwrap();
+    let mut empty = copy_owner();
+    empty.structs = vec![point_type()];
+    empty.arrays = vec![cernic::semantic::ArrayType {
+        element: Type::Struct(0),
+        length: 0,
+    }];
+    let f = &mut empty.functions[0];
+    f.places = vec![place(Type::Array(0))];
+    f.blocks[0] = block(
+        vec![
+            value(
+                0,
+                Type::Array(0),
+                InstructionKind::Array {
+                    array: 0,
+                    elements: vec![],
+                },
+            ),
+            store(0, 0),
+            value(1, Type::Array(0), InstructionKind::Load(PlaceId(0))),
+        ],
+        TerminatorKind::Return(Some(ValueId(1))),
+    );
+    rejects(&empty, "non-Copy owner");
+    empty.structs[0].copy = true;
+    validate(&empty).unwrap();
+}
+fn copy_through_parent() -> Program {
+    use cernic::aggregate::ProjectionPath as Path;
+    let mut p = copy_owner();
+    let f = &mut p.functions[0];
+    f.blocks[0].instructions.truncate(4);
+    f.blocks[0].instructions.extend([
+        value(
+            3,
+            Type::Array(1).reference(true).unwrap(),
+            InstructionKind::Borrow {
+                place: PlaceId(0),
+                field: Path::EMPTY,
+                mutable: true,
+            },
+        ),
+        store(1, 3),
+        value(
+            4,
+            Type::Array(0).reference(true).unwrap(),
+            InstructionKind::Reborrow {
+                parent: PlaceId(1),
+                field: Path::index(0),
+                mutable: true,
+            },
+        ),
+        store(2, 4),
+        value(
+            5,
+            Type::Array(0),
+            InstructionKind::ReadRef {
+                reference: PlaceId(1),
+                field: Path::index(1),
+            },
+        ),
+        op(InstructionKind::Destroy(PlaceId(2))),
+    ]);
+    f.blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Return(Some(ValueId(5)));
+    p
+}
+#[test]
+fn raw_aggregate_copy_preserves_regions_ancestors_and_liveness() {
+    use cernic::aggregate::ProjectionPath as Path;
+    let p = copy_through_parent();
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[8].kind = InstructionKind::ReadRef {
+        reference: PlaceId(1),
+        field: Path::index(0),
+    };
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[0].instructions[8].kind = InstructionKind::Field {
+        owner: PlaceId(0),
+        field: Path::index(1),
+    };
+    rejects(&bad, "conflicting access");
+    // Shared children still retain their exclusive ancestor's full region.
+    bad.functions[0].places[2].ty = Type::Array(0).reference(false).unwrap();
+    bad.functions[0].blocks[0].instructions[6] = value(
+        4,
+        Type::Array(0).reference(false).unwrap(),
+        InstructionKind::Reborrow {
+            parent: PlaceId(1),
+            field: Path::index(0),
+            mutable: false,
+        },
+    );
+    rejects(&bad, "conflicting access");
+    // Copy result itself carries no reference provenance: destruction after the final read is valid.
+    let mut good = p.clone();
+    good.functions[0].blocks[0].instructions.truncate(8);
+    good.functions[0].blocks[0].instructions.extend([
+        value(
+            5,
+            Type::Array(0),
+            InstructionKind::ReadRef {
+                reference: PlaceId(2),
+                field: Path::EMPTY,
+            },
+        ),
+        op(InstructionKind::Destroy(PlaceId(0))),
+    ]);
+    validate(&good).unwrap();
+    let mut bad = good.clone();
+    bad.functions[0].blocks[0].instructions.swap(8, 9);
+    rejects(&bad, "conflicting access");
+    for operation in [
+        op(InstructionKind::Destroy(PlaceId(2))),
+        value(
+            6,
+            Type::Array(0).reference(true).unwrap(),
+            InstructionKind::Move(PlaceId(2)),
+        ),
+    ] {
+        let mut bad = good.clone();
+        bad.functions[0].blocks[0].instructions.insert(8, operation);
+        if matches!(
+            bad.functions[0].blocks[0].instructions[8].kind,
+            InstructionKind::Move(_)
+        ) {
+            bad.functions[0].blocks[0]
+                .instructions
+                .insert(9, store(2, 6));
+            validate(&bad).unwrap(); // Restoring the descriptor is a valid counterpart.
+            // Use a separate same-typed destination so this reaches binding-state validation.
+            bad.functions[0]
+                .places
+                .push(place(Type::Array(0).reference(true).unwrap()));
+            bad.functions[0].blocks[0].instructions[9] = store(3, 6);
+        }
+        rejects(&bad, "moved-from or destroyed");
+    }
+}
+
+#[test]
+fn raw_copy_control_flow_joins_and_protection_remain_definite() {
+    use cernic::aggregate::ProjectionPath as Path;
+    let mut p = copy_owner();
+    let f = &mut p.functions[0];
+    f.places[1].ty = Type::Array(0).reference(false).unwrap();
+    f.blocks[0].instructions.truncate(4);
+    f.blocks[0].instructions.push(value(
+        3,
+        Type::Bool,
+        InstructionKind::Const(Constant::Boolean(true)),
+    ));
+    f.blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Branch {
+        condition: ValueId(3),
+        then_block: BlockId(1),
+        else_block: BlockId(2),
+    };
+    for (id, index) in [(4, 0), (5, 1)] {
+        f.blocks.push(block(
+            vec![
+                value(
+                    id,
+                    Type::Array(0).reference(false).unwrap(),
+                    InstructionKind::Borrow {
+                        place: PlaceId(0),
+                        field: Path::index(index),
+                        mutable: false,
+                    },
+                ),
+                store(1, id),
+            ],
+            TerminatorKind::Jump(BlockId(3)),
+        ));
+    }
+    f.blocks.push(block(
+        vec![
+            value(
+                6,
+                Type::Array(0),
+                InstructionKind::ReadRef {
+                    reference: PlaceId(1),
+                    field: Path::EMPTY,
+                },
+            ),
+            op(InstructionKind::Destroy(PlaceId(0))),
+        ],
+        TerminatorKind::Return(Some(ValueId(6))),
+    ));
+    validate(&p).unwrap();
+    let mut bad = p.clone();
+    bad.functions[0].blocks[3].instructions.swap(0, 1);
+    rejects(&bad, "conflicting access");
+    let mut bad = p.clone();
+    bad.functions[0].blocks[2].instructions.clear();
+    rejects(&bad, "uninitialized");
+    // Both incoming paths must establish protection before installing a copied value.
+    let mut p = copy_owner();
+    let f = &mut p.functions[0];
+    f.places.push(place(Type::Array(0)));
+    f.places[3].kind = PlaceKind::Local;
+    f.places[3].name = Some("destination".into());
+    f.blocks[0].instructions.truncate(4);
+    f.blocks[0].instructions.extend([
+        op(InstructionKind::Declare(PlaceId(3))),
+        store(3, 1),
+        value(
+            3,
+            Type::Bool,
+            InstructionKind::Const(Constant::Boolean(true)),
+        ),
+    ]);
+    f.blocks[0].terminator.as_mut().unwrap().kind = TerminatorKind::Branch {
+        condition: ValueId(3),
+        then_block: BlockId(1),
+        else_block: BlockId(2),
+    };
+    for _ in 0..2 {
+        f.blocks.push(block(
+            vec![op(InstructionKind::Protect(PlaceId(3)))],
+            TerminatorKind::Jump(BlockId(3)),
+        ));
+    }
+    f.blocks.push(block(
+        vec![
+            value(
+                4,
+                Type::Array(0),
+                InstructionKind::Field {
+                    owner: PlaceId(0),
+                    field: Path::index(0),
+                },
+            ),
+            store(3, 4),
+        ],
+        TerminatorKind::Return(Some(ValueId(4))),
+    ));
+    validate(&p).unwrap();
+    p.functions[0].blocks[2].instructions.clear();
+    rejects(&p, "protection");
+}
+
+#[test]
+fn raw_borrowed_copy_reconstructs_element_capabilities_even_without_payload() {
+    use cernic::aggregate::ProjectionPath as Path;
+    for mutable in [false, true] {
+        let mut p = base(mutable);
+        p.structs = vec![point_type()];
+        p.arrays = vec![cernic::semantic::ArrayType {
+            element: Type::Struct(0),
+            length: 0,
+        }];
+        let array = Type::Array(0);
+        let reference = array.reference(mutable).unwrap();
+        let f = &mut p.functions[0];
+        f.parameters = vec![reference];
+        f.result = array;
+        f.places = vec![place(reference)];
+        f.places[0].mutable = false;
+        f.places[0].kind = PlaceKind::Parameter(0);
+        f.blocks[0] = block(
+            vec![
+                value(0, reference, InstructionKind::Parameter(0)),
+                store(0, 0),
+                value(
+                    1,
+                    array,
+                    InstructionKind::ReadRef {
+                        reference: PlaceId(0),
+                        field: Path::EMPTY,
+                    },
+                ),
+            ],
+            TerminatorKind::Return(Some(ValueId(1))),
+        );
+        rejects(&p, "non-Copy referent");
+        p.structs[0].copy = true;
+        validate(&p).unwrap();
+        p.functions[0].blocks[0]
+            .instructions
+            .insert(2, op(InstructionKind::Destroy(PlaceId(0))));
+        rejects(&p, "moved-from or destroyed");
+    }
+    // A repeated opted-in nominal operand is legal; removing opt-in restores unique consumption.
+    let mut p = copy_owner();
+    p.structs = vec![point_type()];
+    p.structs[0].copy = true;
+    p.arrays[0].element = Type::Struct(0);
+    p.functions[0].blocks[0].instructions.insert(
+        1,
+        value(
+            7,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(0)],
+            },
+        ),
+    );
+    p.functions[0].blocks[0].instructions[2].kind = InstructionKind::Array {
+        array: 0,
+        elements: vec![ValueId(7), ValueId(7)],
+    };
+    validate(&p).unwrap();
+    p.structs[0].copy = false;
+    rejects(&p, "consumed twice");
 }
