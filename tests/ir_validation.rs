@@ -636,3 +636,119 @@ fn unreachable_protection_does_not_weaken_reachable_facts() {
     });
     validate(&p).unwrap();
 }
+
+#[test]
+fn independent_bitwise_operands_results_and_definitions_are_checked() {
+    let parameter = |ty, index| Place {
+        ty,
+        kind: PlaceKind::Parameter(index),
+        mutable: false,
+        ..place()
+    };
+    for ty in [
+        Type::I32,
+        Type::I64,
+        Type::U32,
+        Type::U64,
+        Type::Bool,
+        Type::Unit,
+        Type::I32.reference(false).unwrap(),
+    ] {
+        for binary in [
+            None,
+            Some(BinaryOp::BitAnd),
+            Some(BinaryOp::BitOr),
+            Some(BinaryOp::BitXor),
+        ] {
+            let mut p = base();
+            let f = &mut p.functions[0];
+            f.parameters = vec![ty];
+            f.result = if ty.is_integer() { ty } else { Type::I32 };
+            f.places = vec![parameter(ty, 0)];
+            let kind = match binary {
+                Some(op) => InstructionKind::Binary {
+                    op,
+                    left: ValueId(0),
+                    right: ValueId(0),
+                },
+                None => InstructionKind::Unary {
+                    op: UnaryOp::Complement,
+                    value: ValueId(0),
+                },
+            };
+            f.blocks[0].instructions = vec![
+                instruction(0, ty, InstructionKind::Parameter(0)),
+                store(0, 0),
+                instruction(1, ty, kind),
+            ];
+            f.blocks[0].terminator = term(TerminatorKind::Return(Some(ValueId(1))));
+            if !ty.is_integer() {
+                rejects(&p, "operand type");
+                continue;
+            }
+            validate(&p).unwrap();
+            let mut bad = p.clone();
+            bad.functions[0].blocks[0].instructions[2]
+                .result
+                .as_mut()
+                .unwrap()
+                .ty = Type::Bool;
+            rejects(&bad, "result type");
+            let mut bad = p.clone();
+            match &mut bad.functions[0].blocks[0].instructions[2].kind {
+                InstructionKind::Unary { value, .. } => *value = ValueId(99),
+                InstructionKind::Binary { right, .. } => *right = ValueId(99),
+                _ => unreachable!(),
+            }
+            rejects(&bad, "defined");
+            if let Some(op) = binary {
+                let f = &mut p.functions[0];
+                let other = if ty == Type::I32 {
+                    Type::U32
+                } else {
+                    Type::I32
+                };
+                f.parameters.push(other);
+                f.places.push(parameter(other, 1));
+                f.blocks[0]
+                    .instructions
+                    .insert(2, instruction(2, other, InstructionKind::Parameter(1)));
+                f.blocks[0].instructions.insert(3, store(1, 2));
+                f.blocks[0].instructions[4].kind = InstructionKind::Binary {
+                    op,
+                    left: ValueId(0),
+                    right: ValueId(2),
+                };
+                rejects(&p, "operand type mismatch");
+            }
+        }
+    }
+    let mut p = base();
+    p.structs.push(cernic::semantic::StructType {
+        name: "P".into(),
+        fields: vec![("x".into(), Type::I32)],
+        copy: true,
+        destructor: None,
+    });
+    p.functions[0].parameters = vec![Type::Struct(0)];
+    p.functions[0].places = vec![parameter(Type::Struct(0), 0)];
+    p.functions[0].blocks[0].instructions = vec![
+        instruction(0, Type::Struct(0), InstructionKind::Parameter(0)),
+        store(0, 0),
+        instruction(
+            1,
+            Type::Struct(0),
+            InstructionKind::Unary {
+                op: UnaryOp::Complement,
+                value: ValueId(0),
+            },
+        ),
+    ];
+    rejects(&p, "invalid unary operand type");
+    p.functions[0].blocks[0].instructions[2].kind = InstructionKind::Binary {
+        op: BinaryOp::BitAnd,
+        left: ValueId(0),
+        right: ValueId(0),
+    };
+    rejects(&p, "invalid binary operand type");
+}

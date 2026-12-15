@@ -189,9 +189,42 @@ impl Parser<'_> {
         Ok(())
     }
     fn program(mut self) -> Result<Program, Diagnostic> {
+        let mut constants = Vec::new();
+        let mut assertions = Vec::new();
         let mut functions = Vec::new();
         let mut structs = Vec::new();
         while !self.at(Kind::Eof) {
+            if self.at(Kind::Const) {
+                if constants.len() >= crate::named_constants::MAX_DECLARATIONS {
+                    return Err(self.error("constant declaration resource limit exceeded (4096)"));
+                }
+                let start = self.take().span;
+                let name = self.name()?;
+                self.expect(Kind::Colon)?;
+                let ty = self.type_annotation()?;
+                self.expect(Kind::Eq)?;
+                let value = self.required_expression()?;
+                self.required_constants.pop(); // Named initializers are evaluated in dependency order.
+                let end = self.expect(Kind::Semi)?.span;
+                constants.push(ConstantDeclaration {
+                    name,
+                    ty,
+                    value,
+                    span: start.through(end),
+                });
+                continue;
+            }
+            if self.at(Kind::ConstAssert) {
+                self.take();
+                self.expect(Kind::LParen)?;
+                let value = self.required_expression()?;
+                self.required_constants.pop();
+                self.expect(Kind::RParen)?;
+                self.expect(Kind::Semi)?;
+                assertions.push(value);
+                continue;
+            }
+
             let copy = self.at(Kind::Ident)
                 && &self.text[self.current().span.start..self.current().span.end] == "copy"
                 && self
@@ -251,6 +284,8 @@ impl Parser<'_> {
             }
         }
         Ok(Program {
+            constants,
+            assertions,
             functions,
             structs,
             type_annotations: self.type_annotations,
@@ -468,7 +503,7 @@ impl Parser<'_> {
         let mut left = match token.kind {
             Kind::Amp | Kind::Star => {
                 let mutable = token.kind == Kind::Amp && self.eat(Kind::Mut);
-                let operand = self.expression(7)?;
+                let operand = self.expression(10)?;
                 let span = token.span.through(operand.span);
                 Expr {
                     kind: if token.kind == Kind::Amp {
@@ -562,20 +597,22 @@ impl Parser<'_> {
                 }
             }
             Kind::Move => {
-                let operand = self.expression(7)?;
+                let operand = self.expression(10)?;
                 let span = token.span.through(operand.span);
                 Expr {
                     kind: ExprKind::Move(Box::new(operand)),
                     span,
                 }
             }
-            Kind::Minus | Kind::Bang => {
-                let operand = self.expression(7)?;
+            Kind::Minus | Kind::Bang | Kind::Tilde => {
+                let operand = self.expression(10)?;
                 let span = token.span.through(operand.span);
                 Expr {
                     kind: ExprKind::Unary {
                         op: if token.kind == Kind::Minus {
                             UnaryOp::Negate
+                        } else if token.kind == Kind::Tilde {
+                            UnaryOp::Complement
                         } else {
                             UnaryOp::Not
                         },
@@ -653,17 +690,20 @@ fn binary(kind: Kind) -> Option<(BinaryOp, u8)> {
     Some(match kind {
         Kind::OrOr => (ShortCircuitOr, 0),
         Kind::AndAnd => (ShortCircuitAnd, 1),
-        Kind::EqEq => (Equal, 2),
-        Kind::Ne => (NotEqual, 2),
-        Kind::Lt => (Less, 3),
-        Kind::Le => (LessEqual, 3),
-        Kind::Gt => (Greater, 3),
-        Kind::Ge => (GreaterEqual, 3),
-        Kind::Plus => (Add, 4),
-        Kind::Minus => (Subtract, 4),
-        Kind::Star => (Multiply, 5),
-        Kind::Slash => (Divide, 5),
-        Kind::Percent => (Remainder, 5),
+        Kind::Pipe => (BitOr, 2),
+        Kind::Caret => (BitXor, 3),
+        Kind::Amp => (BitAnd, 4),
+        Kind::EqEq => (Equal, 5),
+        Kind::Ne => (NotEqual, 5),
+        Kind::Lt => (Less, 6),
+        Kind::Le => (LessEqual, 6),
+        Kind::Gt => (Greater, 6),
+        Kind::Ge => (GreaterEqual, 6),
+        Kind::Plus => (Add, 7),
+        Kind::Minus => (Subtract, 7),
+        Kind::Star => (Multiply, 8),
+        Kind::Slash => (Divide, 8),
+        Kind::Percent => (Remainder, 8),
         _ => return None,
     })
 }

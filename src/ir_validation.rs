@@ -476,6 +476,7 @@ fn validate_function(
                     let ty = value_type(*value)?;
                     require(
                         match op {
+                            UnaryOp::Complement => ty.is_integer(),
                             UnaryOp::Not => ty == Type::Bool,
                             UnaryOp::Neg => matches!(ty, Type::I32 | Type::I64),
                         },
@@ -494,7 +495,10 @@ fn validate_function(
                     Some(
                         if matches!(
                             op,
-                            BinaryOp::Add
+                            BinaryOp::BitAnd
+                                | BinaryOp::BitOr
+                                | BinaryOp::BitXor
+                                | BinaryOp::Add
                                 | BinaryOp::Sub
                                 | BinaryOp::Mul
                                 | BinaryOp::Div

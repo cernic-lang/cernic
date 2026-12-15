@@ -88,9 +88,13 @@ pub enum Constant {
 pub enum UnaryOp {
     Neg,
     Not,
+    Complement,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
+    BitAnd,
+    BitOr,
+    BitXor,
     Add,
     Sub,
     Mul,

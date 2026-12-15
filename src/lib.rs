@@ -20,6 +20,8 @@ pub mod ir_validation;
 pub mod lexer;
 mod loan_analysis;
 pub mod lowering;
+mod name_resolution;
+mod named_constants;
 pub mod parser;
 pub mod semantic;
 pub mod source;

@@ -222,6 +222,7 @@ pub struct Scope {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
+    Constant(usize),
     Function(usize),
     Local(usize),
     Field(usize, Box<ProjectionPath>),
@@ -267,6 +268,7 @@ pub struct ArrayType {
 }
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
+    pub constants: Vec<crate::named_constants::NamedConstant>,
     pub(crate) capabilities: crate::aggregate::Capabilities,
     pub arrays: Vec<ArrayType>,
     pub structs: Vec<StructType>,
@@ -341,12 +343,50 @@ fn intern_annotation(
 }
 
 pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
+    let mut module = HashMap::new();
+    for (id, c) in syntax.constants.iter().enumerate() {
+        if module
+            .insert(c.name.text.clone(), Resolution::Constant(id))
+            .is_some()
+        {
+            return Err(error(
+                c.name.span,
+                format!("duplicate constant '{}'", c.name.text),
+            ));
+        }
+    }
+    for (id, f) in syntax.functions.iter().enumerate() {
+        if f.destructor.is_some() {
+            continue;
+        }
+        if let Some(old) = module.insert(f.name.text.clone(), Resolution::Function(id)) {
+            return Err(error(
+                f.name.span,
+                if matches!(old, Resolution::Constant(_)) {
+                    format!("constant/function name collision '{}'", f.name.text)
+                } else {
+                    format!("duplicate function '{}'", f.name.text)
+                },
+            ));
+        }
+    }
+    let resolutions = crate::name_resolution::resolve(&syntax, &module)?;
     let mut budget = crate::const_eval::Budget::default();
+    let named = crate::named_constants::evaluate(&syntax, &resolutions, &mut budget)?;
+    let resolve =
+        |name: &Name| Ok(named[crate::named_constants::constant_id(name, &resolutions)?].value);
+    for assertion in &syntax.assertions {
+        let value =
+            crate::const_eval::evaluate_with(assertion, Some(Type::Bool), &mut budget, &resolve)?;
+        if value != crate::const_eval::ConstValue::Bool(true) {
+            return Err(error(assertion.span, "compile-time assertion failed"));
+        }
+    }
     let mut constants = HashMap::new();
     for expr in &syntax.required_constants {
         constants.insert(
             expr.span,
-            crate::const_eval::required_integer(expr, &mut budget)?,
+            crate::const_eval::required_integer_with(expr, &mut budget, &resolve)?,
         );
     }
     let mut annotations = HashMap::new();
@@ -427,7 +467,6 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             msg,
         )
     })?;
-    let mut names = HashMap::new();
     let mut signatures = Vec::new();
     for (id, function) in syntax.functions.iter().enumerate() {
         if let Some(target) = &function.destructor {
@@ -447,15 +486,6 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             if structs[s].destructor.replace(id).is_some() {
                 return Err(error(target.span, "duplicate destructor declaration"));
             }
-        }
-        if names
-            .insert(function.name.text.clone(), signatures.len())
-            .is_some()
-        {
-            return Err(error(
-                function.name.span,
-                format!("duplicate function '{}'", function.name.text),
-            ));
         }
         let borrowed_return = function
             .return_origin
@@ -574,8 +604,8 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             signatures: &signatures,
             structs: &structs,
             arrays: &arrays,
-            names: &names,
-            locals: vec![HashMap::new()],
+            resolutions: &resolutions,
+            named: &named,
             scope: 0,
             loop_depth: 0,
             info: FunctionSemantics {
@@ -600,6 +630,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         functions.push(checker.info);
     }
     Ok(CheckedProgram {
+        constants: named,
         capabilities,
         arrays,
         structs,
@@ -641,8 +672,8 @@ struct Checker<'a> {
     structs: &'a [StructType],
     arrays: &'a [ArrayType],
     signatures: &'a [Signature],
-    names: &'a HashMap<String, usize>,
-    locals: Vec<HashMap<String, usize>>,
+    resolutions: &'a HashMap<Span, Resolution>,
+    named: &'a [crate::named_constants::NamedConstant],
     scope: usize,
     loop_depth: usize,
     info: FunctionSemantics,
@@ -677,9 +708,7 @@ impl Checker<'_> {
             parent: Some(parent),
             span: block.span,
         });
-        self.locals.push(HashMap::new());
         let result = self.statements(&block.statements, result_type);
-        self.locals.pop();
         self.scope = parent;
         result
     }
@@ -745,7 +774,6 @@ impl Checker<'_> {
                 ty,
                 value,
             } => {
-                self.unique(name)?;
                 let ty = self.annotations[&ty.span];
                 if let Some(value) = value {
                     self.expected(value, ty, "incompatible initializer type")?;
@@ -831,20 +859,6 @@ impl Checker<'_> {
         Ok(Flow::normal())
     }
 
-    fn unique(&self, name: &Name) -> Result<(), Diagnostic> {
-        if self
-            .locals
-            .last()
-            .is_some_and(|scope| scope.contains_key(&name.text))
-        {
-            Err(error(
-                name.span,
-                format!("duplicate declaration '{}'", name.text),
-            ))
-        } else {
-            Ok(())
-        }
-    }
     fn owned_place(&self, id: usize, span: Span) -> Result<(), Diagnostic> {
         if self.receiver && id == 0 {
             Err(error(
@@ -856,11 +870,6 @@ impl Checker<'_> {
         }
     }
     fn declare(&mut self, name: &Name, ty: Type, mutable: bool) -> Result<(), Diagnostic> {
-        self.unique(name)?;
-        self.locals
-            .last_mut()
-            .expect("function scope exists")
-            .insert(name.text.clone(), self.info.locals.len());
         self.info.locals.push(Local {
             name: name.text.clone(),
             ty,
@@ -871,31 +880,47 @@ impl Checker<'_> {
         Ok(())
     }
     fn local(&self, name: &Name) -> Result<usize, Diagnostic> {
-        self.locals
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(&name.text))
-            .copied()
-            .ok_or_else(|| error(name.span, format!("undefined identifier '{}'", name.text)))
+        match self.resolutions.get(&name.span) {
+            Some(Resolution::Local(id)) => Ok(*id),
+            Some(Resolution::Constant(_)) => Err(error(
+                name.span,
+                "named constant is a value, not a local place; direct assignment, move, drop and borrowing are unsupported",
+            )),
+            _ => Err(error(
+                name.span,
+                format!("undefined identifier '{}'", name.text),
+            )),
+        }
     }
     fn function(&self, name: &Name) -> Result<usize, Diagnostic> {
-        if self
-            .locals
-            .iter()
-            .any(|scope| scope.contains_key(&name.text))
-        {
-            return Err(error(
+        match self.resolutions.get(&name.span) {
+            Some(Resolution::Function(id)) => Ok(*id),
+            Some(Resolution::Local(_)) => Err(error(
                 name.span,
                 format!(
                     "'{}' is a local binding, not a callable function",
                     name.text
                 ),
-            ));
+            )),
+            Some(Resolution::Constant(_)) => Err(error(
+                name.span,
+                "named constant is not a callable function",
+            )),
+            _ => Err(error(
+                name.span,
+                format!("undefined function '{}'", name.text),
+            )),
         }
-        self.names
-            .get(&name.text)
-            .copied()
-            .ok_or_else(|| error(name.span, format!("undefined function '{}'", name.text)))
+    }
+    fn name_type(&self, name: &Name) -> Result<Type, Diagnostic> {
+        match self.resolutions.get(&name.span) {
+            Some(Resolution::Constant(id)) => Ok(self.named[*id].ty),
+            Some(Resolution::Function(_)) => Err(error(
+                name.span,
+                "function identity is not a primitive value",
+            )),
+            _ => Ok(self.info.locals[self.local(name)?].ty),
+        }
     }
     fn adapt(&mut self, span: Span, from: Type, to: Type, reason: &str) -> Result<(), Diagnostic> {
         if from == to {
@@ -945,7 +970,7 @@ impl Checker<'_> {
             }
             ExprKind::Integer(_) => None,
             ExprKind::Boolean(_) => Some(Type::Bool),
-            ExprKind::Name(name) => Some(self.info.locals[self.local(name)?].ty),
+            ExprKind::Name(name) => Some(self.name_type(name)?),
             ExprKind::Call { name, .. } => Some(self.signatures[self.function(name)?].result),
             ExprKind::Group(inner) => self.established(inner)?,
             ExprKind::Unary {
@@ -953,8 +978,13 @@ impl Checker<'_> {
             } => Some(Type::Bool),
             ExprKind::Unary { operand, .. } => self.established(operand)?,
             ExprKind::Binary { op, left, right } => {
-                if arithmetic(*op) {
-                    merge(self.established(left)?, self.established(right)?, expr.span)?
+                if integer_operation(*op) {
+                    established_operands(
+                        *op,
+                        self.established(left)?,
+                        self.established(right)?,
+                        expr.span,
+                    )?
                 } else {
                     Some(Type::Bool)
                 }
@@ -1211,6 +1241,20 @@ impl Checker<'_> {
                 ty
             }
             ExprKind::Boolean(_) => Type::Bool,
+            ExprKind::Name(name)
+                if matches!(
+                    self.resolutions.get(&name.span),
+                    Some(Resolution::Constant(_))
+                ) =>
+            {
+                let target = self.resolutions[&name.span].clone();
+                let ty = self.name_type(name)?;
+                self.info.uses.push(ResolvedUse {
+                    span: name.span,
+                    target,
+                });
+                ty
+            }
             ExprKind::Name(name) => {
                 let id = self.local(name)?;
                 self.info.uses.push(ResolvedUse {
@@ -1263,6 +1307,20 @@ impl Checker<'_> {
                 Type::Bool
             }
             ExprKind::Unary {
+                op: UnaryOp::Complement,
+                operand,
+            } => {
+                let ty = self
+                    .established(operand)?
+                    .or(context.filter(|t| t.is_integer()))
+                    .unwrap_or(Type::I32);
+                if !ty.is_integer() {
+                    return Err(error(expr.span, "bitwise complement requires an integer"));
+                }
+                self.expected(operand, ty, "incompatible complement operand")?;
+                ty
+            }
+            ExprKind::Unary {
                 op: UnaryOp::Negate,
                 operand,
             } => {
@@ -1303,7 +1361,7 @@ impl Checker<'_> {
                     let b = self.expression(right, Some(operand_ty))?;
                     self.adapt(left.span, a, operand_ty, "incompatible left operand")?;
                     self.adapt(right.span, b, operand_ty, "incompatible right operand")?;
-                    if arithmetic(*op) {
+                    if integer_operation(*op) {
                         operand_ty
                     } else {
                         Type::Bool
@@ -1315,10 +1373,14 @@ impl Checker<'_> {
     }
 }
 
-pub(crate) fn arithmetic(op: BinaryOp) -> bool {
+/// Binary operators whose result retains the resolved integer operand type.
+pub(crate) fn integer_operation(op: BinaryOp) -> bool {
     matches!(
         op,
-        BinaryOp::Add
+        BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Add
             | BinaryOp::Subtract
             | BinaryOp::Multiply
             | BinaryOp::Divide
@@ -1399,8 +1461,8 @@ pub(crate) fn primitive_operand_type(
     context: Option<Type>,
     span: Span,
 ) -> Result<Type, Diagnostic> {
-    let ty = merge(left, right, span)?
-        .or(if arithmetic(op) {
+    let ty = established_operands(op, left, right, span)?
+        .or(if integer_operation(op) {
             context.filter(|t| t.is_integer())
         } else {
             None
@@ -1414,4 +1476,26 @@ pub(crate) fn primitive_operand_type(
         ));
     }
     Ok(ty)
+}
+
+/// Bitwise operators accept identical established types; literals remain contextual.
+pub(crate) fn established_operands(
+    op: BinaryOp,
+    a: Option<Type>,
+    b: Option<Type>,
+    span: Span,
+) -> Result<Option<Type>, Diagnostic> {
+    if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+        if let (Some(a), Some(b)) = (a, b)
+            && a != b
+        {
+            return Err(error(
+                span,
+                "bitwise operands require identical established integer types",
+            ));
+        }
+        Ok(a.or(b))
+    } else {
+        merge(a, b, span)
+    }
 }

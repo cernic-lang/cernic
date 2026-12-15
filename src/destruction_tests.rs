@@ -602,3 +602,12 @@ fn evaluated_constants_preserve_recursive_cleanup_and_copy_snapshots() {
     assert!(output.status.success());
     assert_eq!(events, [7, 7, 42]);
 }
+
+#[test]
+fn named_constants_materialize_without_cleanup_obligations() {
+    let (events, out) = native(
+        "const N:i32=2;const FIRST:i32=0;const LAST:i32=N-1;const VALUE:i32=20;const_assert(N==2);struct R{id:i32}drop R(self){record(self.id);}fn record(n:i32)->unit{return;}fn main()->unit{var a:[R;N]=[R{id:VALUE},R{id:22}];let r:&mut i32=&mut a[LAST].id;*r=*r|8;record(a[FIRST].id);return;}",
+    );
+    assert!(out.status.success());
+    assert_eq!(events, [20, 30, 20]);
+}
