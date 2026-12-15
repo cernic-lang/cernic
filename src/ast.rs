@@ -7,6 +7,8 @@ pub struct Name {
 }
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub constants: Vec<ConstantDeclaration>,
+    pub assertions: Vec<std::sync::Arc<Expr>>,
     pub functions: Vec<Function>,
     pub type_annotations: Vec<TypeAnnotation>,
     pub required_constants: Vec<std::sync::Arc<Expr>>,
@@ -121,9 +123,13 @@ pub enum ExprKind {
 pub enum UnaryOp {
     Negate,
     Not,
+    Complement,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
+    BitAnd,
+    BitOr,
+    BitXor,
     Add,
     Subtract,
     Multiply,
@@ -199,4 +205,12 @@ impl Expr {
             _ => vec![],
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstantDeclaration {
+    pub name: Name,
+    pub ty: TypeAnnotation,
+    pub value: std::sync::Arc<Expr>,
+    pub span: Span,
 }

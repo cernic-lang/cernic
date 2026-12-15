@@ -6,6 +6,11 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    Const,
+    ConstAssert,
     Mut,
     Drop,
     Ident,
@@ -92,6 +97,8 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                 i += 1;
             }
             match &text[start..i] {
+                "const" => Kind::Const,
+                "const_assert" => Kind::ConstAssert,
                 "fn" => Kind::Fn,
                 "struct" => Kind::Struct,
                 "move" => Kind::Move,
@@ -148,6 +155,9 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                     b'-' => Kind::Minus,
                     b'*' => Kind::Star,
                     b'&' => Kind::Amp,
+                    b'|' => Kind::Pipe,
+                    b'^' => Kind::Caret,
+                    b'~' => Kind::Tilde,
                     b'/' => Kind::Slash,
                     b'%' => Kind::Percent,
                     b'!' => Kind::Bang,

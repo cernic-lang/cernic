@@ -1020,6 +1020,7 @@ fn lower_function(
                 ir::InstructionKind::Unary { op, value } => {
                     let v = payload(*value)?;
                     Some(match op {
+                        ir::UnaryOp::Complement => b.ins().bnot(v),
                         ir::UnaryOp::Not => b.ins().bxor_imm_u(v, 1),
                         ir::UnaryOp::Neg => {
                             let min = if get(*value)?.0 == Type::I32 {
@@ -1132,6 +1133,12 @@ fn binary(
     use ir::BinaryOp::*;
     let (op, ty, a, c) = operands;
     let is_signed = signed(ty);
+    match op {
+        BitAnd => return Ok(b.ins().band(a, c)),
+        BitOr => return Ok(b.ins().bor(a, c)),
+        BitXor => return Ok(b.ins().bxor(a, c)),
+        _ => {}
+    }
     if matches!(op, Add | Sub | Mul) {
         let (value, overflow) = match (op, is_signed) {
             (Add, true) => b.ins().sadd_overflow(a, c),

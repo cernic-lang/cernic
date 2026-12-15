@@ -24,6 +24,7 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
             .get(index)
             .ok_or_else(|| bug("missing signature"))?;
         let mut builder = Builder {
+            constants: &checked.constants,
             capabilities: &checked.capabilities,
             function: Function {
                 name: signature.name.clone(),
@@ -139,6 +140,7 @@ struct LoopContext {
     exit: Option<BlockId>,
 }
 struct Builder<'a> {
+    constants: &'a [crate::named_constants::NamedConstant],
     capabilities: &'a crate::aggregate::Capabilities,
     function: Function,
     records: Records,
@@ -621,7 +623,21 @@ impl Builder<'_> {
             ast::ExprKind::Boolean(b) => {
                 self.emit(InstructionKind::Const(Constant::Boolean(*b)), ty, expr.span)?
             }
-            ast::ExprKind::Name(name) => self.load(self.records.place(name.span)?, expr.span)?,
+            ast::ExprKind::Name(name) => {
+                if let Some(Resolution::Constant(id)) = self.records.uses.get(&name.span) {
+                    let value = self
+                        .constants
+                        .get(*id)
+                        .ok_or_else(|| bug("invalid checked constant identity"))?
+                        .value;
+                    if value.ty() != ty {
+                        return Err(bug("checked constant type mismatch"));
+                    }
+                    self.emit(InstructionKind::Const(value.ir_constant()), ty, expr.span)?
+                } else {
+                    self.load(self.records.place(name.span)?, expr.span)?
+                }
+            }
             ast::ExprKind::Group(inner) => self.expression(inner)?,
             ast::ExprKind::Unary { op, operand } => {
                 if let (ast::UnaryOp::Negate, ast::ExprKind::Integer(digits)) = (op, &operand.kind)
@@ -641,6 +657,7 @@ impl Builder<'_> {
                     let op = match op {
                         ast::UnaryOp::Negate => UnaryOp::Neg,
                         ast::UnaryOp::Not => UnaryOp::Not,
+                        ast::UnaryOp::Complement => UnaryOp::Complement,
                     };
                     self.emit(
                         InstructionKind::Unary {
@@ -755,6 +772,9 @@ impl Builder<'_> {
 }
 fn binary(op: ast::BinaryOp) -> Result<BinaryOp, ValidationError> {
     Ok(match op {
+        ast::BinaryOp::BitAnd => BinaryOp::BitAnd,
+        ast::BinaryOp::BitOr => BinaryOp::BitOr,
+        ast::BinaryOp::BitXor => BinaryOp::BitXor,
         ast::BinaryOp::Add => BinaryOp::Add,
         ast::BinaryOp::Subtract => BinaryOp::Sub,
         ast::BinaryOp::Multiply => BinaryOp::Mul,

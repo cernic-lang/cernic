@@ -927,3 +927,86 @@ fn evaluated_shape_and_projection_examples_execute() {
         assert_eq!(out.status.code(), Some(42), "{out:?}");
     }
 }
+
+#[test]
+fn named_constants_and_strict_bitwise_operations_match_native_full_width_results() {
+    use cernic::const_eval::ConstValue;
+    for (ty, min, max) in [
+        ("i32", i128::from(i32::MIN), i128::from(i32::MAX)),
+        ("i64", i128::from(i64::MIN), i128::from(i64::MAX)),
+        ("u32", 0, i128::from(u32::MAX)),
+        ("u64", 0, i128::from(u64::MAX)),
+    ] {
+        for (a, b) in [
+            (0, 0),
+            (max, 0),
+            (max, max),
+            (min, max),
+            (12, 10),
+            (1431655765, 715827882),
+        ] {
+            for op in ["&", "|", "^", "~"] {
+                let n = match op {
+                    "&" => a & b,
+                    "|" => a | b,
+                    "^" => a ^ b,
+                    _ => !a,
+                };
+                let expected = match ty {
+                    "i32" => i128::from(n as i32),
+                    "i64" => i128::from(n as i64),
+                    "u32" => i128::from(n as u32),
+                    _ => i128::from(n as u64),
+                };
+                let constant = if op == "~" {
+                    "~A".to_string()
+                } else {
+                    format!("A{op}B")
+                };
+                let runtime = if op == "~" {
+                    "~a".to_string()
+                } else {
+                    format!("a{op}b")
+                };
+                let text = format!(
+                    "const A:{ty}={a};const B:{ty}={b};const E:{ty}={constant};const_assert(E=={expected});fn compute(a:{ty},b:{ty})->{ty}{{return {runtime};}}fn main()->i32{{if compute(A,B)=={expected}{{return 42;}}return 1;}}"
+                );
+                let checked = cernic::check(&Source::new("parity", &text)).unwrap();
+                let actual = match checked.constants[2].value {
+                    ConstValue::I32(n) => i128::from(n),
+                    ConstValue::I64(n) => i128::from(n),
+                    ConstValue::U32(n) => i128::from(n),
+                    ConstValue::U64(n) => i128::from(n),
+                    _ => panic!(),
+                };
+                assert_eq!(actual, expected, "{ty}: {constant}");
+                assert_eq!(execute_text(&text).status.code(), Some(42), "{text}");
+            }
+        }
+    }
+}
+#[test]
+fn named_values_shadowing_loans_and_eager_bitwise_order_execute() {
+    for text in [
+        include_str!("../examples/named_constants.cernic"),
+        "const VALUE:i32=10;fn f()->i32{let VALUE:i32=VALUE+1;return VALUE;}fn main()->i32{if f()==11{return 42;}return 1;}",
+        "const N:i32=2;const I:i32=0;const J:u32=1;copy struct P{x:i32}fn get(a:&mut [P;N])->&mut i32 from a[J].x{return &mut a[1].x;}fn main()->i32{var a:[P;N]=[P{x:20},P{x:0}];let r:&mut i32=get(&mut a);*r=22;let b:[P;2]=a;return b[I].x+b[J].x;}",
+        "const N:i32=42;struct P{x:i32}fn pass(x:i32)->i32{return x;}fn main()->i32{let p:P=P{x:pass(N)};var n:i32=0;n=N;if n==N{return p.x;}return 0;}",
+        "fn mark(s:&mut i32,n:i32,v:i32)->i32{*s=*s*10+n;return v;}fn yes(s:&mut i32)->bool{*s=*s*10+2;return true;}fn select(b:bool)->i32{if b{return 10;}return 0;}fn main()->i32{var s:i32=0;let v:i32=mark(&mut s,1,12)&select(false||yes(&mut s));if s==12&&v==8{return 42;}return 1;}",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
+    for op in ["&", "|", "^"] {
+        let text = format!(
+            "fn mark(s:&mut i32,n:i32)->i32{{*s=*s*10+n;return 0;}}fn main()->i32{{var s:i32=0;let v:i32=mark(&mut s,1){op}mark(&mut s,2);if s==12{{return 42;}}return 1;}}"
+        );
+        assert_eq!(execute_text(&text).status.code(), Some(42));
+        expect_panic(
+            execute_text(&format!(
+                "fn fail()->i32{{return 1/0;}}fn main()->i32{{return 0{op}fail();}}"
+            )),
+            "division by zero",
+        );
+    }
+    assert_eq!(execute_text("const M:u32=15;const R:u64=M|16;fn f(a:u32)->u64{return a|16;}fn main()->i32{if f(M)==R{return 42;}return 1;}").status.code(),Some(42));
+}

@@ -18,7 +18,7 @@ fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
 impl Budget {
-    fn charge(&mut self, span: Span) -> Result<(), Diagnostic> {
+    pub(crate) fn charge(&mut self, span: Span) -> Result<(), Diagnostic> {
         self.work = self
             .work
             .checked_add(1)
@@ -41,6 +41,22 @@ pub enum ConstValue {
     Bool(bool),
 }
 impl ConstValue {
+    pub fn ty(self) -> Type {
+        match self {
+            Self::I32(_) => Type::I32,
+            Self::I64(_) => Type::I64,
+            Self::U32(_) => Type::U32,
+            Self::U64(_) => Type::U64,
+            Self::Bool(_) => Type::Bool,
+        }
+    }
+    pub(crate) fn ir_constant(self) -> crate::ir::Constant {
+        match self {
+            Self::Bool(b) => crate::ir::Constant::Boolean(b),
+            _ => crate::ir::Constant::Integer(self.magnitude(Span::new(0, 0)).expect("integer")),
+        }
+    }
+
     fn integer(n: i128, ty: Type, span: Span) -> Result<Self, Diagnostic> {
         let bad = || error(span, "constant integer is out of range for its type");
         Ok(match ty {
@@ -69,7 +85,11 @@ impl ConstValue {
         Self::integer(self.magnitude(span)?, to, span)
     }
 }
-fn validate(expr: &Expr, budget: &mut Budget) -> Result<(), Diagnostic> {
+pub(crate) fn validate<'a>(
+    expr: &'a Expr,
+    budget: &mut Budget,
+) -> Result<Vec<&'a crate::ast::Name>, Diagnostic> {
+    let mut names = Vec::new();
     let mut pending = vec![(expr, 1usize)];
     let mut nodes = 0usize;
     while let Some((e, depth)) = pending.pop() {
@@ -91,12 +111,7 @@ fn validate(expr: &Expr, budget: &mut Budget) -> Result<(), Diagnostic> {
                 pending.push((right, depth + 1));
                 pending.push((left, depth + 1));
             }
-            ExprKind::Name(_) => {
-                return Err(error(
-                    e.span,
-                    "runtime-dependent expression is not a required constant",
-                ));
-            }
+            ExprKind::Name(name) => names.push(name),
             ExprKind::Call { .. } => {
                 return Err(error(
                     e.span,
@@ -117,7 +132,7 @@ fn validate(expr: &Expr, budget: &mut Budget) -> Result<(), Diagnostic> {
             }
         }
     }
-    Ok(())
+    Ok(names)
 }
 /// Check every operand statically, then evaluate only executed operands.
 /// `context` is for explicitly typed clients/tests; required lengths/indices use None.
@@ -126,11 +141,29 @@ pub fn evaluate(
     context: Option<Type>,
     budget: &mut Budget,
 ) -> Result<ConstValue, Diagnostic> {
+    evaluate_with(expr, context, budget, &unresolved)
+}
+fn unresolved(name: &crate::ast::Name) -> Result<ConstValue, Diagnostic> {
+    Err(error(
+        name.span,
+        format!(
+            "runtime-dependent or unresolved constant name '{}'",
+            name.text
+        ),
+    ))
+}
+pub(crate) fn evaluate_with(
+    expr: &Expr,
+    context: Option<Type>,
+    budget: &mut Budget,
+    resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+) -> Result<ConstValue, Diagnostic> {
     validate(expr, budget)?;
-    let info = type_check(expr, context)?;
+    let info = type_check(expr, context, resolve)?;
     let types: HashMap<_, _> = info.expressions.iter().map(|e| (e.span, e.ty)).collect();
     let widenings: HashMap<_, _> = info.widenings.iter().map(|w| (w.span, w.to)).collect();
     Evaluator {
+        resolve,
         types,
         widenings,
         budget,
@@ -138,8 +171,16 @@ pub fn evaluate(
     }
     .expression(expr)
 }
+#[cfg(test)]
 pub(crate) fn required_integer(expr: &Expr, budget: &mut Budget) -> Result<usize, Diagnostic> {
-    let n = evaluate(expr, None, budget)?.magnitude(expr.span)?;
+    required_integer_with(expr, budget, &unresolved)
+}
+pub(crate) fn required_integer_with(
+    expr: &Expr,
+    budget: &mut Budget,
+    resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+) -> Result<usize, Diagnostic> {
+    let n = evaluate_with(expr, None, budget, resolve)?.magnitude(expr.span)?;
     if n < 0 {
         return Err(error(
             expr.span,
@@ -149,6 +190,7 @@ pub(crate) fn required_integer(expr: &Expr, budget: &mut Budget) -> Result<usize
     usize::try_from(n).map_err(|_| error(expr.span, "required length/index is unrepresentable"))
 }
 struct Evaluator<'a> {
+    resolve: &'a dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
     types: HashMap<Span, Type>,
     widenings: HashMap<Span, Type>,
     budget: &'a mut Budget,
@@ -173,6 +215,7 @@ impl Evaluator<'_> {
                 e.span,
             )?,
             ExprKind::Boolean(b) => ConstValue::Bool(*b),
+            ExprKind::Name(name) => (self.resolve)(name)?,
             ExprKind::Group(inner) => self.expression(inner)?,
             ExprKind::Unary {
                 op: UnaryOp::Negate,
@@ -208,6 +251,10 @@ impl Evaluator<'_> {
 fn unary(op: UnaryOp, a: ConstValue, span: Span) -> Result<ConstValue, Diagnostic> {
     let bad = || error(span, "constant negation overflow");
     Ok(match (op, a) {
+        (UnaryOp::Complement, ConstValue::I32(a)) => ConstValue::I32(!a),
+        (UnaryOp::Complement, ConstValue::I64(a)) => ConstValue::I64(!a),
+        (UnaryOp::Complement, ConstValue::U32(a)) => ConstValue::U32(!a),
+        (UnaryOp::Complement, ConstValue::U64(a)) => ConstValue::U64(!a),
         (UnaryOp::Not, ConstValue::Bool(a)) => ConstValue::Bool(!a),
         (UnaryOp::Negate, ConstValue::I32(a)) => ConstValue::I32(a.checked_neg().ok_or_else(bad)?),
         (UnaryOp::Negate, ConstValue::I64(a)) => ConstValue::I64(a.checked_neg().ok_or_else(bad)?),
@@ -235,6 +282,9 @@ fn binary(
                 ));
             }
             match op {
+                BitAnd => ConstValue::$kind(a & b),
+                BitOr => ConstValue::$kind(a | b),
+                BitXor => ConstValue::$kind(a ^ b),
                 Equal => ConstValue::Bool(a == b),
                 NotEqual => ConstValue::Bool(a != b),
                 Less => ConstValue::Bool(a < b),
@@ -287,17 +337,27 @@ fn binary(
 fn type_check(
     expr: &Expr,
     context: Option<Type>,
+    resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
 ) -> Result<semantic::FunctionSemantics, Diagnostic> {
-    fn established(e: &Expr) -> Result<Option<Type>, Diagnostic> {
+    fn established(
+        e: &Expr,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+    ) -> Result<Option<Type>, Diagnostic> {
         Ok(match &e.kind {
             ExprKind::Integer(_) => None,
+            ExprKind::Name(name) => Some(resolve(name)?.ty()),
             ExprKind::Boolean(_)
             | ExprKind::Unary {
                 op: UnaryOp::Not, ..
             } => Some(Type::Bool),
-            ExprKind::Group(e) | ExprKind::Unary { operand: e, .. } => established(e)?,
-            ExprKind::Binary { op, left, right } if semantic::arithmetic(*op) => {
-                semantic::merge(established(left)?, established(right)?, e.span)?
+            ExprKind::Group(e) | ExprKind::Unary { operand: e, .. } => established(e, resolve)?,
+            ExprKind::Binary { op, left, right } if semantic::integer_operation(*op) => {
+                semantic::established_operands(
+                    *op,
+                    established(left, resolve)?,
+                    established(right, resolve)?,
+                    e.span,
+                )?
             }
             ExprKind::Binary { .. } => Some(Type::Bool),
             _ => unreachable!("validated eligibility"),
@@ -328,6 +388,7 @@ fn type_check(
         e: &Expr,
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
     ) -> Result<Type, Diagnostic> {
         let ty = match &e.kind {
             ExprKind::Integer(n) => {
@@ -336,20 +397,35 @@ fn type_check(
                 ty
             }
             ExprKind::Boolean(_) => Type::Bool,
-            ExprKind::Group(inner) => visit(inner, context, info)?,
+            ExprKind::Name(name) => resolve(name)?.ty(),
+            ExprKind::Group(inner) => visit(inner, context, info, resolve)?,
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 operand,
             } => {
-                let t = visit(operand, Some(Type::Bool), info)?;
+                let t = visit(operand, Some(Type::Bool), info, resolve)?;
                 adapt(operand, t, Type::Bool, info)?;
                 Type::Bool
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Complement,
+                operand,
+            } => {
+                let ty = established(operand, resolve)?
+                    .or(context.filter(|t| t.is_integer()))
+                    .unwrap_or(Type::I32);
+                if !ty.is_integer() {
+                    return Err(error(e.span, "bitwise complement requires an integer"));
+                }
+                let t = visit(operand, Some(ty), info, resolve)?;
+                adapt(operand, t, ty, info)?;
+                ty
             }
             ExprKind::Unary {
                 op: UnaryOp::Negate,
                 operand,
             } => {
-                let ty = established(operand)?
+                let ty = established(operand, resolve)?
                     .or(context.filter(|t| t.is_integer()))
                     .unwrap_or(Type::I32);
                 if !matches!(ty, Type::I32 | Type::I64) {
@@ -365,7 +441,7 @@ fn type_check(
                         ty,
                     });
                 } else {
-                    let t = visit(operand, Some(ty), info)?;
+                    let t = visit(operand, Some(ty), info, resolve)?;
                     adapt(operand, t, ty, info)?;
                 }
                 ty
@@ -377,17 +453,17 @@ fn type_check(
                 } else {
                     semantic::primitive_operand_type(
                         *op,
-                        established(left)?,
-                        established(right)?,
+                        established(left, resolve)?,
+                        established(right, resolve)?,
                         context,
                         e.span,
                     )?
                 };
-                let a = visit(left, Some(operand), info)?;
-                let b = visit(right, Some(operand), info)?;
+                let a = visit(left, Some(operand), info, resolve)?;
+                let b = visit(right, Some(operand), info, resolve)?;
                 adapt(left, a, operand, info)?;
                 adapt(right, b, operand, info)?;
-                if semantic::arithmetic(*op) {
+                if semantic::integer_operation(*op) {
                     operand
                 } else {
                     Type::Bool
@@ -400,7 +476,10 @@ fn type_check(
         Ok(ty)
     }
     let mut info = semantic::FunctionSemantics::default();
-    visit(expr, context, &mut info)?;
+    let ty = visit(expr, context, &mut info, resolve)?;
+    if let Some(context) = context {
+        adapt(expr, ty, context, &mut info)?;
+    }
     Ok(info)
 }
 
@@ -605,6 +684,7 @@ mod tests {
             let types = HashMap::from([(e.span, to), (left.span, from), (right.span, to)]);
             let mut budget = Budget::default();
             let mut evaluator = Evaluator {
+                resolve: &unresolved,
                 types,
                 widenings: HashMap::from([(left.span, to)]),
                 budget: &mut budget,
@@ -613,7 +693,7 @@ mod tests {
             assert_eq!(evaluator.expression(&e).unwrap(), expected);
         }
         let e = expr("(2147483647+1)+0");
-        let mut types: HashMap<_, _> = type_check(&e, None)
+        let mut types: HashMap<_, _> = type_check(&e, None, &unresolved)
             .unwrap()
             .expressions
             .into_iter()
@@ -626,6 +706,7 @@ mod tests {
         types.insert(right.span, Type::I64);
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            resolve: &unresolved,
             types,
             widenings: HashMap::from([(left.span, Type::I64)]),
             budget: &mut budget,
@@ -638,6 +719,32 @@ mod tests {
                 .message
                 .contains("addition overflow")
         );
+    }
+    #[test]
+    fn cached_references_charge_static_and_selected_execution_work() {
+        let e = expr("A+A");
+        let resolve = |_: &crate::ast::Name| Ok(ConstValue::I32(21));
+        let mut budget = Budget { work: MAX_WORK - 6 };
+        assert_eq!(
+            evaluate_with(&e, None, &mut budget, &resolve).unwrap(),
+            ConstValue::I32(42)
+        );
+        assert_eq!(budget.work, MAX_WORK);
+        let mut budget = Budget { work: MAX_WORK - 5 };
+        assert!(
+            evaluate_with(&e, None, &mut budget, &resolve)
+                .unwrap_err()
+                .message
+                .contains("cumulative")
+        );
+        let e = expr("false && B");
+        let resolve = |_: &crate::ast::Name| Ok(ConstValue::Bool(true));
+        let mut budget = Budget { work: MAX_WORK - 5 };
+        assert_eq!(
+            evaluate_with(&e, None, &mut budget, &resolve).unwrap(),
+            ConstValue::Bool(false)
+        );
+        assert_eq!(budget.work, MAX_WORK);
     }
     #[test]
     fn constant_resource_boundaries_charge_static_and_executed_work() {
@@ -704,6 +811,7 @@ mod tests {
         assert!(budget.charge(S).is_err());
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            resolve: &unresolved,
             types: HashMap::new(),
             widenings: HashMap::new(),
             budget: &mut budget,

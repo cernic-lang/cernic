@@ -826,3 +826,69 @@ fn syntax_errors_point_at_missing_semicolon_and_end_of_input() {
     );
     assert!(diagnostic.render(&source).contains('^'));
 }
+
+#[test]
+fn bitwise_tokens_precedence_and_left_association_are_explicit() {
+    assert_eq!(
+        lexer::lex("& && | || ^ ~")
+            .unwrap()
+            .iter()
+            .map(|t| t.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            Kind::Amp,
+            Kind::AndAnd,
+            Kind::Pipe,
+            Kind::OrOr,
+            Kind::Caret,
+            Kind::Tilde,
+            Kind::Eof
+        ]
+    );
+    let p = parser::parse("fn f()->i32{return 1|2^3&4;}").unwrap();
+    let StatementKind::Return(Some(e)) = &p.functions[0].body[0].kind else {
+        panic!()
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::BitOr,
+        right,
+        ..
+    } = &e.kind
+    else {
+        panic!("{e:?}")
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::BitXor,
+        right,
+        ..
+    } = &right.kind
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        right.kind,
+        ExprKind::Binary {
+            op: BinaryOp::BitAnd,
+            ..
+        }
+    ));
+    let p = parser::parse("fn f()->i32{return 1^2^3;}").unwrap();
+    let StatementKind::Return(Some(e)) = &p.functions[0].body[0].kind else {
+        panic!()
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::BitXor,
+        left,
+        ..
+    } = &e.kind
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        left.kind,
+        ExprKind::Binary {
+            op: BinaryOp::BitXor,
+            ..
+        }
+    ));
+}
