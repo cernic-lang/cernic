@@ -107,4 +107,8 @@ Start with the [development workflow](CONTRIBUTING.md). It covers focused change
 
 ## License
 
-No license file is currently included in this repository.
+Original Cernic software and technical documentation are dual-licensed under [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE): recipients may choose either license. Commercial and noncommercial use, including proprietary forks, is permitted under the applicable terms. The formally designated [language specification](docs/spec/LICENSE.md) uses CC BY 4.0, with reusable source examples separately available under the software licenses.
+
+Writing or compiling a program with Cernic does not, by itself, impose Cernic's licenses on it. Users may choose their own program licenses; incorporated third-party code, distributed runtime/standard-library components and generated output containing copyrightable licensed material may carry obligations.
+
+See [COPYRIGHT](COPYRIGHT), the separate [trademark policy](TRADEMARKS.md), [contributor licensing and DCO sign-off](CONTRIBUTING.md#contribution-licensing-and-certification), and the [licensing and governance policy](docs/governance/licensing-policy.md). The [dependency inventory](docs/governance/dependency-licenses.md) and [third-party notices](THIRD-PARTY-NOTICES.md) describe upstream terms and audit limitations.

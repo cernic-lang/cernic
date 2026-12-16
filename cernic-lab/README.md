@@ -17,4 +17,8 @@ cargo clippy --all-targets -- -D warnings
 
 Run from this directory. Use named tests or `cargo test --test initialization_corrective` for focused work. The legacy helper under `tools/` remains unchanged and optional; its detailed output is not a new workflow requirement. Keep any generated logs outside the active documentation tree.
 
-Historical reports, failed reproductions, coverage classifications and earlier source snapshots are recoverable from the frozen original archives preserved separately in the original development workspace, outside this repository. The root [specification index](../README.md#language-specification) is authoritative for language semantics, including the distinction between experimental state and native runtime requirements.
+Historical reports, failed reproductions, coverage classifications and earlier source snapshots are recoverable from the frozen original archives preserved separately in the original development workspace, outside this repository. The root [specification index](../README.md#specifications) is authoritative for language semantics, including the distinction between experimental state and native runtime requirements.
+
+## License
+
+Original laboratory source, tests, tools and technical documentation are available under [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE), at the recipient's choice. See [COPYRIGHT](COPYRIGHT) and the root repository's [contributor guidelines](../CONTRIBUTING.md#contribution-licensing-and-certification) and [licensing policy](../docs/governance/licensing-policy.md). The local license and copyright files mirror the root files so future standalone package artifacts include the applicable terms; keep these copies synchronized. This licensing metadata does not change the historical experimental behavior or semantic authority of the laboratory.

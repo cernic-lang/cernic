@@ -1,0 +1,32 @@
+Cernic copyright and licensing
+
+Copyright (c) 2026 Benjamin Burd
+
+This notice identifies the operator-approved holder for original project
+material to the extent of the rights held. The operator confirms, to the best
+of the operator's knowledge, authority to license that material, including original
+material imported from earlier development workspaces and applicable rights
+in AI-assisted material. It does not assert exclusive copyright over material
+that is not legally eligible for copyright protection.
+
+Copyright remains with the respective copyright holders. Original Cernic
+software and technical documentation are available under MIT OR Apache-2.0,
+at the recipient's choice, except for the language specification explicitly
+designated in docs/spec/LICENSE.md, which uses CC-BY-4.0 with separately
+licensed reusable software examples as described there.
+
+Contributors retain copyright in their contributions unless separately agreed.
+No copyright assignment or Contributor License Agreement is required.
+The project does not claim exclusive ownership of all repository content.
+
+Third-party material, including dependencies, reproduced license texts and
+notices, remains subject to its respective terms and copyright notices.
+Git authorship is not conclusive proof of legal copyright ownership.
+
+Project licensing does not imply ownership of independently developed
+downstream software. Merely writing or compiling a program using Cernic does
+not impose Cernic's licenses on that program. Incorporated licensed material
+may carry its own obligations.
+
+See LICENSE-MIT, LICENSE-APACHE and the root repository licensing policy in
+docs/governance/licensing-policy.md for the applicable grants and boundaries.
