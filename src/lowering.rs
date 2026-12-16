@@ -8,12 +8,67 @@ use crate::{
     source::Span,
 };
 use std::collections::HashMap;
-
-pub fn lower(checked: &CheckedProgram) -> Result<ValidatedProgram, ValidationError> {
-    ValidatedProgram::new(crate::cleanup::elaborate(lower_raw(checked)?)?)
+#[derive(Debug)]
+pub(crate) enum LoweringError {
+    Invalid(ValidationError),
+    Resource(crate::diagnostics::Diagnostic),
 }
-pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationError> {
+impl std::fmt::Display for LoweringError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(e) => e.fmt(f),
+            Self::Resource(e) => f.write_str(&e.message),
+        }
+    }
+}
+impl LoweringError {
+    pub(crate) fn diagnostic(self) -> crate::diagnostics::Diagnostic {
+        match self {
+            Self::Resource(e) => e,
+            Self::Invalid(e) => crate::diagnostics::Diagnostic::new(
+                crate::diagnostics::Phase::Semantic,
+                Span::new(0, 0),
+                format!("compiler implementation error: {e}"),
+            ),
+        }
+    }
+}
+impl From<ValidationError> for LoweringError {
+    fn from(e: ValidationError) -> Self {
+        Self::Invalid(e)
+    }
+}
+
+/// Compilation-wide generated instruction work. Transfers and in-place kind
+/// replacements do not emit new instructions; cleanup reserves new emissions.
+#[derive(Default)]
+pub(crate) struct InstructionBudget {
+    pub(crate) emitted: usize,
+}
+pub(crate) const MAX_GENERATED_INSTRUCTIONS: usize = 262_144;
+impl InstructionBudget {
+    pub(crate) fn charge(&mut self, span: Span) -> Result<(), LoweringError> {
+        crate::constant_values::charge(
+            &mut self.emitted,
+            1,
+            MAX_GENERATED_INSTRUCTIONS,
+            span,
+            "generated IR instruction",
+        )
+        .map_err(LoweringError::Resource)
+    }
+}
+pub fn lower(checked: &CheckedProgram) -> Result<ValidatedProgram, ValidationError> {
+    let (raw, budget) = lower_raw(checked).map_err(|e| ValidationError(e.to_string()))?;
+    let elaborated =
+        crate::cleanup::elaborate(raw, budget).map_err(|e| ValidationError(e.to_string()))?;
+    ValidatedProgram::new(elaborated)
+}
+pub(crate) fn lower_raw(
+    checked: &CheckedProgram,
+) -> Result<(Program, InstructionBudget), LoweringError> {
     let mut functions = Vec::new();
+    let mut emitted = InstructionBudget::default();
     for (index, syntax) in checked.syntax.functions.iter().enumerate() {
         let info = checked
             .functions
@@ -24,7 +79,8 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
             .get(index)
             .ok_or_else(|| bug("missing signature"))?;
         let mut builder = Builder {
-            constants: &checked.constants,
+            arena: &checked.constant_arena,
+            emitted: &mut emitted,
             capabilities: &checked.capabilities,
             function: Function {
                 name: signature.name.clone(),
@@ -81,16 +137,21 @@ pub(crate) fn lower_raw(checked: &CheckedProgram) -> Result<Program, ValidationE
         }
         functions.push(builder.function);
     }
-    Ok(Program {
-        arrays: checked.arrays.clone(),
-        functions,
-        structs: checked.structs.clone(),
-    })
+    Ok((
+        Program {
+            arrays: checked.arrays.clone(),
+            functions,
+            structs: checked.structs.clone(),
+        },
+        emitted,
+    ))
 }
-fn bug(message: &str) -> ValidationError {
-    ValidationError(format!("lowering: {message}"))
+fn bug(message: &str) -> LoweringError {
+    LoweringError::Invalid(ValidationError(format!("lowering: {message}")))
 }
 struct Records {
+    materializations: HashMap<Span, crate::const_eval::ConstValue>,
+    repetitions: HashMap<Span, usize>,
     types: HashMap<Span, Type>,
     uses: HashMap<Span, Resolution>,
     widenings: HashMap<Span, Widening>,
@@ -100,6 +161,8 @@ struct Records {
 impl Records {
     fn new(info: &FunctionSemantics) -> Self {
         Self {
+            materializations: info.materializations.iter().copied().collect(),
+            repetitions: info.repetitions.clone(),
             types: info.expressions.iter().map(|e| (e.span, e.ty)).collect(),
             uses: info
                 .uses
@@ -121,13 +184,13 @@ impl Records {
                 .collect(),
         }
     }
-    fn ty(&self, span: Span) -> Result<Type, ValidationError> {
+    fn ty(&self, span: Span) -> Result<Type, LoweringError> {
         self.types
             .get(&span)
             .copied()
             .ok_or_else(|| bug("missing expression type"))
     }
-    fn place(&self, span: Span) -> Result<PlaceId, ValidationError> {
+    fn place(&self, span: Span) -> Result<PlaceId, LoweringError> {
         match self.uses.get(&span) {
             Some(Resolution::Local(i)) => Ok(PlaceId(*i)),
             _ => Err(bug("missing resolved local")),
@@ -140,7 +203,8 @@ struct LoopContext {
     exit: Option<BlockId>,
 }
 struct Builder<'a> {
-    constants: &'a [crate::named_constants::NamedConstant],
+    arena: &'a crate::constant_values::ValueArena,
+    emitted: &'a mut InstructionBudget,
     capabilities: &'a crate::aggregate::Capabilities,
     function: Function,
     records: Records,
@@ -150,7 +214,42 @@ struct Builder<'a> {
     loops: Vec<LoopContext>,
 }
 impl Builder<'_> {
-    fn effect(&mut self, kind: InstructionKind, span: Span) -> Result<(), ValidationError> {
+    fn emission(&mut self, span: Span) -> Result<(), LoweringError> {
+        self.emitted.charge(span)
+    }
+    fn materialize(
+        &mut self,
+        value: crate::const_eval::ConstValue,
+        span: Span,
+    ) -> Result<Value, LoweringError> {
+        if !value.ty().is_aggregate() {
+            return self.emit(
+                InstructionKind::Const(value.ir_constant()),
+                value.ty(),
+                span,
+            );
+        }
+        let children = self.arena.children(value).to_vec();
+        let mut values = Vec::with_capacity(children.len());
+        for child in children {
+            values.push(self.materialize(child, span)?.id);
+        }
+        let kind = match value.ty() {
+            Type::Struct(nominal) => InstructionKind::Construct {
+                nominal,
+                fields: values,
+            },
+            Type::Array(array) => InstructionKind::Array {
+                array,
+                elements: values,
+            },
+            _ => return Err(bug("aggregate constant identity")),
+        };
+        self.emit(kind, value.ty(), span)
+    }
+
+    fn effect(&mut self, kind: InstructionKind, span: Span) -> Result<(), LoweringError> {
+        self.emission(span)?;
         let block = self.current.ok_or_else(|| bug("effect after terminator"))?;
         self.function.blocks[block.0]
             .instructions
@@ -162,7 +261,7 @@ impl Builder<'_> {
             });
         Ok(())
     }
-    fn leave_to(&mut self, target: usize, span: Span) -> Result<(), ValidationError> {
+    fn leave_to(&mut self, target: usize, span: Span) -> Result<(), LoweringError> {
         while self.scope != target {
             self.effect(InstructionKind::ExitScope(self.scope), span)?;
             self.scope = self.function.scopes[self.scope]
@@ -181,7 +280,8 @@ impl Builder<'_> {
         kind: InstructionKind,
         ty: Type,
         span: Span,
-    ) -> Result<Value, ValidationError> {
+    ) -> Result<Value, LoweringError> {
+        self.emission(span)?;
         let block = self
             .current
             .ok_or_else(|| bug("instruction after terminator"))?;
@@ -200,7 +300,8 @@ impl Builder<'_> {
             });
         Ok(value)
     }
-    fn store(&mut self, place: PlaceId, value: Value, span: Span) -> Result<(), ValidationError> {
+    fn store(&mut self, place: PlaceId, value: Value, span: Span) -> Result<(), LoweringError> {
+        self.emission(span)?;
         let block = self.current.ok_or_else(|| bug("store after terminator"))?;
         self.function.blocks[block.0]
             .instructions
@@ -215,7 +316,7 @@ impl Builder<'_> {
             });
         Ok(())
     }
-    fn terminate(&mut self, kind: TerminatorKind, span: Span) -> Result<(), ValidationError> {
+    fn terminate(&mut self, kind: TerminatorKind, span: Span) -> Result<(), LoweringError> {
         let block = self
             .current
             .take()
@@ -239,12 +340,12 @@ impl Builder<'_> {
         });
         id
     }
-    fn save(&mut self, value: Value, span: Span) -> Result<PlaceId, ValidationError> {
+    fn save(&mut self, value: Value, span: Span) -> Result<PlaceId, LoweringError> {
         let place = self.internal(value.ty, span);
         self.store(place, value, span)?;
         Ok(place)
     }
-    fn load(&mut self, place: PlaceId, span: Span) -> Result<Value, ValidationError> {
+    fn load(&mut self, place: PlaceId, span: Span) -> Result<Value, LoweringError> {
         let ty = self
             .function
             .places
@@ -261,7 +362,7 @@ impl Builder<'_> {
             span,
         )
     }
-    fn statements(&mut self, statements: &[ast::Statement]) -> Result<(), ValidationError> {
+    fn statements(&mut self, statements: &[ast::Statement]) -> Result<(), LoweringError> {
         for statement in statements {
             if self.current.is_none() {
                 break;
@@ -270,24 +371,17 @@ impl Builder<'_> {
         }
         Ok(())
     }
-    fn lexical_block(&mut self, block: &ast::Block) -> Result<(), ValidationError> {
+    fn enter_scope(&mut self, span: Span) -> Result<(), LoweringError> {
+        self.effect(InstructionKind::EnterScope(self.scope), span)
+    }
+    fn lexical_block(&mut self, block: &ast::Block) -> Result<(), LoweringError> {
         let parent = self.scope;
         self.scope = *self
             .records
             .scopes
             .get(&block.span)
             .ok_or_else(|| bug("missing lexical scope"))?;
-        let current = self
-            .current
-            .ok_or_else(|| bug("scope entry after terminator"))?;
-        self.function.blocks[current.0]
-            .instructions
-            .push(Instruction {
-                result: None,
-                kind: InstructionKind::EnterScope(self.scope),
-                scope: self.scope,
-                span: block.span,
-            });
+        self.enter_scope(block.span)?;
         self.statements(&block.statements)?;
         if self.current.is_some() {
             self.leave_to(parent, block.span)?;
@@ -295,7 +389,18 @@ impl Builder<'_> {
         self.scope = parent;
         Ok(())
     }
-    fn statement(&mut self, statement: &ast::Statement) -> Result<(), ValidationError> {
+    fn statement(&mut self, statement: &ast::Statement) -> Result<(), LoweringError> {
+        match &statement.kind {
+            ast::StatementKind::Block(block) => self.lexical_block(block),
+            ast::StatementKind::While { .. }
+            | ast::StatementKind::Loop(_)
+            | ast::StatementKind::Break
+            | ast::StatementKind::Continue
+            | ast::StatementKind::If { .. } => self.control_statement(statement),
+            _ => self.value_statement(statement),
+        }
+    }
+    fn value_statement(&mut self, statement: &ast::Statement) -> Result<(), LoweringError> {
         match &statement.kind {
             ast::StatementKind::Binding { name, value, .. } => {
                 let place = *self
@@ -386,7 +491,12 @@ impl Builder<'_> {
                 self.terminate(TerminatorKind::Return(value.map(|v| v.id)), statement.span)?;
                 self.scope = scope;
             }
-            ast::StatementKind::Block(block) => self.lexical_block(block)?,
+            _ => unreachable!("dispatched statement"),
+        }
+        Ok(())
+    }
+    fn control_statement(&mut self, statement: &ast::Statement) -> Result<(), LoweringError> {
+        match &statement.kind {
             ast::StatementKind::While { condition, body } => {
                 let header = self.block();
                 self.terminate(TerminatorKind::Jump(header), statement.span)?;
@@ -489,12 +599,255 @@ impl Builder<'_> {
                     self.current = Some(join);
                 }
             }
+            _ => unreachable!("dispatched statement"),
         }
         Ok(())
     }
-    fn expression(&mut self, expr: &ast::Expr) -> Result<Value, ValidationError> {
+    // Recursive cases have dedicated small frames. In particular, do not put
+    // them in the same match as place operations: InstructionKind and inline
+    // ProjectionPath temporaries otherwise accumulate in every debug frame.
+    fn expression(&mut self, expr: &ast::Expr) -> Result<Value, LoweringError> {
         let ty = self.records.ty(expr.span)?;
-        let value = match &expr.kind {
+        let value = if let Some(value) = self.records.materializations.get(&expr.span).copied() {
+            if value.ty() != ty {
+                return Err(bug("checked materialization type"));
+            }
+            self.materialize(value, expr.span)
+        } else {
+            match &expr.kind {
+                ast::ExprKind::Group(inner) => self.expression(inner),
+                ast::ExprKind::Unary { .. } => self.unary_expression(expr, ty),
+                ast::ExprKind::Binary {
+                    op: ast::BinaryOp::ShortCircuitAnd,
+                    left,
+                    right,
+                } => self.short_circuit(left, right, false, expr.span),
+                ast::ExprKind::Binary {
+                    op: ast::BinaryOp::ShortCircuitOr,
+                    left,
+                    right,
+                } => self.short_circuit(left, right, true, expr.span),
+                ast::ExprKind::Binary { .. } => self.binary_expression(expr, ty),
+                ast::ExprKind::Call { .. } => self.call_expression(expr, ty),
+                ast::ExprKind::Array(_) => self.array_expression(expr, ty),
+                ast::ExprKind::Construct { .. } => self.construct_expression(expr, ty),
+                ast::ExprKind::Repeat { .. } => self.repetition(expr, ty),
+                _ => self.primary_expression(expr, ty),
+            }
+        }?;
+        self.widen_expression(expr, value)
+    }
+    fn widen_expression(&mut self, expr: &ast::Expr, value: Value) -> Result<Value, LoweringError> {
+        if let Some(widening) = self.records.widenings.get(&expr.span).cloned() {
+            if value.ty != widening.from {
+                return Err(bug("widening record disagrees with expression type"));
+            }
+            self.emit(InstructionKind::Widen(value.id), widening.to, expr.span)
+        } else {
+            Ok(value)
+        }
+    }
+    fn unary_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Unary { op, operand } => {
+                if let (ast::UnaryOp::Negate, ast::ExprKind::Integer(digits)) = (op, &operand.kind)
+                {
+                    // Literal sign resolution, not arithmetic constant folding.
+                    // u64-sized magnitudes fit i128, including both signed minima.
+                    let magnitude = digits
+                        .parse::<i128>()
+                        .map_err(|_| bug("invalid checked signed literal"))?;
+                    self.emit(
+                        InstructionKind::Const(Constant::Integer(-magnitude)),
+                        ty,
+                        expr.span,
+                    )?
+                } else {
+                    let value = self.expression(operand)?;
+                    let op = match op {
+                        ast::UnaryOp::Negate => UnaryOp::Neg,
+                        ast::UnaryOp::Not => UnaryOp::Not,
+                        ast::UnaryOp::Complement => UnaryOp::Complement,
+                    };
+                    self.emit(
+                        InstructionKind::Unary {
+                            op,
+                            value: value.id,
+                        },
+                        ty,
+                        expr.span,
+                    )?
+                }
+            }
+
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn emit_binary(
+        &mut self,
+        op: BinaryOp,
+        left: ValueId,
+        right: ValueId,
+        ty: Type,
+        span: Span,
+    ) -> Result<Value, LoweringError> {
+        self.emit(InstructionKind::Binary { op, left, right }, ty, span)
+    }
+    fn binary_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Binary { op, left, right } => {
+                let left_value = self.expression(left)?;
+                // Save before the next operand: it may introduce blocks. This
+                // also preserves the pre-RHS value if a future call mutates data.
+                let saved = self.save(left_value, left.span)?;
+                let right_value = self.expression(right)?;
+                let left_value = self.load(saved, left.span)?;
+                self.emit_binary(binary(*op)?, left_value.id, right_value.id, ty, expr.span)?
+            }
+
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn repetition(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Repeat { value, .. } => {
+                let Type::Array(array) = ty else {
+                    return Err(bug("repetition type"));
+                };
+                let count = self.records.repetitions[&expr.span];
+                let mut elements = Vec::with_capacity(count);
+                if count == 0 {
+                    // A statically analyzed arm has no path back to the continuation.
+                    // The literal false guard guarantees no executed initializer effects;
+                    // the existing ownership/loan analyses still validate its input state.
+                    let validation = self.block();
+                    let continuation = self.block();
+                    let sink = self.block();
+                    let guard = self.emit(
+                        InstructionKind::Const(Constant::Boolean(false)),
+                        Type::Bool,
+                        expr.span,
+                    )?;
+                    self.terminate(
+                        TerminatorKind::Branch {
+                            condition: guard.id,
+                            then_block: validation,
+                            else_block: continuation,
+                        },
+                        expr.span,
+                    )?;
+                    self.current = Some(validation);
+                    let value = self.expression(value)?;
+                    self.save(value, expr.span)?;
+                    self.terminate(TerminatorKind::Jump(sink), expr.span)?;
+                    self.current = Some(sink);
+                    self.terminate(TerminatorKind::Jump(sink), expr.span)?;
+                    self.current = Some(continuation);
+                } else {
+                    let first = self.expression(value)?;
+                    let saved = self.save(first, expr.span)?;
+                    for _ in 0..count {
+                        elements.push(self.load(saved, expr.span)?.id);
+                    }
+                }
+                self.emit(InstructionKind::Array { array, elements }, ty, expr.span)?
+            }
+
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn array_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Array(elements) => {
+                let Type::Array(array) = ty else {
+                    return Err(bug("array literal type"));
+                };
+                let mut saved = Vec::new();
+                for expr in elements {
+                    let value = self.expression(expr)?;
+                    saved.push((self.save(value, expr.span)?, expr.span));
+                }
+                let mut values = Vec::new();
+                for (place, span) in saved {
+                    values.push(self.load(place, span)?.id);
+                }
+                self.emit(
+                    InstructionKind::Array {
+                        array,
+                        elements: values,
+                    },
+                    ty,
+                    expr.span,
+                )?
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn construct_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Construct { fields, .. } => {
+                let Type::Struct(nominal) = ty else {
+                    return Err(bug("constructor type"));
+                };
+                let mut saved = Vec::new();
+                for (field, expr) in fields {
+                    let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
+                    else {
+                        return Err(bug("field resolution"));
+                    };
+                    let index = **index;
+                    let value = self.expression(expr)?;
+                    saved.push((index, self.save(value, expr.span)?, expr.span));
+                }
+                saved.sort_by_key(|(index, _, _)| *index);
+                let fields = saved
+                    .into_iter()
+                    .map(|(_, p, span)| self.load(p, span).map(|v| v.id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.emit(
+                    InstructionKind::Construct { nominal, fields },
+                    ty,
+                    expr.span,
+                )?
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn call_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Call { name, arguments } => {
+                let function = match self.records.uses.get(&name.span) {
+                    Some(Resolution::Function(i)) => FunctionId(*i),
+                    _ => return Err(bug("missing resolved function")),
+                };
+                let mut saved = Vec::new();
+                for arg in arguments {
+                    let value = self.expression(arg)?;
+                    saved.push((self.save(value, arg.span)?, arg.span));
+                }
+                let mut arguments = Vec::new();
+                for (place, span) in saved {
+                    arguments.push(self.load(place, span)?.id);
+                }
+                self.emit(
+                    InstructionKind::Call {
+                        function,
+                        arguments,
+                    },
+                    ty,
+                    expr.span,
+                )?
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn primary_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        Ok(match &expr.kind {
+            ast::ExprKind::Unit => self.emit(
+                InstructionKind::Const(Constant::Unit),
+                Type::Unit,
+                expr.span,
+            )?,
             ast::ExprKind::Borrow { mutable, operand } => {
                 let kind = if let ast::ExprKind::Field { owner, field } =
                     &crate::semantic::ungroup(operand).kind
@@ -546,53 +899,6 @@ impl Builder<'_> {
                 ty,
                 expr.span,
             )?,
-            ast::ExprKind::Array(elements) => {
-                let Type::Array(array) = ty else {
-                    return Err(bug("array literal type"));
-                };
-                let mut saved = Vec::new();
-                for expr in elements {
-                    let value = self.expression(expr)?;
-                    saved.push((self.save(value, expr.span)?, expr.span));
-                }
-                let mut values = Vec::new();
-                for (place, span) in saved {
-                    values.push(self.load(place, span)?.id);
-                }
-                self.emit(
-                    InstructionKind::Array {
-                        array,
-                        elements: values,
-                    },
-                    ty,
-                    expr.span,
-                )?
-            }
-            ast::ExprKind::Construct { fields, .. } => {
-                let Type::Struct(nominal) = ty else {
-                    return Err(bug("constructor type"));
-                };
-                let mut saved = Vec::new();
-                for (field, expr) in fields {
-                    let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
-                    else {
-                        return Err(bug("field resolution"));
-                    };
-                    let index = **index;
-                    let value = self.expression(expr)?;
-                    saved.push((index, self.save(value, expr.span)?, expr.span));
-                }
-                saved.sort_by_key(|(index, _, _)| *index);
-                let fields = saved
-                    .into_iter()
-                    .map(|(_, p, span)| self.load(p, span).map(|v| v.id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.emit(
-                    InstructionKind::Construct { nominal, fields },
-                    ty,
-                    expr.span,
-                )?
-            }
             ast::ExprKind::Field { owner, field } => {
                 if let Some(Resolution::Length(local)) = self.records.uses.get(&expr.span) {
                     return self.emit(InstructionKind::Length(PlaceId(*local)), ty, expr.span);
@@ -623,111 +929,9 @@ impl Builder<'_> {
             ast::ExprKind::Boolean(b) => {
                 self.emit(InstructionKind::Const(Constant::Boolean(*b)), ty, expr.span)?
             }
-            ast::ExprKind::Name(name) => {
-                if let Some(Resolution::Constant(id)) = self.records.uses.get(&name.span) {
-                    let value = self
-                        .constants
-                        .get(*id)
-                        .ok_or_else(|| bug("invalid checked constant identity"))?
-                        .value;
-                    if value.ty() != ty {
-                        return Err(bug("checked constant type mismatch"));
-                    }
-                    self.emit(InstructionKind::Const(value.ir_constant()), ty, expr.span)?
-                } else {
-                    self.load(self.records.place(name.span)?, expr.span)?
-                }
-            }
-            ast::ExprKind::Group(inner) => self.expression(inner)?,
-            ast::ExprKind::Unary { op, operand } => {
-                if let (ast::UnaryOp::Negate, ast::ExprKind::Integer(digits)) = (op, &operand.kind)
-                {
-                    // Literal sign resolution, not arithmetic constant folding.
-                    // u64-sized magnitudes fit i128, including both signed minima.
-                    let magnitude = digits
-                        .parse::<i128>()
-                        .map_err(|_| bug("invalid checked signed literal"))?;
-                    self.emit(
-                        InstructionKind::Const(Constant::Integer(-magnitude)),
-                        ty,
-                        expr.span,
-                    )?
-                } else {
-                    let value = self.expression(operand)?;
-                    let op = match op {
-                        ast::UnaryOp::Negate => UnaryOp::Neg,
-                        ast::UnaryOp::Not => UnaryOp::Not,
-                        ast::UnaryOp::Complement => UnaryOp::Complement,
-                    };
-                    self.emit(
-                        InstructionKind::Unary {
-                            op,
-                            value: value.id,
-                        },
-                        ty,
-                        expr.span,
-                    )?
-                }
-            }
-            ast::ExprKind::Binary {
-                op: ast::BinaryOp::ShortCircuitAnd,
-                left,
-                right,
-            } => self.short_circuit(left, right, false, expr.span)?,
-            ast::ExprKind::Binary {
-                op: ast::BinaryOp::ShortCircuitOr,
-                left,
-                right,
-            } => self.short_circuit(left, right, true, expr.span)?,
-            ast::ExprKind::Binary { op, left, right } => {
-                let left_value = self.expression(left)?;
-                // Save before the next operand: it may introduce blocks. This
-                // also preserves the pre-RHS value if a future call mutates data.
-                let saved = self.save(left_value, left.span)?;
-                let right_value = self.expression(right)?;
-                let left_value = self.load(saved, left.span)?;
-                self.emit(
-                    InstructionKind::Binary {
-                        op: binary(*op)?,
-                        left: left_value.id,
-                        right: right_value.id,
-                    },
-                    ty,
-                    expr.span,
-                )?
-            }
-            ast::ExprKind::Call { name, arguments } => {
-                let function = match self.records.uses.get(&name.span) {
-                    Some(Resolution::Function(i)) => FunctionId(*i),
-                    _ => return Err(bug("missing resolved function")),
-                };
-                let mut saved = Vec::new();
-                for arg in arguments {
-                    let value = self.expression(arg)?;
-                    saved.push((self.save(value, arg.span)?, arg.span));
-                }
-                let mut arguments = Vec::new();
-                for (place, span) in saved {
-                    arguments.push(self.load(place, span)?.id);
-                }
-                self.emit(
-                    InstructionKind::Call {
-                        function,
-                        arguments,
-                    },
-                    ty,
-                    expr.span,
-                )?
-            }
-        };
-        if let Some(widening) = self.records.widenings.get(&expr.span).cloned() {
-            if value.ty != widening.from {
-                return Err(bug("widening record disagrees with expression type"));
-            }
-            self.emit(InstructionKind::Widen(value.id), widening.to, expr.span)
-        } else {
-            Ok(value)
-        }
+            ast::ExprKind::Name(name) => self.load(self.records.place(name.span)?, expr.span)?,
+            _ => unreachable!("dispatched expression"),
+        })
     }
     fn short_circuit(
         &mut self,
@@ -735,7 +939,7 @@ impl Builder<'_> {
         right: &ast::Expr,
         skip_value: bool,
         span: Span,
-    ) -> Result<Value, ValidationError> {
+    ) -> Result<Value, LoweringError> {
         let left_value = self.expression(left)?;
         let result = self.internal(Type::Bool, span);
         let rhs = self.block();
@@ -758,6 +962,16 @@ impl Builder<'_> {
         let right_value = self.expression(right)?;
         self.store(result, right_value, right.span)?;
         self.terminate(TerminatorKind::Jump(join), span)?;
+        self.finish_short_circuit(result, skipped, join, skip_value, span)
+    }
+    fn finish_short_circuit(
+        &mut self,
+        result: PlaceId,
+        skipped: BlockId,
+        join: BlockId,
+        skip_value: bool,
+        span: Span,
+    ) -> Result<Value, LoweringError> {
         self.current = Some(skipped);
         let skipped_value = self.emit(
             InstructionKind::Const(Constant::Boolean(skip_value)),
@@ -770,7 +984,7 @@ impl Builder<'_> {
         self.load(result, span)
     }
 }
-fn binary(op: ast::BinaryOp) -> Result<BinaryOp, ValidationError> {
+fn binary(op: ast::BinaryOp) -> Result<BinaryOp, LoweringError> {
     Ok(match op {
         ast::BinaryOp::BitAnd => BinaryOp::BitAnd,
         ast::BinaryOp::BitOr => BinaryOp::BitOr,

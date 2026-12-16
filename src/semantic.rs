@@ -149,7 +149,7 @@ pub(crate) fn projected_type(
     }
     Ok(ty)
 }
-fn resolve_projection(
+pub(crate) fn resolve_projection(
     ty: Type,
     field: &Projection,
     types: Types<'_>,
@@ -223,6 +223,7 @@ pub struct Scope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
     Constant(usize),
+    ConstantField(usize, Box<ProjectionPath>),
     Function(usize),
     Local(usize),
     Field(usize, Box<ProjectionPath>),
@@ -246,6 +247,8 @@ pub struct Widening {
 }
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSemantics {
+    pub materializations: Vec<(Span, crate::const_eval::ConstValue)>,
+    pub repetitions: HashMap<Span, usize>,
     pub scopes: Vec<Scope>,
     /// Parameters first, then locals in declaration order. IDs are function-local.
     pub locals: Vec<Local>,
@@ -269,6 +272,7 @@ pub struct ArrayType {
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub constants: Vec<crate::named_constants::NamedConstant>,
+    pub constant_arena: crate::constant_values::ValueArena,
     pub(crate) capabilities: crate::aggregate::Capabilities,
     pub arrays: Vec<ArrayType>,
     pub structs: Vec<StructType>,
@@ -281,7 +285,7 @@ pub struct CheckedProgram {
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
-fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
+pub(crate) fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
     Ok(match name.text.as_str() {
         "i32" => Type::I32,
         "i64" => Type::I64,
@@ -301,45 +305,6 @@ fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
                 )
             })?,
     })
-}
-
-fn intern_annotation(
-    annotation: &TypeAnnotation,
-    structs: &[StructType],
-    arrays: &mut Vec<ArrayType>,
-    constants: &HashMap<Span, usize>,
-    resolved: &mut HashMap<Span, Type>,
-) -> Result<Type, Diagnostic> {
-    if let Some(ty) = resolved.get(&annotation.span) {
-        return Ok(*ty);
-    }
-    let ty = match &annotation.kind {
-        TypeAnnotationKind::Named(name) => type_name(name, Types { structs, arrays })?,
-        TypeAnnotationKind::Reference { mutable, base } => {
-            intern_annotation(base, structs, arrays, constants, resolved)?
-                .reference(*mutable)
-                .ok_or_else(|| error(annotation.span, "references to references are unsupported"))?
-        }
-        TypeAnnotationKind::Array { element, length } => {
-            let element = intern_annotation(element, structs, arrays, constants, resolved)?;
-            let length = constants[&length.span];
-            let array = ArrayType { element, length };
-            if let Some(id) = arrays.iter().position(|a| *a == array) {
-                Type::Array(id)
-            } else {
-                if arrays.len() + structs.len() >= crate::aggregate::MAX_SUBOBJECTS {
-                    return Err(error(
-                        annotation.span,
-                        "aggregate type table resource limit exceeded",
-                    ));
-                }
-                arrays.push(array);
-                Type::Array(arrays.len() - 1)
-            }
-        }
-    };
-    resolved.insert(annotation.span, ty);
-    Ok(ty)
 }
 
 pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
@@ -371,78 +336,13 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         }
     }
     let resolutions = crate::name_resolution::resolve(&syntax, &module)?;
-    let mut budget = crate::const_eval::Budget::default();
-    let named = crate::named_constants::evaluate(&syntax, &resolutions, &mut budget)?;
-    let resolve =
-        |name: &Name| Ok(named[crate::named_constants::constant_id(name, &resolutions)?].value);
-    for assertion in &syntax.assertions {
-        let value =
-            crate::const_eval::evaluate_with(assertion, Some(Type::Bool), &mut budget, &resolve)?;
-        if value != crate::const_eval::ConstValue::Bool(true) {
-            return Err(error(assertion.span, "compile-time assertion failed"));
-        }
-    }
-    let mut constants = HashMap::new();
-    for expr in &syntax.required_constants {
-        constants.insert(
-            expr.span,
-            crate::const_eval::required_integer_with(expr, &mut budget, &resolve)?,
-        );
-    }
-    let mut annotations = HashMap::new();
-    let mut structs = Vec::new();
-    let mut arrays = Vec::new();
-    for declaration in &syntax.structs {
-        if type_name(
-            &declaration.name,
-            Types {
-                structs: &structs,
-                arrays: &arrays,
-            },
-        )
-        .is_ok()
-        {
-            return Err(error(
-                declaration.name.span,
-                "duplicate or reserved struct name",
-            ));
-        }
-        if declaration.fields.is_empty() {
-            return Err(error(
-                declaration.name.span,
-                "empty structs are unsupported",
-            ));
-        }
-        structs.push(StructType {
-            copy: declaration.copy,
-            destructor: None,
-            name: declaration.name.text.clone(),
-            fields: Vec::new(),
-        });
-    }
-    for annotation in &syntax.type_annotations {
-        intern_annotation(
-            annotation,
-            &structs,
-            &mut arrays,
-            &constants,
-            &mut annotations,
-        )?;
-    }
-    for (id, declaration) in syntax.structs.iter().enumerate() {
-        let mut fields = Vec::new();
-        for field in &declaration.fields {
-            if fields.iter().any(|(name, _)| name == &field.name.text) {
-                return Err(error(field.name.span, "duplicate field"));
-            }
-            let ty = annotations[&field.ty.span];
-            if ty.referent().is_some() {
-                return Err(error(field.ty.span, "reference fields are unsupported"));
-            }
-            fields.push((field.name.text.clone(), ty));
-        }
-        structs[id].fields = fields;
-    }
+    let prepared = crate::named_constants::evaluate(&syntax, &resolutions)?;
+    let named = prepared.named;
+    let arena = prepared.arena;
+    let structs = prepared.structs;
+    let arrays = prepared.arrays;
+    let annotations = prepared.annotations;
+    let constants = prepared.integers;
     let shapes = crate::aggregate::validate_graph(Types {
         structs: &structs,
         arrays: &arrays,
@@ -468,25 +368,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         )
     })?;
     let mut signatures = Vec::new();
-    for (id, function) in syntax.functions.iter().enumerate() {
-        if let Some(target) = &function.destructor {
-            let Type::Struct(s) = type_name(
-                target,
-                Types {
-                    structs: &structs,
-                    arrays: &arrays,
-                },
-            )?
-            else {
-                return Err(error(
-                    target.span,
-                    "destructor requires a nominal struct type",
-                ));
-            };
-            if structs[s].destructor.replace(id).is_some() {
-                return Err(error(target.span, "duplicate destructor declaration"));
-            }
-        }
+    for function in &syntax.functions {
         let borrowed_return = function
             .return_origin
             .as_ref()
@@ -595,8 +477,12 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     })
     .map_err(|(id, message)| error(syntax.structs[id].name.span, message))?;
     let mut functions = Vec::new();
+    let mut materialization_work = 0;
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
+            arena: &arena,
+            shapes: &shapes,
+            materialization_work: &mut materialization_work,
             annotations: &annotations,
             constants: &constants,
             capabilities: &capabilities,
@@ -631,6 +517,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     }
     Ok(CheckedProgram {
         constants: named,
+        constant_arena: arena,
         capabilities,
         arrays,
         structs,
@@ -665,6 +552,9 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    arena: &'a crate::constant_values::ValueArena,
+    shapes: &'a [crate::aggregate::Shape],
+    materialization_work: &'a mut usize,
     annotations: &'a HashMap<Span, Type>,
     constants: &'a HashMap<Span, usize>,
     capabilities: &'a crate::aggregate::Capabilities,
@@ -678,7 +568,59 @@ struct Checker<'a> {
     loop_depth: usize,
     info: FunctionSemantics,
 }
+/// Syntactic decomposition only: constant values and runtime places retain
+/// separate base resolution, typing, identity records and ownership checks.
+struct ProjectionChain<'a> {
+    base: &'a Expr,
+    // Stored outermost first, consumed in source projection order.
+    projections: Vec<&'a Projection>,
+}
+impl<'a> ProjectionChain<'a> {
+    fn collect(mut base: &'a Expr, outer: Option<&'a Projection>) -> Result<Self, Diagnostic> {
+        let mut projections = Vec::new();
+        if let Some(outer) = outer {
+            projections.push(outer);
+        }
+        while let ExprKind::Field { owner, field } = &ungroup(base).kind {
+            if projections.len() == crate::aggregate::MAX_DEPTH {
+                return Err(error(
+                    field.span,
+                    "projection path resource limit exceeded (64)",
+                ));
+            }
+            projections.push(field);
+            base = owner;
+        }
+        Ok(Self { base, projections })
+    }
+}
 impl Checker<'_> {
+    fn constant_value(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<(usize, Box<ProjectionPath>, crate::const_eval::ConstValue)>, Diagnostic>
+    {
+        let chain = ProjectionChain::collect(expr, None)?;
+        let ExprKind::Name(name) = &ungroup(chain.base).kind else {
+            return Ok(None);
+        };
+        let Some(Resolution::Constant(id)) = self.resolutions.get(&name.span) else {
+            // Runtime chains stop after base classification: do not resolve their
+            // prefixes as constant values before ordinary place checking.
+            return Ok(None);
+        };
+        let mut value = self.named[*id].value;
+        let mut path = ProjectionPath::EMPTY;
+        for field in chain.projections.into_iter().rev() {
+            let (step, _) = resolve_projection(value.ty(), field, self.types(), self.constants)?;
+            path = path
+                .append(ProjectionPath::step(step))
+                .map_err(|m| error(field.span, m))?;
+            let (ProjectionStep::Field(index) | ProjectionStep::Index(index)) = step;
+            value = self.arena.children(value)[index];
+        }
+        Ok(Some((*id, Box::new(path), value)))
+    }
     fn types(&self) -> Types<'_> {
         Types {
             structs: self.structs,
@@ -714,27 +656,27 @@ impl Checker<'_> {
     }
     fn statement(&mut self, statement: &Statement, result_type: Type) -> Result<Flow, Diagnostic> {
         match &statement.kind {
-            StatementKind::Block(block) => return self.block(block, result_type),
+            StatementKind::Block(block) => self.block(block, result_type),
             StatementKind::While { condition, body } => {
                 self.expected(condition, Type::Bool, "while condition requires bool")?;
                 self.loop_depth += 1;
                 let flow = self.block(body, result_type)?;
                 self.loop_depth -= 1;
-                return Ok(Flow {
+                Ok(Flow {
                     normal: true,
                     returns: flow.returns,
                     ..Flow::default()
-                });
+                })
             }
             StatementKind::Loop(body) => {
                 self.loop_depth += 1;
                 let flow = self.block(body, result_type)?;
                 self.loop_depth -= 1;
-                return Ok(Flow {
+                Ok(Flow {
                     normal: flow.breaks,
                     returns: flow.returns,
                     ..Flow::default()
-                });
+                })
             }
             StatementKind::Break | StatementKind::Continue => {
                 let is_break = matches!(statement.kind, StatementKind::Break);
@@ -748,11 +690,11 @@ impl Checker<'_> {
                         },
                     ));
                 }
-                return Ok(Flow {
+                Ok(Flow {
                     breaks: is_break,
                     continues: !is_break,
                     ..Flow::default()
-                });
+                })
             }
             StatementKind::If {
                 condition,
@@ -766,8 +708,17 @@ impl Checker<'_> {
                 } else {
                     Flow::normal()
                 };
-                return Ok(yes.union(no));
+                Ok(yes.union(no))
             }
+            _ => self.value_statement(statement, result_type),
+        }
+    }
+    fn value_statement(
+        &mut self,
+        statement: &Statement,
+        result_type: Type,
+    ) -> Result<Flow, Diagnostic> {
+        match &statement.kind {
             StatementKind::Binding {
                 mutable,
                 name,
@@ -855,6 +806,7 @@ impl Checker<'_> {
                     ..Flow::default()
                 });
             }
+            _ => unreachable!("dispatched statement"),
         }
         Ok(Flow::normal())
     }
@@ -942,11 +894,40 @@ impl Checker<'_> {
         let actual = self.expression(expr, Some(ty))?;
         self.adapt(expr.span, actual, ty, reason)
     }
-    /// Established operands constrain unresolved literals before destination context.
-    /// This does not evaluate expressions or assign default types prematurely.
+    fn constant_type(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
+        Ok(self.constant_value(expr)?.map(|(_, _, value)| value.ty()))
+    }
+    /// Discover operand types without retaining large place/projection temporaries
+    /// in recursive frames or assigning default types prematurely.
     fn established(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
+        match &expr.kind {
+            ExprKind::Group(inner) => self.established(inner),
+            ExprKind::Unary {
+                op: UnaryOp::Not, ..
+            } => Ok(Some(Type::Bool)),
+            ExprKind::Unary { operand, .. } => self.established(operand),
+            ExprKind::Binary { op, left, right } => {
+                if integer_operation(*op) {
+                    established_operands(
+                        *op,
+                        self.established(left)?,
+                        self.established(right)?,
+                        expr.span,
+                    )
+                } else {
+                    Ok(Some(Type::Bool))
+                }
+            }
+            _ => self.established_leaf(expr),
+        }
+    }
+    fn established_leaf(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
+        if let Some(ty) = self.constant_type(expr)? {
+            return Ok(Some(ty));
+        }
         Ok(match &expr.kind {
-            ExprKind::Borrow { .. } | ExprKind::Array(_) => None,
+            ExprKind::Unit => Some(Type::Unit),
+            ExprKind::Borrow { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => None,
             ExprKind::Deref(reference) => {
                 let name = place_name(reference).ok_or_else(|| {
                     error(reference.span, "dereference requires a reference binding")
@@ -972,23 +953,7 @@ impl Checker<'_> {
             ExprKind::Boolean(_) => Some(Type::Bool),
             ExprKind::Name(name) => Some(self.name_type(name)?),
             ExprKind::Call { name, .. } => Some(self.signatures[self.function(name)?].result),
-            ExprKind::Group(inner) => self.established(inner)?,
-            ExprKind::Unary {
-                op: UnaryOp::Not, ..
-            } => Some(Type::Bool),
-            ExprKind::Unary { operand, .. } => self.established(operand)?,
-            ExprKind::Binary { op, left, right } => {
-                if integer_operation(*op) {
-                    established_operands(
-                        *op,
-                        self.established(left)?,
-                        self.established(right)?,
-                        expr.span,
-                    )?
-                } else {
-                    Some(Type::Bool)
-                }
-            }
+            _ => unreachable!("dispatched expression"),
         })
     }
     fn field(
@@ -996,34 +961,32 @@ impl Checker<'_> {
         owner: &Expr,
         field: &Projection,
     ) -> Result<(usize, ProjectionPath, Type), Diagnostic> {
-        let (local, path, ty) = if let ExprKind::Field { owner: base, field } = &ungroup(owner).kind
-        {
-            self.field(base, field)?
-        } else {
-            let base = match &ungroup(owner).kind {
-                ExprKind::Deref(base) => base.as_ref(),
-                _ => owner,
-            };
-            let name = place_name(base).ok_or_else(|| {
-                error(
-                    owner.span,
-                    "field access requires a local or parameter owner",
-                )
-            })?;
-            let local = self.local(name)?;
-            let ty = self.info.locals[local].ty;
-            if base.span != owner.span && ty.referent().is_none() {
-                return Err(error(owner.span, "expected reference type"));
-            }
-            (local, ProjectionPath::EMPTY, ty.referent().unwrap_or(ty))
+        let chain = ProjectionChain::collect(owner, Some(field))?;
+        let base = match &ungroup(chain.base).kind {
+            ExprKind::Deref(base) => base.as_ref(),
+            _ => chain.base,
         };
-        let (step, next) = resolve_projection(ty, field, self.types(), self.constants)?;
-        Ok((
-            local,
-            path.append(ProjectionPath::step(step))
-                .map_err(|e| error(field.span, e))?,
-            next,
-        ))
+        let name = place_name(base).ok_or_else(|| {
+            error(
+                chain.base.span,
+                "field access requires a local or parameter owner",
+            )
+        })?;
+        let local = self.local(name)?;
+        let owner_ty = self.info.locals[local].ty;
+        if base.span != chain.base.span && owner_ty.referent().is_none() {
+            return Err(error(chain.base.span, "expected reference type"));
+        }
+        let mut ty = owner_ty.referent().unwrap_or(owner_ty);
+        let mut path = ProjectionPath::EMPTY;
+        for field in chain.projections.into_iter().rev() {
+            let (step, next) = resolve_projection(ty, field, self.types(), self.constants)?;
+            path = path
+                .append(ProjectionPath::step(step))
+                .map_err(|m| error(field.span, m))?;
+            ty = next;
+        }
+        Ok((local, path, ty))
     }
     fn length(&self, owner: &Expr, field: &Projection) -> Result<Option<usize>, Diagnostic> {
         if !matches!(&field.kind, ProjectionKind::Field(n) if n.text == "len") {
@@ -1084,8 +1047,306 @@ impl Checker<'_> {
         });
         ty
     }
+    // Keep recursive dispatch separate from inline projection paths and from
+    // large per-variant temporaries, including Result propagation temporaries.
     fn expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
+        if let Some(ty) = self.materialized_expression(expr)? {
+            return Ok(ty);
+        }
         let ty = match &expr.kind {
+            ExprKind::Call { .. } => self.call_expression(expr),
+            ExprKind::Binary {
+                op: BinaryOp::ShortCircuitAnd | BinaryOp::ShortCircuitOr,
+                left,
+                right,
+            } => self.logical_expression(left, right),
+            ExprKind::Binary { .. } => self.binary_expression(expr, context),
+            ExprKind::Unary { .. } => self.unary_expression(expr, context),
+            ExprKind::Integer(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Unit
+            | ExprKind::Name(_)
+            | ExprKind::Group(_) => self.primitive_expression(expr, context),
+            ExprKind::Repeat { .. } => self.repetition_expression(expr, context),
+            ExprKind::Array(_) => self.array_expression(expr, context),
+            ExprKind::Construct { .. } => self.construct_expression(expr),
+            _ => self.place_expression(expr),
+        }?;
+        Ok(self.record(expr, ty))
+    }
+    fn materialized_expression(&mut self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
+        if matches!(expr.kind, ExprKind::Name(_) | ExprKind::Field { .. })
+            && let Some((id, path, value)) = self.constant_value(expr)?
+        {
+            crate::constant_values::charge(
+                self.materialization_work,
+                self.arena.expanded(value),
+                crate::constant_values::MAX_MATERIALIZATION_UNITS,
+                expr.span,
+                "cumulative constant materialization/repetition",
+            )?;
+            self.info.materializations.push((expr.span, value));
+            self.info.uses.push(ResolvedUse {
+                span: expr.span,
+                target: if path.is_empty() {
+                    Resolution::Constant(id)
+                } else {
+                    Resolution::ConstantField(id, path)
+                },
+            });
+            return Ok(Some(self.record(expr, value.ty())));
+        }
+        Ok(None)
+    }
+    fn call_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Call { name, arguments } => {
+                let id = self.function(name)?;
+                let signature = &self.signatures[id];
+                if arguments.len() != signature.parameters.len() {
+                    return Err(error(
+                        expr.span,
+                        format!(
+                            "function '{}' expects {} arguments, found {}",
+                            name.text,
+                            signature.parameters.len(),
+                            arguments.len()
+                        ),
+                    ));
+                }
+                let result = signature.result;
+                for (arg, ty) in arguments.iter().zip(signature.parameters.clone()) {
+                    self.expected(arg, ty, "incompatible argument type")?;
+                }
+                self.info.uses.push(ResolvedUse {
+                    span: name.span,
+                    target: Resolution::Function(id),
+                });
+                result
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn unary_expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => {
+                self.expected(operand, Type::Bool, "Boolean negation requires bool")?;
+                Type::Bool
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Complement,
+                operand,
+            } => {
+                let ty = self
+                    .established(operand)?
+                    .or(context.filter(|t| t.is_integer()))
+                    .unwrap_or(Type::I32);
+                if !ty.is_integer() {
+                    return Err(error(expr.span, "bitwise complement requires an integer"));
+                }
+                self.expected(operand, ty, "incompatible complement operand")?;
+                ty
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Negate,
+                operand,
+            } => {
+                let ty = self
+                    .established(operand)?
+                    .or(context.filter(|t| t.is_integer()))
+                    .unwrap_or(Type::I32);
+                if !ty.signed() {
+                    return Err(error(
+                        expr.span,
+                        format!("arithmetic negation requires a signed integer, found {ty}"),
+                    ));
+                }
+                // Only a directly signed literal receives the minimum-value exception.
+                if let ExprKind::Integer(digits) = &operand.kind {
+                    literal(digits, true, ty, expr.span)?;
+                    self.record(operand, ty);
+                } else {
+                    self.expected(operand, ty, "incompatible negation operand")?;
+                }
+                ty
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn logical_expression(&mut self, left: &Expr, right: &Expr) -> Result<Type, Diagnostic> {
+        // Both branches remain statically checked; runtime lowering retains laziness.
+        self.expected(left, Type::Bool, "Boolean operator requires bool")?;
+        self.expected(right, Type::Bool, "Boolean operator requires bool")?;
+        Ok(Type::Bool)
+    }
+    fn binary_expression(
+        &mut self,
+        expr: &Expr,
+        context: Option<Type>,
+    ) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Binary { op, left, right } => {
+                let operand_ty = primitive_operand_type(
+                    *op,
+                    self.established(left)?,
+                    self.established(right)?,
+                    context,
+                    expr.span,
+                )?;
+                let a = self.expression(left, Some(operand_ty))?;
+                let b = self.expression(right, Some(operand_ty))?;
+                self.adapt(left.span, a, operand_ty, "incompatible left operand")?;
+                self.adapt(right.span, b, operand_ty, "incompatible right operand")?;
+                if integer_operation(*op) {
+                    operand_ty
+                } else {
+                    Type::Bool
+                }
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn primitive_expression(
+        &mut self,
+        expr: &Expr,
+        context: Option<Type>,
+    ) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Unit => Type::Unit,
+            ExprKind::Integer(digits) => {
+                let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
+                literal(digits, false, ty, expr.span)?;
+                ty
+            }
+            ExprKind::Boolean(_) => Type::Bool,
+            ExprKind::Name(name) => {
+                let id = self.local(name)?;
+                self.info.uses.push(ResolvedUse {
+                    span: name.span,
+                    target: Resolution::Local(id),
+                });
+                let ty = self.info.locals[id].ty;
+                if !self.capabilities.get(ty).copy {
+                    return Err(error(
+                        name.span,
+                        if matches!(ty, Type::Array(_)) {
+                            "non-Copy array element capability requires explicit move"
+                        } else {
+                            "non-Copy owner requires explicit move"
+                        },
+                    ));
+                }
+                ty
+            }
+            ExprKind::Group(inner) => self.expression(inner, context)?,
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn repetition_expression(
+        &mut self,
+        expr: &Expr,
+        context: Option<Type>,
+    ) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Repeat { value, count } => {
+                let Some(Type::Array(id)) = context else {
+                    return Err(error(
+                        expr.span,
+                        "array literal requires an expected array type",
+                    ));
+                };
+                let array = self.arrays[id];
+                let count = self.constants[&count.span];
+                if count != array.length {
+                    return Err(error(
+                        expr.span,
+                        "array repetition count does not match declared length",
+                    ));
+                }
+                if !self.capabilities.get(array.element).copy {
+                    return Err(error(
+                        value.span,
+                        "array repetition requires a Copy element type at every length",
+                    ));
+                }
+                self.expected(value, array.element, "incompatible repetition initializer")?;
+                let units = self.shapes[self.structs.len() + id].subobjects;
+                crate::constant_values::charge(
+                    self.materialization_work,
+                    units,
+                    crate::constant_values::MAX_MATERIALIZATION_UNITS,
+                    expr.span,
+                    "cumulative constant materialization/repetition",
+                )?;
+                self.info.repetitions.insert(expr.span, count);
+                Type::Array(id)
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn array_expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Array(elements) => {
+                let Some(Type::Array(id)) = context else {
+                    return Err(error(
+                        expr.span,
+                        "array literal requires an expected array type",
+                    ));
+                };
+                let array = self.arrays[id];
+                if elements.len() != array.length {
+                    return Err(error(
+                        expr.span,
+                        "array initializer count does not match declared length",
+                    ));
+                }
+                for element in elements {
+                    self.expected(element, array.element, "incompatible array initializer")?;
+                }
+                Type::Array(id)
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn construct_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
+            ExprKind::Construct { name, fields } => {
+                let Type::Struct(s) = type_name(name, self.types())? else {
+                    return Err(error(name.span, "construction requires a struct type"));
+                };
+                let mut seen = std::collections::HashSet::new();
+                for (field, value) in fields {
+                    let index = self.structs[s]
+                        .fields
+                        .iter()
+                        .position(|(n, _)| n == &field.text)
+                        .ok_or_else(|| error(field.span, "unknown initializer field"))?;
+                    if !seen.insert(index) {
+                        return Err(error(field.span, "duplicate initializer field"));
+                    }
+                    self.expected(
+                        value,
+                        self.structs[s].fields[index].1,
+                        "incompatible field initializer",
+                    )?;
+                    self.info.uses.push(ResolvedUse {
+                        span: field.span,
+                        target: Resolution::Field(s, Box::new(ProjectionPath::single(index))),
+                    });
+                }
+                if seen.len() != self.structs[s].fields.len() {
+                    return Err(error(expr.span, "missing initializer field"));
+                }
+                Type::Struct(s)
+            }
+            _ => unreachable!("dispatched expression"),
+        })
+    }
+    fn place_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
+        Ok(match &expr.kind {
             ExprKind::Borrow { mutable, operand } => {
                 let base = if let ExprKind::Field { owner, field } = &ungroup(operand).kind {
                     let (local, index, ty) = self.field(owner, field)?;
@@ -1156,54 +1417,6 @@ impl Checker<'_> {
                 });
                 self.info.locals[local].ty
             }
-            ExprKind::Array(elements) => {
-                let Some(Type::Array(id)) = context else {
-                    return Err(error(
-                        expr.span,
-                        "array literal requires an expected array type",
-                    ));
-                };
-                let array = self.arrays[id];
-                if elements.len() != array.length {
-                    return Err(error(
-                        expr.span,
-                        "array initializer count does not match declared length",
-                    ));
-                }
-                for element in elements {
-                    self.expected(element, array.element, "incompatible array initializer")?;
-                }
-                Type::Array(id)
-            }
-            ExprKind::Construct { name, fields } => {
-                let Type::Struct(s) = type_name(name, self.types())? else {
-                    return Err(error(name.span, "construction requires a struct type"));
-                };
-                let mut seen = std::collections::HashSet::new();
-                for (field, value) in fields {
-                    let index = self.structs[s]
-                        .fields
-                        .iter()
-                        .position(|(n, _)| n == &field.text)
-                        .ok_or_else(|| error(field.span, "unknown initializer field"))?;
-                    if !seen.insert(index) {
-                        return Err(error(field.span, "duplicate initializer field"));
-                    }
-                    self.expected(
-                        value,
-                        self.structs[s].fields[index].1,
-                        "incompatible field initializer",
-                    )?;
-                    self.info.uses.push(ResolvedUse {
-                        span: field.span,
-                        target: Resolution::Field(s, Box::new(ProjectionPath::single(index))),
-                    });
-                }
-                if seen.len() != self.structs[s].fields.len() {
-                    return Err(error(expr.span, "missing initializer field"));
-                }
-                Type::Struct(s)
-            }
             ExprKind::Field { owner, field } => {
                 if let Some(local) = self.length(owner, field)? {
                     self.info.uses.push(ResolvedUse {
@@ -1235,141 +1448,9 @@ impl Checker<'_> {
                 });
                 ty
             }
-            ExprKind::Integer(digits) => {
-                let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
-                literal(digits, false, ty, expr.span)?;
-                ty
-            }
-            ExprKind::Boolean(_) => Type::Bool,
-            ExprKind::Name(name)
-                if matches!(
-                    self.resolutions.get(&name.span),
-                    Some(Resolution::Constant(_))
-                ) =>
-            {
-                let target = self.resolutions[&name.span].clone();
-                let ty = self.name_type(name)?;
-                self.info.uses.push(ResolvedUse {
-                    span: name.span,
-                    target,
-                });
-                ty
-            }
-            ExprKind::Name(name) => {
-                let id = self.local(name)?;
-                self.info.uses.push(ResolvedUse {
-                    span: name.span,
-                    target: Resolution::Local(id),
-                });
-                let ty = self.info.locals[id].ty;
-                if !self.capabilities.get(ty).copy {
-                    return Err(error(
-                        name.span,
-                        if matches!(ty, Type::Array(_)) {
-                            "non-Copy array element capability requires explicit move"
-                        } else {
-                            "non-Copy owner requires explicit move"
-                        },
-                    ));
-                }
-                ty
-            }
-            ExprKind::Group(inner) => self.expression(inner, context)?,
-            ExprKind::Call { name, arguments } => {
-                let id = self.function(name)?;
-                let signature = &self.signatures[id];
-                if arguments.len() != signature.parameters.len() {
-                    return Err(error(
-                        expr.span,
-                        format!(
-                            "function '{}' expects {} arguments, found {}",
-                            name.text,
-                            signature.parameters.len(),
-                            arguments.len()
-                        ),
-                    ));
-                }
-                let result = signature.result;
-                for (arg, ty) in arguments.iter().zip(signature.parameters.clone()) {
-                    self.expected(arg, ty, "incompatible argument type")?;
-                }
-                self.info.uses.push(ResolvedUse {
-                    span: name.span,
-                    target: Resolution::Function(id),
-                });
-                result
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => {
-                self.expected(operand, Type::Bool, "Boolean negation requires bool")?;
-                Type::Bool
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Complement,
-                operand,
-            } => {
-                let ty = self
-                    .established(operand)?
-                    .or(context.filter(|t| t.is_integer()))
-                    .unwrap_or(Type::I32);
-                if !ty.is_integer() {
-                    return Err(error(expr.span, "bitwise complement requires an integer"));
-                }
-                self.expected(operand, ty, "incompatible complement operand")?;
-                ty
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Negate,
-                operand,
-            } => {
-                let ty = self
-                    .established(operand)?
-                    .or(context.filter(|t| t.is_integer()))
-                    .unwrap_or(Type::I32);
-                if !ty.signed() {
-                    return Err(error(
-                        expr.span,
-                        format!("arithmetic negation requires a signed integer, found {ty}"),
-                    ));
-                }
-                // Only a directly signed literal receives the minimum-value exception.
-                if let ExprKind::Integer(digits) = &operand.kind {
-                    literal(digits, true, ty, expr.span)?;
-                    self.record(operand, ty);
-                } else {
-                    self.expected(operand, ty, "incompatible negation operand")?;
-                }
-                ty
-            }
-            ExprKind::Binary { op, left, right } => {
-                if matches!(op, BinaryOp::ShortCircuitAnd | BinaryOp::ShortCircuitOr) {
-                    // Both branches are statically checked, but AST operators retain laziness.
-                    self.expected(left, Type::Bool, "Boolean operator requires bool")?;
-                    self.expected(right, Type::Bool, "Boolean operator requires bool")?;
-                    Type::Bool
-                } else {
-                    let operand_ty = primitive_operand_type(
-                        *op,
-                        self.established(left)?,
-                        self.established(right)?,
-                        context,
-                        expr.span,
-                    )?;
-                    let a = self.expression(left, Some(operand_ty))?;
-                    let b = self.expression(right, Some(operand_ty))?;
-                    self.adapt(left.span, a, operand_ty, "incompatible left operand")?;
-                    self.adapt(right.span, b, operand_ty, "incompatible right operand")?;
-                    if integer_operation(*op) {
-                        operand_ty
-                    } else {
-                        Type::Bool
-                    }
-                }
-            }
-        };
-        Ok(self.record(expr, ty))
+
+            _ => unreachable!("dispatched expression"),
+        })
     }
 }
 

@@ -5,6 +5,7 @@ pub mod backend;
 mod binding_analysis;
 mod cleanup;
 pub mod const_eval;
+pub mod constant_values;
 #[cfg(all(
     test,
     target_arch = "x86_64",
@@ -28,15 +29,12 @@ pub mod source;
 
 pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagnostics::Diagnostic> {
     let checked = semantic::check(parser::parse(&source.text)?)?;
-    let raw = lowering::lower_raw(&checked).map_err(|e| {
-        diagnostics::Diagnostic::new(
-            diagnostics::Phase::Semantic,
-            source::Span::new(0, 0),
-            format!("compiler implementation error: {e}"),
-        )
-    })?;
+    let (raw, mut budget) =
+        lowering::lower_raw(&checked).map_err(lowering::LoweringError::diagnostic)?;
     for function in &raw.functions {
         let facts = binding_analysis::analyze(function, None)?;
+        cleanup::reserve(function, &checked.capabilities, &facts, &mut budget)
+            .map_err(lowering::LoweringError::diagnostic)?;
         loan_analysis::analyze(&raw, function, &facts)?;
     }
     Ok(checked)

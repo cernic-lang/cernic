@@ -84,9 +84,9 @@ fn required_constants_reject_ineligible_or_invalid_expressions() {
         ("move count", "ownership and reference"),
         ("&count", "ownership and reference"),
         ("*count", "ownership and reference"),
-        ("count.len", "unsupported required"),
-        ("[1,2]", "unsupported required"),
-        ("P{x:1}", "unsupported required"),
+        ("count.len", "runtime-dependent"),
+        ("[1,2]", "expected array type"),
+        ("P{x:1}", "unknown or unsupported type"),
         ("false && count()", "function calls"),
         ("false && 1", "incompatible constant operand"),
         ("false && (1/0==0)", "integer result"),
@@ -168,7 +168,7 @@ fn evaluated_projections_and_contracts_preserve_canonical_regions() {
     rejects("fn f(a:&[i32;1-1])->i32{return a[0+0];}", "out of bounds");
     rejects(
         "fn f(a:&[i32;2])->i32{return a[a.len-1];}",
-        "unsupported required",
+        "runtime-dependent",
     );
     rejects(
         "fn f()->i32{let outer:[i32;1]=[0];var r:&i32=&outer[0];loop{let a:[i32;2-1]=[42];if true{r=&a[1-1];}else{return *r;}}}",

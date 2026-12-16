@@ -576,24 +576,41 @@ impl Parser<'_> {
             }
             Kind::LBracket => {
                 let mut elements = Vec::new();
+                let mut repeat = None;
                 while !self.at(Kind::RBracket) {
                     elements.push(self.expression(0)?);
+                    if elements.len() == 1 && self.eat(Kind::Semi) {
+                        let count = self.required_expression()?;
+                        repeat = Some(ExprKind::Repeat {
+                            value: Box::new(elements.remove(0)),
+                            count,
+                        });
+                        break;
+                    }
                     if !self.eat(Kind::Comma) {
                         break;
                     }
                 }
                 let end = self.expect(Kind::RBracket)?.span;
                 Expr {
-                    kind: ExprKind::Array(elements),
+                    kind: repeat.unwrap_or(ExprKind::Array(elements)),
                     span: token.span.through(end),
                 }
             }
             Kind::LParen => {
-                let expr = self.expression(0)?;
-                let end = self.expect(Kind::RParen)?.span;
-                Expr {
-                    kind: ExprKind::Group(Box::new(expr)),
-                    span: token.span.through(end),
+                if self.at(Kind::RParen) {
+                    let end = self.take().span;
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span: token.span.through(end),
+                    }
+                } else {
+                    let expr = self.expression(0)?;
+                    let end = self.expect(Kind::RParen)?.span;
+                    Expr {
+                        kind: ExprKind::Group(Box::new(expr)),
+                        span: token.span.through(end),
+                    }
                 }
             }
             Kind::Move => {

@@ -752,3 +752,138 @@ fn independent_bitwise_operands_results_and_definitions_are_checked() {
     };
     rejects(&p, "invalid binary operand type");
 }
+
+#[test]
+fn independent_aggregate_materialization_requires_exact_complete_owned_values() {
+    use cernic::semantic::{ArrayType, StructType};
+    let mut p = base();
+    p.structs = vec![
+        StructType {
+            name: "P".into(),
+            fields: vec![("u".into(), Type::Unit), ("x".into(), Type::I64)],
+            copy: false,
+            destructor: None,
+        },
+        StructType {
+            name: "Q".into(),
+            fields: vec![("u".into(), Type::Unit), ("x".into(), Type::I64)],
+            copy: false,
+            destructor: None,
+        },
+    ];
+    p.arrays = vec![ArrayType {
+        element: Type::Struct(0),
+        length: 1,
+    }];
+    let f = &mut p.functions[0];
+    f.places.clear();
+    f.result = Type::Array(0);
+    f.blocks[0].instructions = vec![
+        instruction(0, Type::Unit, InstructionKind::Const(Constant::Unit)),
+        instruction(
+            1,
+            Type::I64,
+            InstructionKind::Const(Constant::Integer(i128::from(i64::MAX))),
+        ),
+        instruction(
+            2,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(1)],
+            },
+        ),
+        instruction(
+            3,
+            Type::Array(0),
+            InstructionKind::Array {
+                array: 0,
+                elements: vec![ValueId(2)],
+            },
+        ),
+    ];
+    f.blocks[0].terminator = term(TerminatorKind::Return(Some(ValueId(3))));
+    validate(&p).unwrap();
+    for (kind, reason) in [
+        (
+            InstructionKind::Construct {
+                nominal: 1,
+                fields: vec![ValueId(0), ValueId(1)],
+            },
+            "result type",
+        ),
+        (
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0)],
+            },
+            "incomplete aggregate",
+        ),
+        (
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(1), ValueId(0)],
+            },
+            "field initializer type",
+        ),
+        (
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(99)],
+            },
+            "undefined",
+        ),
+    ] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions[2].kind = kind;
+        rejects(&bad, reason);
+    }
+    for (elements, reason) in [
+        (vec![], "initializer count"),
+        (vec![ValueId(1)], "initializer type"),
+        (vec![ValueId(99)], "undefined"),
+    ] {
+        let mut bad = p.clone();
+        bad.functions[0].blocks[0].instructions[3].kind =
+            InstructionKind::Array { array: 0, elements };
+        rejects(&bad, reason);
+    }
+    let mut bad = p.clone();
+    bad.arrays[0].length = 2;
+    bad.functions[0].blocks[0].instructions[3].kind = InstructionKind::Array {
+        array: 0,
+        elements: vec![ValueId(2), ValueId(2)],
+    };
+    rejects(&bad, "owned temporary consumed twice");
+    // A second independent construction is valid for the same non-Copy nominal type.
+    bad.functions[0].blocks[0].instructions.insert(
+        3,
+        instruction(
+            4,
+            Type::Struct(0),
+            InstructionKind::Construct {
+                nominal: 0,
+                fields: vec![ValueId(0), ValueId(1)],
+            },
+        ),
+    );
+    bad.functions[0].blocks[0].instructions[4].kind = InstructionKind::Array {
+        array: 0,
+        elements: vec![ValueId(2), ValueId(4)],
+    };
+    validate(&bad).unwrap();
+    // Loading the existing non-Copy owner is still independently forbidden.
+    let mut bad = p.clone();
+    bad.functions[0].places.push(Place {
+        ty: Type::Struct(0),
+        ..place()
+    });
+    bad.functions[0].blocks[0]
+        .instructions
+        .insert(3, store(0, 2));
+    bad.functions[0].blocks[0].instructions.insert(
+        4,
+        instruction(4, Type::Struct(0), InstructionKind::Load(PlaceId(0))),
+    );
+    rejects(&bad, "non-Copy");
+}

@@ -611,3 +611,35 @@ fn named_constants_materialize_without_cleanup_obligations() {
     assert!(out.status.success());
     assert_eq!(events, [20, 30, 20]);
 }
+
+#[test]
+fn repetition_and_materialization_preserve_cleanup_execution_boundaries() {
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}struct P{x:i32}const O:P=P{x:42};fn record(n:i32)->unit{return;}fn make(n:i32)->i32{let r:R=R{id:n};return n;}fn main()->unit{let a:[i32;0]=[make(1);0];let b:[i32;1]=[make(2);1];let c:[i32;3]=[make(3);3];let p:P=O;drop p;let q:P=O;let r:R=R{id:q.x};return;}",
+    );
+    assert!(out.status.success());
+    assert_eq!(events, [2, 3, 42]);
+}
+
+#[test]
+fn zero_repetition_does_not_transfer_or_destroy_existing_owners() {
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}fn record(n:i32)->unit{return;}fn consume(r:R)->i32{record(99);return r.id;}fn main()->unit{let r:R=R{id:7};let a:[i32;0]=[consume(move r);0];record(r.id);return;}",
+    );
+    assert!(out.status.success());
+    assert_eq!(events, [7, 7]);
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}fn record(n:i32)->unit{return;}fn consume(r:R)->i32{record(99);return r.id;}fn main()->unit{let r:R=R{id:7};let a:[i32;3]=[consume(move r);3];record(a[2]);return;}",
+    );
+    assert!(out.status.success());
+    assert_eq!(events, [99, 7, 7]);
+}
+
+#[test]
+fn budgeted_cleanup_keeps_nested_destruction_and_return_path_multiplicity() {
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}struct S{a:R,b:R}drop S(self){record(100);}fn record(n:i32)->unit{return;}fn consume(r:R)->i32{return 42;}fn f(early:bool)->unit{let s:S=S{a:R{id:1},b:R{id:2}};{let r:R=R{id:3};let z:[i32;0]=[consume(R{id:9});0];let a:[i32;2]=[consume(R{id:4});2];if early{return;}}return;}fn main()->unit{f(true);f(false);return;}",
+    );
+    assert!(out.status.success());
+    assert_eq!(events, [4, 3, 100, 2, 1, 4, 3, 100, 2, 1]);
+}

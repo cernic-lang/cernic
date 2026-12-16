@@ -1,14 +1,17 @@
-//! Bounded conservative dependencies and one cached value per declaration.
+//! Bounded mixed type/value prerequisites; nominal identity precedes shape formation.
 use crate::{
+    aggregate::{self, Capabilities, Types},
     ast::*,
     const_eval::{self, Budget, ConstValue},
+    constant_values::{self, ValueArena},
     diagnostics::{Diagnostic, Phase},
-    semantic::{Resolution, Type},
+    semantic::{self, ArrayType, Resolution, StructType, Type},
     source::Span,
 };
 use std::collections::HashMap;
 pub(crate) const MAX_DECLARATIONS: usize = 4096;
 pub(crate) const MAX_EDGES: usize = 16384;
+const MAX_PREREQUISITES: usize = 32768;
 #[derive(Debug, Clone)]
 pub struct NamedConstant {
     pub name: String,
@@ -31,10 +34,7 @@ pub(crate) fn constant_id(n: &Name, uses: &HashMap<Span, Resolution>) -> Result<
         )),
         Some(Resolution::Function(_)) => Err(error(
             n.span,
-            format!(
-                "function identity '{}' is not a primitive constant value",
-                n.text
-            ),
+            format!("function identity '{}' is not a constant value", n.text),
         )),
         _ => Err(error(
             n.span,
@@ -42,77 +42,309 @@ pub(crate) fn constant_id(n: &Name, uses: &HashMap<Span, Resolution>) -> Result<
         )),
     }
 }
+
+pub(crate) struct Prepared {
+    pub named: Vec<NamedConstant>,
+    pub arena: ValueArena,
+    pub structs: Vec<StructType>,
+    pub arrays: Vec<ArrayType>,
+    pub integers: HashMap<Span, usize>,
+    pub annotations: HashMap<Span, Type>,
+}
+struct Formation<'a> {
+    uses: &'a HashMap<Span, Resolution>,
+    values: Vec<Option<ConstValue>>,
+    out: Prepared,
+    budget: Budget,
+    caps: Option<Capabilities>,
+    formation_work: usize,
+    declared_work: usize,
+}
+impl Formation<'_> {
+    fn types(&self) -> Types<'_> {
+        Types {
+            structs: &self.out.structs,
+            arrays: &self.out.arrays,
+        }
+    }
+    fn refresh(&mut self, span: Span) -> Result<(), Diagnostic> {
+        if self.caps.is_some() {
+            return Ok(());
+        }
+        for work in [self.out.structs.len(), self.out.arrays.len()]
+            .into_iter()
+            .chain(self.out.structs.iter().map(|s| s.fields.len()))
+        {
+            constant_values::charge(
+                &mut self.formation_work,
+                work,
+                const_eval::MAX_WORK,
+                span,
+                "aggregate type formation work",
+            )?;
+        }
+        aggregate::validate_graph(self.types()).map_err(|(_, message)| error(span, message))?;
+        self.caps =
+            Some(Capabilities::derive(self.types()).map_err(|(_, message)| error(span, message))?);
+        Ok(())
+    }
+    fn evaluate(&mut self, expr: &Expr, ty: Option<Type>) -> Result<ConstValue, Diagnostic> {
+        self.refresh(expr.span)?;
+        let resolve = |name: &Name| {
+            self.values[constant_id(name, self.uses)?]
+                .ok_or_else(|| error(name.span, "constant dependency has no evaluated value"))
+        };
+        const_eval::evaluate_in(
+            expr,
+            ty,
+            &mut self.budget,
+            &resolve,
+            &mut const_eval::Context {
+                types: Types {
+                    structs: &self.out.structs,
+                    arrays: &self.out.arrays,
+                },
+                caps: self.caps.as_ref().expect("validated types"),
+                arena: &mut self.out.arena,
+            },
+        )
+    }
+    fn integer(&mut self, expr: &Expr) -> Result<usize, Diagnostic> {
+        if let Some(value) = self.out.integers.get(&expr.span) {
+            return Ok(*value);
+        }
+        let value = self.evaluate(expr, None)?;
+        let value = const_eval::integer_result(value, expr.span)?;
+        self.out.integers.insert(expr.span, value);
+        Ok(value)
+    }
+    fn annotation(&mut self, annotation: &TypeAnnotation) -> Result<Type, Diagnostic> {
+        if let Some(ty) = self.out.annotations.get(&annotation.span) {
+            return Ok(*ty);
+        }
+        let ty = match &annotation.kind {
+            TypeAnnotationKind::Named(n) => semantic::type_name(n, self.types())?,
+            TypeAnnotationKind::Reference { base, mutable } => {
+                self.annotation(base)?.reference(*mutable).ok_or_else(|| {
+                    error(annotation.span, "references to references are unsupported")
+                })?
+            }
+            TypeAnnotationKind::Array { element, length } => {
+                let element = self.annotation(element)?;
+                let length = self.integer(length)?;
+                if length >= aggregate::MAX_SUBOBJECTS {
+                    return Err(error(
+                        annotation.span,
+                        "array length resource limit exceeded (4095)",
+                    ));
+                }
+                constant_values::charge(
+                    &mut self.formation_work,
+                    self.out.arrays.len() + 1,
+                    const_eval::MAX_WORK,
+                    annotation.span,
+                    "aggregate type formation work",
+                )?;
+                let array = ArrayType { element, length };
+                if let Some(id) = self.out.arrays.iter().position(|a| *a == array) {
+                    Type::Array(id)
+                } else {
+                    if self.out.arrays.len() + self.out.structs.len() >= aggregate::MAX_SUBOBJECTS {
+                        return Err(error(
+                            annotation.span,
+                            "aggregate type table resource limit exceeded (4096)",
+                        ));
+                    }
+                    self.out.arrays.push(array);
+                    self.caps = None;
+                    Type::Array(self.out.arrays.len() - 1)
+                }
+            }
+        };
+        self.out.annotations.insert(annotation.span, ty);
+        Ok(ty)
+    }
+}
+struct Discovery<'a> {
+    uses: &'a HashMap<Span, Resolution>,
+    nominal: &'a HashMap<String, usize>,
+    constant_count: usize,
+    references: usize,
+    prerequisites: usize,
+    budget: &'a mut Budget,
+}
+impl Discovery<'_> {
+    fn edge(&mut self, edges: &mut Vec<usize>, id: usize, span: Span) -> Result<(), Diagnostic> {
+        self.budget.charge(span)?;
+        if id < self.constant_count {
+            constant_values::charge(
+                &mut self.references,
+                1,
+                MAX_EDGES,
+                span,
+                "constant dependency edge",
+            )?;
+        }
+        constant_values::charge(
+            &mut self.prerequisites,
+            1,
+            MAX_PREREQUISITES,
+            span,
+            "mixed dependency edge",
+        )?;
+        edges.push(id);
+        Ok(())
+    }
+    fn expression(&mut self, e: &Expr, edges: &mut Vec<usize>) -> Result<(), Diagnostic> {
+        for name in const_eval::validate(e, self.budget)? {
+            self.edge(edges, constant_id(name, self.uses)?, name.span)?;
+        }
+        let mut pending = vec![e];
+        while let Some(e) = pending.pop() {
+            if let ExprKind::Construct { name, .. } = &e.kind {
+                let id = self
+                    .nominal
+                    .get(&name.text)
+                    .ok_or_else(|| error(name.span, "construction requires a struct type"))?;
+                self.edge(edges, self.constant_count + id, name.span)?;
+            }
+            pending.extend(e.children().into_iter().rev());
+        }
+        Ok(())
+    }
+    fn annotation(
+        &mut self,
+        ty: &TypeAnnotation,
+        edges: &mut Vec<usize>,
+    ) -> Result<(), Diagnostic> {
+        match &ty.kind {
+            TypeAnnotationKind::Named(n) => {
+                if let Some(id) = self.nominal.get(&n.text) {
+                    self.edge(edges, self.constant_count + id, n.span)?;
+                }
+            }
+            TypeAnnotationKind::Reference { base, .. } => self.annotation(base, edges)?,
+            TypeAnnotationKind::Array { element, length } => {
+                self.annotation(element, edges)?;
+                self.expression(length, edges)?;
+            }
+        }
+        Ok(())
+    }
+}
 pub(crate) fn evaluate(
     p: &Program,
     uses: &HashMap<Span, Resolution>,
-    budget: &mut Budget,
-) -> Result<Vec<NamedConstant>, Diagnostic> {
-    let declarations = &p.constants;
-    if declarations.len() > MAX_DECLARATIONS {
+) -> Result<Prepared, Diagnostic> {
+    if p.constants.len() > MAX_DECLARATIONS {
         return Err(error(
             Span::new(0, 0),
             "constant declaration resource limit exceeded (4096)",
         ));
     }
-    let mut types = Vec::new();
-    let mut edges = Vec::new();
-    let mut count = 0usize;
-    for c in declarations {
-        budget.charge(c.span)?;
-        let ty = match &c.ty.kind {
-            TypeAnnotationKind::Named(n) => match n.text.as_str() {
-                "i32" => Type::I32,
-                "i64" => Type::I64,
-                "u32" => Type::U32,
-                "u64" => Type::U64,
-                "bool" => Type::Bool,
-                _ => {
-                    return Err(error(
-                        c.ty.span,
-                        "named constants currently require i32, i64, u32, u64 or bool",
-                    ));
-                }
-            },
-            _ => {
-                return Err(error(
-                    c.ty.span,
-                    "named constants currently require a supported primitive type",
-                ));
-            }
-        };
-        types.push(ty);
+    if p.structs.len() > aggregate::MAX_SUBOBJECTS {
+        return Err(error(
+            Span::new(0, 0),
+            "aggregate type table resource limit exceeded (4096)",
+        ));
     }
-    for c in declarations {
-        let names = const_eval::validate(&c.value, budget)?;
-        let mut dependencies = Vec::new();
-        for name in names {
-            budget.charge(name.span)?;
-            count = count
-                .checked_add(1)
-                .filter(|n| *n <= MAX_EDGES)
-                .ok_or_else(|| {
-                    error(
-                        name.span,
-                        "constant dependency edge resource limit exceeded (16384)",
-                    )
-                })?;
-            dependencies.push(constant_id(name, uses)?);
+    let mut nominal = HashMap::new();
+    let mut structs = Vec::new();
+    for declaration in &p.structs {
+        if matches!(
+            declaration.name.text.as_str(),
+            "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+        ) || nominal
+            .insert(declaration.name.text.clone(), structs.len())
+            .is_some()
+        {
+            return Err(error(
+                declaration.name.span,
+                "duplicate or reserved struct name",
+            ));
         }
-        edges.push(dependencies);
+        if declaration.fields.is_empty() {
+            return Err(error(
+                declaration.name.span,
+                "empty structs are unsupported",
+            ));
+        }
+        structs.push(StructType {
+            copy: declaration.copy,
+            destructor: None,
+            name: declaration.name.text.clone(),
+            fields: Vec::new(),
+        });
     }
-    // Iterative three-colour DFS validates all edges, including skipped branches,
-    // before executing any initializer. Each node is completed exactly once.
-    let mut state = vec![0u8; declarations.len()];
+    for (id, f) in p.functions.iter().enumerate() {
+        if let Some(target) = &f.destructor {
+            let s = nominal.get(&target.text).ok_or_else(|| {
+                error(
+                    target.span,
+                    if matches!(
+                        target.text.as_str(),
+                        "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+                    ) {
+                        "destructor requires a nominal struct type".into()
+                    } else {
+                        format!("unknown or unsupported type '{}'", target.text)
+                    },
+                )
+            })?;
+            if structs[*s].destructor.replace(id).is_some() {
+                return Err(error(target.span, "duplicate destructor declaration"));
+            }
+        }
+    }
+    let count = p.constants.len();
+    let mut budget = Budget::default();
+    let mut edges = vec![Vec::new(); count + structs.len()];
+    let mut type_edges = vec![0usize; edges.len()];
+    let spans: Vec<_> = p
+        .constants
+        .iter()
+        .map(|c| c.name.span)
+        .chain(p.structs.iter().map(|s| s.name.span))
+        .collect();
+    let names: Vec<_> = p
+        .constants
+        .iter()
+        .map(|c| c.name.text.as_str())
+        .chain(p.structs.iter().map(|s| s.name.text.as_str()))
+        .collect();
+    let mut discovery = Discovery {
+        uses,
+        nominal: &nominal,
+        constant_count: count,
+        references: 0,
+        prerequisites: 0,
+        budget: &mut budget,
+    };
+    for (id, c) in p.constants.iter().enumerate() {
+        discovery.budget.charge(c.span)?;
+        discovery.annotation(&c.ty, &mut edges[id])?;
+        type_edges[id] = edges[id].len();
+        discovery.expression(&c.value, &mut edges[id])?;
+    }
+    for (id, s) in p.structs.iter().enumerate() {
+        discovery.budget.charge(s.name.span)?;
+        for field in &s.fields {
+            discovery.annotation(&field.ty, &mut edges[count + id])?;
+        }
+    }
+    // Nominal IDs do not require complete shapes. Only actual shape/value
+    // prerequisites become edges, including zero-length and skipped operands.
+    let mut state = vec![0u8; edges.len()];
     let mut order = Vec::new();
-    for root in 0..declarations.len() {
-        budget.charge(declarations[root].span)?;
+    for root in 0..edges.len() {
+        budget.charge(spans[root])?;
         if state[root] != 0 {
             continue;
         }
-        let mut stack = vec![(root, 0usize)];
         state[root] = 1;
+        let mut stack = vec![(root, 0usize)];
         while let Some((id, next)) = stack.last_mut() {
-            budget.charge(declarations[*id].span)?;
+            budget.charge(spans[*id])?;
             if let Some(&dependency) = edges[*id].get(*next) {
                 *next += 1;
                 match state[dependency] {
@@ -123,20 +355,28 @@ pub(crate) fn evaluate(
                     1 => {
                         let start = stack
                             .iter()
-                            .position(|(id, _)| *id == dependency)
+                            .position(|(n, _)| *n == dependency)
                             .expect("active dependency");
-                        let mut names: Vec<_> = stack[start..]
+                        let cycle = &stack[start..];
+                        let label = if cycle.iter().all(|(n, _)| *n >= count) {
+                            "recursive by-value type dependency"
+                        } else if cycle
                             .iter()
-                            .take(16)
-                            .map(|(id, _)| declarations[*id].name.text.as_str())
-                            .collect();
-                        if stack.len() - start > 16 {
-                            names.push("...");
+                            .any(|(n, next)| *n >= count || next.saturating_sub(1) < type_edges[*n])
+                        {
+                            "mixed type/value dependency cycle"
+                        } else {
+                            "constant dependency cycle"
+                        };
+                        let mut path: Vec<_> =
+                            cycle.iter().take(16).map(|(n, _)| names[*n]).collect();
+                        if cycle.len() > 16 {
+                            path.push("...");
                         }
-                        names.push(&declarations[dependency].name.text);
+                        path.push(names[dependency]);
                         return Err(error(
-                            declarations[dependency].name.span,
-                            format!("constant dependency cycle: {}", names.join(" -> ")),
+                            spans[dependency],
+                            format!("{label}: {}", path.join(" -> ")),
                         ));
                     }
                     _ => {}
@@ -149,27 +389,86 @@ pub(crate) fn evaluate(
             }
         }
     }
-    let mut values = vec![None; declarations.len()];
+    let mut formation = Formation {
+        uses,
+        values: vec![None; count],
+        budget,
+        caps: None,
+        formation_work: 0,
+        declared_work: 0,
+        out: Prepared {
+            named: Vec::new(),
+            arena: ValueArena::default(),
+            structs,
+            arrays: Vec::new(),
+            integers: HashMap::new(),
+            annotations: HashMap::new(),
+        },
+    };
     for id in order {
-        let resolve = |name: &Name| {
-            let id = constant_id(name, uses)?;
-            values[id].ok_or_else(|| error(name.span, "constant dependency has no evaluated value"))
-        };
-        values[id] = Some(const_eval::evaluate_with(
-            &declarations[id].value,
-            Some(types[id]),
-            budget,
-            &resolve,
-        )?);
+        if id < count {
+            let c = &p.constants[id];
+            let ty = formation.annotation(&c.ty)?;
+            formation.refresh(c.span)?;
+            if let Some(reason) = formation
+                .caps
+                .as_ref()
+                .unwrap()
+                .materialization_error(ty, formation.types())
+            {
+                return Err(error(c.ty.span, reason));
+            }
+            let value = formation.evaluate(&c.value, Some(ty))?;
+            constant_values::charge(
+                &mut formation.declared_work,
+                formation.out.arena.expanded(value),
+                constant_values::MAX_VALUE_UNITS,
+                c.span,
+                "expanded declared constant values",
+            )?;
+            formation.values[id] = Some(value);
+        } else {
+            let index = id - count;
+            let mut fields = Vec::new();
+            for field in &p.structs[index].fields {
+                if fields.iter().any(|(name, _)| name == &field.name.text) {
+                    return Err(error(field.name.span, "duplicate field"));
+                }
+                let ty = formation.annotation(&field.ty)?;
+                if ty.referent().is_some() {
+                    return Err(error(field.ty.span, "reference fields are unsupported"));
+                }
+                fields.push((field.name.text.clone(), ty));
+            }
+            formation.out.structs[index].fields = fields;
+            formation.caps = None;
+        }
     }
-    Ok(declarations
+    for a in &p.assertions {
+        if formation.evaluate(a, Some(Type::Bool))? != ConstValue::Bool(true) {
+            return Err(error(a.span, "compile-time assertion failed"));
+        }
+    }
+    for e in &p.required_constants {
+        formation.integer(e)?;
+    }
+    for a in &p.type_annotations {
+        formation.annotation(a)?;
+    }
+    formation.refresh(Span::new(0, 0))?;
+    formation.out.named = p
+        .constants
         .iter()
         .enumerate()
-        .map(|(id, c)| NamedConstant {
-            name: c.name.text.clone(),
-            ty: types[id],
-            value: values[id].expect("evaluated declaration"),
-            declaration: c.span,
+        .map(|(id, c)| {
+            let value = formation.values[id].expect("evaluated declaration");
+            NamedConstant {
+                name: c.name.text.clone(),
+                ty: value.ty(),
+                value,
+                declaration: c.span,
+            }
         })
-        .collect())
+        .collect();
+    Ok(formation.out)
 }

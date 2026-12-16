@@ -892,3 +892,24 @@ fn bitwise_tokens_precedence_and_left_association_are_explicit() {
         }
     ));
 }
+
+#[test]
+fn unit_and_repetition_syntax_preserve_grouping_and_array_lists() {
+    let p=parser::parse("const U:unit=();const A:[unit;2]=[U;2];const B:[unit;2]=[(),()];fn f()->unit{return (());}").unwrap();
+    assert!(matches!(p.constants[0].value.kind, ExprKind::Unit));
+    assert!(matches!(p.constants[1].value.kind, ExprKind::Repeat { .. }));
+    assert!(matches!(p.constants[2].value.kind, ExprKind::Array(_)));
+    let StatementKind::Return(Some(e)) = &p.functions[0].body[0].kind else {
+        panic!()
+    };
+    assert!(matches!(e.kind, ExprKind::Group(_)));
+    for source in [
+        "const U:unit=(,);",
+        "const U:unit=((),());",
+        "const A:[i32;2]=[1;];",
+        "const A:[i32;2]=[1;2,];",
+        "const A:[i32;2]=[1,2;2];",
+    ] {
+        assert!(parser::parse(source).is_err(), "{source}");
+    }
+}
