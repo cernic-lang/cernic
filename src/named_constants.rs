@@ -11,6 +11,7 @@ use crate::{
 use std::collections::HashMap;
 pub(crate) const MAX_DECLARATIONS: usize = 4096;
 pub(crate) const MAX_EDGES: usize = 16384;
+pub(crate) const MAX_DEFAULTS: usize = 4096;
 const MAX_PREREQUISITES: usize = 32768;
 #[derive(Debug, Clone)]
 pub struct NamedConstant {
@@ -45,6 +46,7 @@ pub(crate) fn constant_id(n: &Name, uses: &HashMap<Span, Resolution>) -> Result<
 
 pub(crate) struct Prepared {
     pub named: Vec<NamedConstant>,
+    pub defaults: HashMap<(usize, usize), ConstValue>,
     pub arena: ValueArena,
     pub structs: Vec<StructType>,
     pub arrays: Vec<ArrayType>,
@@ -106,6 +108,7 @@ impl Formation<'_> {
                 },
                 caps: self.caps.as_ref().expect("validated types"),
                 arena: &mut self.out.arena,
+                defaults: &self.out.defaults,
             },
         )
     }
@@ -169,6 +172,8 @@ struct Discovery<'a> {
     uses: &'a HashMap<Span, Resolution>,
     nominal: &'a HashMap<String, usize>,
     constant_count: usize,
+    declarations: &'a [Struct],
+    default_ids: &'a HashMap<(usize, usize), usize>,
     references: usize,
     prerequisites: usize,
     budget: &'a mut Budget,
@@ -201,12 +206,22 @@ impl Discovery<'_> {
         }
         let mut pending = vec![e];
         while let Some(e) = pending.pop() {
-            if let ExprKind::Construct { name, .. } = &e.kind {
+            if let ExprKind::Construct { name, fields } = &e.kind {
                 let id = self
                     .nominal
                     .get(&name.text)
                     .ok_or_else(|| error(name.span, "construction requires a struct type"))?;
                 self.edge(edges, self.constant_count + id, name.span)?;
+                let written: std::collections::HashSet<_> =
+                    fields.iter().map(|(n, _)| n.text.as_str()).collect();
+                for (field, declaration) in self.declarations[*id].fields.iter().enumerate() {
+                    self.budget.charge(e.span)?;
+                    if !written.contains(declaration.name.text.as_str())
+                        && let Some(default) = self.default_ids.get(&(*id, field))
+                    {
+                        self.edge(edges, *default, e.span)?;
+                    }
+                }
             }
             pending.extend(e.children().into_iter().rev());
         }
@@ -298,24 +313,60 @@ pub(crate) fn evaluate(
     }
     let count = p.constants.len();
     let mut budget = Budget::default();
-    let mut edges = vec![Vec::new(); count + structs.len()];
+    // Defaults are separate tasks: completing a nominal shape never requires
+    // evaluating all its defaults. Only omitted constructor fields add such edges.
+    let default_base = count + structs.len();
+    let mut defaults = Vec::new();
+    let mut default_ids = HashMap::new();
+    for (nominal, declaration) in p.structs.iter().enumerate() {
+        for (field, declaration) in declaration.fields.iter().enumerate() {
+            budget.charge(declaration.name.span)?;
+            if declaration.default.is_some() {
+                if defaults.len() == MAX_DEFAULTS {
+                    return Err(error(
+                        declaration.name.span,
+                        "field default declaration resource limit exceeded (4096)",
+                    ));
+                }
+                default_ids.insert((nominal, field), default_base + defaults.len());
+                defaults.push((nominal, field));
+            }
+        }
+    }
+    let mut edges = vec![Vec::new(); default_base + defaults.len()];
     let mut type_edges = vec![0usize; edges.len()];
     let spans: Vec<_> = p
         .constants
         .iter()
         .map(|c| c.name.span)
         .chain(p.structs.iter().map(|s| s.name.span))
+        .chain(
+            defaults
+                .iter()
+                .map(|&(s, f)| p.structs[s].fields[f].name.span),
+        )
         .collect();
-    let names: Vec<_> = p
-        .constants
-        .iter()
-        .map(|c| c.name.text.as_str())
-        .chain(p.structs.iter().map(|s| s.name.text.as_str()))
-        .collect();
+    // Format only the bounded diagnostic path, rather than duplicating a possibly
+    // long nominal name for every default in an otherwise valid compilation.
+    let node_name = |id: usize| {
+        if id < count {
+            p.constants[id].name.text.clone()
+        } else if id < default_base {
+            p.structs[id - count].name.text.clone()
+        } else {
+            let (s, f) = defaults[id - default_base];
+            format!(
+                "{}.{}",
+                p.structs[s].name.text, p.structs[s].fields[f].name.text
+            )
+        }
+    };
     let mut discovery = Discovery {
         uses,
         nominal: &nominal,
         constant_count: count,
+        declarations: &p.structs,
+        default_ids: &default_ids,
         references: 0,
         prerequisites: 0,
         budget: &mut budget,
@@ -331,6 +382,13 @@ pub(crate) fn evaluate(
         for field in &s.fields {
             discovery.annotation(&field.ty, &mut edges[count + id])?;
         }
+    }
+    for (id, &(s, f)) in defaults.iter().enumerate() {
+        let field = &p.structs[s].fields[f];
+        let edges = &mut edges[default_base + id];
+        discovery.annotation(&field.ty, edges)?;
+        type_edges[default_base + id] = edges.len();
+        discovery.expression(field.default.as_ref().unwrap(), edges)?;
     }
     // Nominal IDs do not require complete shapes. Only actual shape/value
     // prerequisites become edges, including zero-length and skipped operands.
@@ -358,7 +416,9 @@ pub(crate) fn evaluate(
                             .position(|(n, _)| *n == dependency)
                             .expect("active dependency");
                         let cycle = &stack[start..];
-                        let label = if cycle.iter().all(|(n, _)| *n >= count) {
+                        let label = if cycle.iter().any(|(n, _)| *n >= default_base) {
+                            "mixed type/value/default dependency cycle"
+                        } else if cycle.iter().all(|(n, _)| *n >= count) {
                             "recursive by-value type dependency"
                         } else if cycle
                             .iter()
@@ -369,11 +429,11 @@ pub(crate) fn evaluate(
                             "constant dependency cycle"
                         };
                         let mut path: Vec<_> =
-                            cycle.iter().take(16).map(|(n, _)| names[*n]).collect();
+                            cycle.iter().take(16).map(|(n, _)| node_name(*n)).collect();
                         if cycle.len() > 16 {
-                            path.push("...");
+                            path.push("...".into());
                         }
-                        path.push(names[dependency]);
+                        path.push(node_name(dependency));
                         return Err(error(
                             spans[dependency],
                             format!("{label}: {}", path.join(" -> ")),
@@ -398,6 +458,7 @@ pub(crate) fn evaluate(
         declared_work: 0,
         out: Prepared {
             named: Vec::new(),
+            defaults: HashMap::new(),
             arena: ValueArena::default(),
             structs,
             arrays: Vec::new(),
@@ -427,6 +488,32 @@ pub(crate) fn evaluate(
                 "expanded declared constant values",
             )?;
             formation.values[id] = Some(value);
+        } else if id >= default_base {
+            let (s, f) = defaults[id - default_base];
+            let field = &p.structs[s].fields[f];
+            let ty = formation.annotation(&field.ty)?;
+            formation.refresh(field.ty.span)?;
+            if let Some(reason) = formation
+                .caps
+                .as_ref()
+                .unwrap()
+                .materialization_error(ty, formation.types())
+            {
+                return Err(error(
+                    field.ty.span,
+                    format!("ineligible field default: {reason}"),
+                ));
+            }
+            let expression = field.default.as_ref().unwrap();
+            let value = formation.evaluate(expression, Some(ty))?;
+            constant_values::charge(
+                &mut formation.declared_work,
+                formation.out.arena.expanded(value),
+                constant_values::MAX_VALUE_UNITS,
+                expression.span,
+                "expanded declared constant values",
+            )?;
+            formation.out.defaults.insert((s, f), value);
         } else {
             let index = id - count;
             let mut fields = Vec::new();

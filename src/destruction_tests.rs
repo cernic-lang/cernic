@@ -643,3 +643,28 @@ fn budgeted_cleanup_keeps_nested_destruction_and_return_path_multiplicity() {
     assert!(out.status.success());
     assert_eq!(events, [4, 3, 100, 2, 1, 4, 3, 100, 2, 1]);
 }
+
+#[test]
+fn defaulted_owners_preserve_cleanup_order_multiplicity_and_explicit_call_order() {
+    for construction in ["R{}", "R{id:7,p:P{x:42}}"] {
+        let source = format!(
+            "struct P{{x:i32=42}}struct R{{id:i32=7,p:P=P{{}}}}drop R(self){{record(self.id);}}fn record(id:i32)->unit{{return;}}fn make()->R{{return {construction};}}fn f(early:bool)->unit{{var a:R=make();let b:R=R{{id:8}};a=R{{id:9}};if early{{return;}}let c:R=move a;drop b;let d:R={construction};return;}}fn main()->unit{{f(true);f(false);return;}}"
+        );
+        let (events, output) = native(&source);
+        assert!(output.status.success());
+        assert_eq!(events, [7, 8, 9, 7, 8, 7, 9]);
+    }
+    let (events, output) = native(
+        "struct P{x:i32=42}struct R{id:i32=7,p:P=P{}}drop R(self){record(self.id);}struct Pair{a:R,b:R,u:unit=()}fn record(id:i32)->unit{return;}fn make(id:i32)->R{record(id);return R{id:id};}fn main()->unit{let p:Pair=Pair{b:make(2),a:make(1)};return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 2, 1]);
+}
+#[test]
+fn zero_repetition_with_defaulted_destructor_arguments_has_no_execution_effects() {
+    let (events, output) = native(
+        "struct R{id:i32=7}drop R(self){record(self.id);}copy struct P{x:i32=42}fn record(id:i32)->unit{return;}fn take(r:R)->P{return P{};}fn main()->unit{let z:[P;0]=[take(R{});0];let p:[P;3]=[take(R{});3];return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [7]);
+}

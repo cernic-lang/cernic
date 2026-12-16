@@ -336,3 +336,107 @@ Required expression typing, established-type discovery and evaluation likewise p
 Calls, groups outside projection chains, unary/binary expressions, short circuit, aggregate constructors, repetitions and lexical control flow retain their existing recursive helpers. The parser, AST, node, aggregate and projection limits are unchanged. `tests/lowering_limits.rs` exercises the actual CLI for the reported call/repetition/scope combinations, a deterministic mixed-boundary matrix, field/index mixtures, owned/borrowed/constant bases, projected non-Copy materialization, shadowing, full-width payloads, required construction/projection and invalid counterparts. AST node/depth measurements distinguish valid matrix entries from excessive inputs. Native cases invoke the affected functions and observe repetition execution counts. A required-evaluator unit test checks grouping visit charges, child selection and widening. These tests provide combined-boundary regression evidence, not a universal host-stack safety proof.
 
 After the second corrective pass, fresh Windows x86-64 MSVC checks passed production formatting, strict Clippy and all 309 tests with Rust 1.99.1 debug/release and Rust 1.97.0 debug. The unchanged laboratory passed formatting, strict Clippy and all 170 tests per profile. The Windows smoke script passed all 24 examples, including aggregate constants returning 42. The exact 60-call/60-field source passes `check`, `ir`, `ast` and `tokens` with all three compiler configurations; the persistent native counterparts actually call the affected functions. All original F01 and F02 regressions remain passing. Linux native execution remains unavailable because WSL lacks Rust and a C linker; the Linux script passes `bash -n`. Focused independent approval and hosted v0.15 CI remain pending.
+
+
+## Explicit aggregate defaults (v0.16)
+
+`ast::FieldDeclaration` separates optional required initializers from function
+parameters. Required parsing retains shared node/depth budgets. The parser recognizes
+empty constructions without consuming empty conditional/loop bodies; delimited
+expressions restore ordinary construction parsing. The shared lexical resolver visits
+defaults in module scope before visiting function scopes. Field names introduce no
+value bindings.
+
+`named_constants` assigns each default the pair `(nominal ID, field index)` and a
+bounded prerequisite node. Nominal IDs and destructor associations still precede
+complete type formation. Shape nodes depend only on field annotations. Default nodes
+depend on their own field annotation and conservative expression prerequisites;
+constructor discovery adds edges for omitted defaults only. Constants, shapes and
+defaults share one deterministic iterative DFS. Each node executes once in postorder,
+so the D08 explicit override case forms the shape, evaluates the constant, and then
+evaluates the default. The omitted counterpart has a real cycle. All default nodes
+are visited even if no runtime construction uses them.
+
+Each default receives the declared field type as evaluation context and checks that
+type's materialization capability, independently of the enclosing struct and Copy.
+`Prepared.defaults` and `CheckedProgram.defaults` retain typed immutable values keyed
+by exact field identity. They share the existing value arena and declared-result
+budget with constants. Capability refresh still occurs only when the type table
+changes; defaults introduce no incremental capability engine or source expansion.
+
+Both ordinary semantic checking and required typing record a `ConstructionPlan`:
+exact nominal identity plus ordered `(field index, initializer)` entries. Explicit
+entries index the checked source initializers in written order. Omitted entries
+contain cached typed values in declaration order. Plans are complete and have one
+entry per field. Required execution evaluates explicit entries and uses cached
+omissions; ordinary lowering evaluates/saves explicit values, materializes/saves
+omitted values, and then sorts field positions for the existing complete `Construct`
+instruction. Lowering does not resolve names, choose omissions or evaluate defaults.
+There is no default-specific IR operation or declaration storage.
+
+Existing `Const`, `Construct` and `Array` operations create independent runtime
+owners. Independent IR validation still requires exact complete initialization,
+available compatible operands, permitted Copy and linear non-Copy consumption.
+Cleanup, loans, destination protection, native aggregate conventions and pointer
+returns are unchanged. A default on an eligible field of a custom-destructor owner
+does not remove or add that owner's destruction obligations.
+
+[Default accounting](../spec/constants.md#default-resource-accounting) specifies the
+new 4096-default cap and shared charges. Counters are charged before graph insertion,
+plan completion or value/IR expansion as applicable. Existing aggregate bounds limit
+individual child vectors. Cache sharing does not exempt containing constructions,
+declared aliases or runtime uses from expanded accounting. The current diagnostic
+name `expanded declared constant values` intentionally covers both constant and
+default results. Raw lowering and exact cleanup reservation still share the same
+instruction budget; terminators remain excluded as previously documented.
+
+Remaining compromises are bounded whole-graph capability refreshes, separate ordinary
+and required typing paths, temporary preservation before canonical field assembly,
+and the existing zero-repetition validation arm. Dependency traversal is iterative;
+parser, typing, aggregate materialization and some expression lowering still use
+bounded recursive paths and split helper frames. Tests exercise actual executable
+stacks with defaults and retained v0.15 combined-boundary cases. This is regression
+evidence, not a general stack-safety or resource-consumption proof.
+
+### v0.16 regression evidence
+
+The baseline is clean `main` at `b9951a63c2c5f6440cf7144a05d94ed38e2c9241`, matching
+`v0.15.0`; all four jobs succeeded in [hosted run 29](https://github.com/cernic-lang/cernic/actions/runs/49693195672).
+Earlier v0.15 sections above record evidence at their respective implementation stages.
+The final v0.15 baseline has 309 production tests, 170 laboratory tests per profile
+and 24 native examples.
+
+`tests/aggregate_defaults.rs` tests D08 acceptance/cycles, forward mixed prerequisites,
+skipped-expression edges, declaration-context shadowing, exact cached identities,
+mandatory unused evaluation, complete plans and explicit override suppression.
+Resource fixtures accept 4096 defaults and reject 4097; 255 combined 1025-subobject
+results fit while 256 reject; 63 large runtime defaults fit while 64 reject, and 64
+explicit Copy overrides fit. Seven batches of 128 constructions with 32 omitted
+fields fit the edge budget; eight reject. A 1001-default chain resolves iteratively.
+A heavy default used by 1000 required constructions fits because its source is not
+reevaluated. Stored-value, expanded-construction, shared parsing/work, generated-IR
+and cleanup exhaustion fixtures require normal diagnostics and CLI status 1.
+
+Combined CLI fixtures include 61 aggregate levels and 61 projections, 60 ordinary
+calls, 63 grouped default expressions, 127-term arithmetic and 20 nested calls with
+aggregate/repetition construction. Excessive counterparts reject through existing
+limits. Tests invoke `check` and `ir`, and native counterparts execute the affected
+paths. Default and explicit constructions produce identical destructor traces;
+written calls trace `2,1` before reverse-field cleanup `2,1`. Zero repetition with a
+destructor-bearing argument executes no initializer, while positive repetition drops
+its argument exactly once. Full-width native comparisons precede small exit codes.
+The new example uses the approved program without semantic adaptation and returns 42.
+
+Independent v0.16 approval and hosted CI remain separate pending gates.
+
+
+Final local Windows verification for v0.16 passed production formatting and strict
+Clippy, and **341 production tests** in Rust 1.99.1 debug/release and Rust 1.97.0 debug
+(309 baseline plus 30 default integration tests and two native destructor trace tests).
+The unchanged laboratory passed formatting, strict Clippy and 170 tests per profile.
+The Windows smoke script built and executed all 25 examples; aggregate defaults
+returned 42, factorial 120, gcd 21, and every other example 42. The CLI reports
+`cernic 0.16.0`; the defaults example passes all four inspection/check commands in
+persistent tests. Linux script syntax is checked separately; local WSL lacks Rust
+and the C linker, so Linux native execution is unavailable. These local results do
+not establish hosted v0.16 CI or independent release approval.

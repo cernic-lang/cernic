@@ -150,6 +150,7 @@ fn bug(message: &str) -> LoweringError {
     LoweringError::Invalid(ValidationError(format!("lowering: {message}")))
 }
 struct Records {
+    constructions: HashMap<Span, crate::semantic::ConstructionPlan>,
     materializations: HashMap<Span, crate::const_eval::ConstValue>,
     repetitions: HashMap<Span, usize>,
     types: HashMap<Span, Type>,
@@ -162,6 +163,7 @@ impl Records {
     fn new(info: &FunctionSemantics) -> Self {
         Self {
             materializations: info.materializations.iter().copied().collect(),
+            constructions: info.constructions.clone(),
             repetitions: info.repetitions.clone(),
             types: info.expressions.iter().map(|e| (e.span, e.ty)).collect(),
             uses: info
@@ -790,14 +792,26 @@ impl Builder<'_> {
                     return Err(bug("constructor type"));
                 };
                 let mut saved = Vec::new();
-                for (field, expr) in fields {
-                    let Some(Resolution::Field(_, index)) = self.records.uses.get(&field.span)
-                    else {
-                        return Err(bug("field resolution"));
+                let plan = self
+                    .records
+                    .constructions
+                    .get(&expr.span)
+                    .ok_or_else(|| bug("construction plan"))?
+                    .clone();
+                if plan.nominal != nominal {
+                    return Err(bug("construction plan type"));
+                }
+                for (index, initializer) in plan.fields {
+                    let (value, span) = match initializer {
+                        crate::semantic::FieldInitializer::Explicit(written) => {
+                            let e = &fields[written].1;
+                            (self.expression(e)?, e.span)
+                        }
+                        crate::semantic::FieldInitializer::Default(value) => {
+                            (self.materialize(value, expr.span)?, expr.span)
+                        }
                     };
-                    let index = **index;
-                    let value = self.expression(expr)?;
-                    saved.push((index, self.save(value, expr.span)?, expr.span));
+                    saved.push((index, self.save(value, span)?, span));
                 }
                 saved.sort_by_key(|(index, _, _)| *index);
                 let fields = saved

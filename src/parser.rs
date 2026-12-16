@@ -19,6 +19,7 @@ pub fn parse(text: &str) -> Result<Program, Diagnostic> {
         required_constants: Vec::new(),
         constant_depth: 0,
         required_nodes: 0,
+        condition: false,
     }
     .program()
 }
@@ -35,6 +36,7 @@ struct Parser<'a> {
     required_constants: Vec<std::sync::Arc<Expr>>,
     constant_depth: usize,
     required_nodes: usize,
+    condition: bool,
 }
 impl Parser<'_> {
     // These recursive paths can be nested inside one another. Independent limits
@@ -88,12 +90,12 @@ impl Parser<'_> {
     }
     fn required_expression(&mut self) -> Result<std::sync::Arc<Expr>, Diagnostic> {
         if self.constant_depth != 0 {
-            return self.expression(0).map(std::sync::Arc::new);
+            return self.delimited_expression().map(std::sync::Arc::new);
         }
         let saved = self.nodes;
         self.nodes = 0;
         self.constant_depth = 1;
-        let result = self.expression(0)?;
+        let result = self.delimited_expression()?;
         self.required_nodes = self
             .required_nodes
             .checked_add(self.nodes)
@@ -242,7 +244,14 @@ impl Parser<'_> {
                     let name = self.name()?;
                     self.expect(Kind::Colon)?;
                     let ty = self.type_annotation()?;
-                    fields.push(Parameter { name, ty });
+                    let default = if self.eat(Kind::Eq) {
+                        let value = self.required_expression()?;
+                        self.required_constants.pop();
+                        Some(value)
+                    } else {
+                        None
+                    };
+                    fields.push(FieldDeclaration { name, ty, default });
                     if !self.eat(Kind::Comma) {
                         break;
                     }
@@ -384,7 +393,7 @@ impl Parser<'_> {
         if self.at(Kind::While) || self.at(Kind::Loop) {
             let conditional = self.take().kind == Kind::While;
             let condition = if conditional {
-                Some(self.expression(0)?)
+                Some(self.condition_expression()?)
             } else {
                 None
             };
@@ -399,7 +408,7 @@ impl Parser<'_> {
             });
         }
         if self.eat(Kind::If) {
-            let condition = self.expression(0)?;
+            let condition = self.condition_expression()?;
             let then_block = self.block()?;
             let otherwise = if self.eat(Kind::Else) {
                 if !self.at(Kind::If) && !self.at(Kind::LBrace) {
@@ -483,6 +492,32 @@ impl Parser<'_> {
             span: start.through(end),
         })
     }
+    fn condition_expression(&mut self) -> Result<Expr, Diagnostic> {
+        self.condition = true;
+        let result = self.expression(0);
+        self.condition = false;
+        result
+    }
+    fn delimited_expression(&mut self) -> Result<Expr, Diagnostic> {
+        let saved = self.condition;
+        self.condition = false;
+        let result = self.expression(0);
+        self.condition = saved;
+        result
+    }
+    // Preserve `if flag {}` / `while flag {}`, including a following `*p = ...`.
+    // Delimited operands cannot contain the statement's block; projections also
+    // disambiguate the brace pair without consulting value/type namespaces.
+    fn empty_constructor(&self) -> bool {
+        self.tokens
+            .get(self.pos + 1)
+            .is_some_and(|t| t.kind == Kind::RBrace)
+            && (!self.condition
+                || self
+                    .tokens
+                    .get(self.pos + 2)
+                    .is_some_and(|t| matches!(t.kind, Kind::Dot | Kind::LBracket)))
+    }
     fn expression(&mut self, min: u8) -> Result<Expr, Diagnostic> {
         if self.depth == 0 {
             self.nodes = 0;
@@ -531,17 +566,18 @@ impl Parser<'_> {
                     span: token.span,
                 };
                 if self.at(Kind::LBrace)
-                    && self
-                        .tokens
-                        .get(self.pos + 2)
-                        .is_some_and(|t| t.kind == Kind::Colon)
+                    && (self.empty_constructor()
+                        || self
+                            .tokens
+                            .get(self.pos + 2)
+                            .is_some_and(|t| t.kind == Kind::Colon))
                 {
                     self.take();
                     let mut fields = Vec::new();
                     while !self.at(Kind::RBrace) {
                         let field = self.name()?;
                         self.expect(Kind::Colon)?;
-                        let value = self.expression(0)?;
+                        let value = self.delimited_expression()?;
                         fields.push((field, value));
                         if !self.eat(Kind::Comma) {
                             break;
@@ -556,7 +592,7 @@ impl Parser<'_> {
                     let mut arguments = Vec::new();
                     if !self.at(Kind::RParen) {
                         loop {
-                            arguments.push(self.expression(0)?);
+                            arguments.push(self.delimited_expression()?);
                             if !self.eat(Kind::Comma) {
                                 break;
                             }
@@ -578,7 +614,7 @@ impl Parser<'_> {
                 let mut elements = Vec::new();
                 let mut repeat = None;
                 while !self.at(Kind::RBracket) {
-                    elements.push(self.expression(0)?);
+                    elements.push(self.delimited_expression()?);
                     if elements.len() == 1 && self.eat(Kind::Semi) {
                         let count = self.required_expression()?;
                         repeat = Some(ExprKind::Repeat {
@@ -605,7 +641,7 @@ impl Parser<'_> {
                         span: token.span.through(end),
                     }
                 } else {
-                    let expr = self.expression(0)?;
+                    let expr = self.delimited_expression()?;
                     let end = self.expect(Kind::RParen)?.span;
                     Expr {
                         kind: ExprKind::Group(Box::new(expr)),

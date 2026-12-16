@@ -1,0 +1,31 @@
+const DEFAULT_WIDTH: i32 = 6;
+const DEFAULT_HEIGHT: i32 = 7;
+
+struct Dimensions {
+    width: i32 = DEFAULT_WIDTH,
+    height: i32 = DEFAULT_HEIGHT,
+}
+
+struct PacketConfig {
+    dimensions: Dimensions = Dimensions {},
+    header: [u32; 4] = [0; 4],
+    enabled: bool = true,
+}
+
+const STANDARD: PacketConfig = PacketConfig {};
+const CAPACITY: i32 = STANDARD.dimensions.width * STANDARD.dimensions.height;
+const_assert(CAPACITY == 42);
+
+fn main() -> i32 {
+    var first: PacketConfig = PacketConfig {};
+    let second: PacketConfig = PacketConfig { enabled: false };
+    first.dimensions.width = 10;
+    if first.dimensions.width == 10 &&
+       second.dimensions.width == 6 &&
+       second.dimensions.height == 7 &&
+       !second.enabled &&
+       STANDARD.dimensions.width == 6 {
+        return CAPACITY;
+    }
+    return 0;
+}

@@ -64,7 +64,7 @@ Immutable typed aggregate nodes retain canonical types and child values. Compile
 
 Each ordinary named constant or constant-rooted projection materializes a fresh value, using existing primitive and aggregate construction IR. Only the selected projected value is constructed. This creates no global owner, declaration initialization, runtime lookup, static promotion or declaration cleanup. Materialized locals enter ordinary ownership, borrowing, replacement and cleanup. Eligible non-Copy values can be materialized repeatedly without making their runtime owners Copy.
 
-Repetition is separately Copy-based: evaluate once for positive counts and never for zero; still type-check at zero and retain all required eligibility/dependency obligations. Calls may appear in ordinary repetition initializers, but required constant calls remain ineligible. Shared borrowing directly from constants, general temporary projections/borrowing, static storage, defaults, aggregate equality, partial ownership and dynamic indexing remain deferred.
+Repetition is separately Copy-based: evaluate once for positive counts and never for zero; still type-check at zero and retain all required eligibility/dependency obligations. Calls may appear in ordinary repetition initializers, but required constant calls remain ineligible. Shared borrowing directly from constants, general temporary projections/borrowing, static storage, runtime/field-dependent defaults, aggregate equality, partial ownership and dynamic indexing remain deferred.
 
 ### Aggregate resource accounting
 
@@ -88,3 +88,95 @@ The mixed-edge cap allows both value and nominal prerequisites while bounding th
 The instruction counter measures generated emission work, shared across all functions and raw lowering/cleanup phases. Each raw instruction is charged before appending. Cleanup reserves each additional `Cleanup` or `CleanupIf` instruction, using converged binding facts and the same selection predicate as elaboration, before allocating the function's expanded instruction lists. Source `check` performs the same reservation. Exhaustion stops compilation with a source-located generated-IR resource diagnostic; partial elaboration cannot reach native generation.
 
 Transferring an existing instruction between phases does not charge it again. Replacing a `Store` kind with `Initialize` or `Replace` retains its original charge. No instruction is currently removed by these phases; charges would not be refunded for removal. Validation-only arms count even though they never execute. Thus final retained instructions cannot exceed the cap. Terminators are not ordinary instructions and are excluded: lowering creates a bounded number of blocks/terminators per source control-flow or expression node (including three blocks per zero-count repetition), with at most one terminator per block. Cleanup creates neither blocks nor terminators. No separate CFG limit is introduced. This instruction metric is not a universal execution-time or memory bound for compiler analyses.
+
+
+## Explicit aggregate defaults (v0.16)
+
+The provisional field syntax is `name: Type = required_expression` in ordinary and
+`copy struct` declarations. An explicit type is mandatory. The declared field type
+supplies literal context and approved widening; established intermediate operation
+types remain unchanged. Every declared default must be eligible and evaluate
+successfully, even in an unused type or when every construction overrides it.
+Skipped branches remain statically checked; required execution still short-circuits.
+
+Names resolve in the declaration's module context, including forward constants.
+Fields do not introduce value bindings, and defaults cannot capture `self`, other
+fields or construction-site locals. Different nominal fields have distinct default
+identities even when their names coincide. Each default is evaluated once and cached
+as a typed value in the same immutable arena as named constants.
+
+Eligibility applies to the **field type**, independently of Copy and the enclosing
+struct. Eligible non-Copy structs, arrays and Unit are supported. A runtime owner
+with custom destruction may have eligible defaulted fields; it retains ordinary
+cleanup obligations and remains ineligible as a named constant. A default field's
+own custom destruction, recursively including zero-length arrays, is excluded.
+The accepted absent-Optional exception above remains unchanged; Optional types and
+absence syntax are not implemented.
+
+Constructions may omit only explicitly defaulted fields. Explicit initializers
+replace those defaults entirely at the use site, without suppressing declaration
+validation. No implicit primitive/Unit initialization or recursive defaulting of a
+field's type is introduced. Missing required, duplicate, unknown or incompatible
+fields still reject. Existing visibility obligations remain; this subset adds no
+visibility syntax.
+
+In both required and ordinary construction, explicit initializers are processed in
+written order. Omitted fields are then completed in declaration order from cached
+typed values, before assembling the complete aggregate in canonical field order.
+Every ordinary completion independently materializes its selected default. It creates
+no declaration owner, global storage or runtime lookup, and does not copy an existing
+non-Copy owner. The resulting runtime fields use ordinary movement, loans, replacement
+and cleanup. Defaults work in local initialization, assignment, arguments, returns,
+nested construction and array elements. Required constructions also support defaults
+in constants, projections, lengths, indices, borrowed-return contracts, assertions
+and repetition; repetition still requires Copy at every count.
+
+Nominal shape formation and default evaluation are separate prerequisite nodes.
+A construction depends on a default only for an omitted field. Consequently
+`struct Config { port: u32 = STANDARD.port } const STANDARD: Config = Config { port: 8080 };`
+is acyclic; replacing its explicit construction with `Config {}` creates a genuine
+cycle. Discovery includes constructions in skipped Boolean operands and zero-count
+initializers. All default declarations are graph roots, so overrides never hide an
+invalid unused default. Deterministic iterative traversal rejects cycles, naming
+constants, nominal shapes and `Type.field` defaults, without retries or speculative
+evaluation.
+
+### Default resource accounting
+
+All earlier limits remain unchanged. There are additionally at most **4096 declared
+field-default nodes per compilation**, counted before graph insertion. This matches
+the separate constant and nominal node caps; the combined graph has at most 12288
+nodes, subject to the existing aggregate table, edge and work budgets. Defaults use
+the same 32768 mixed edges and 16384 written constant-reference edges, not fresh
+per-default budgets.
+
+The shared 262144 required-work counter also charges one unit per field inspected
+while collecting defaults; per declared field scanned for omissions at each required
+constructor during dependency discovery and static completion; and per selected
+cached omitted value inserted during required execution. Graph edge/root/completion
+work and complete static/selective expression visits retain their existing charges.
+Default initializers use the same 4096-node/visit and cumulative 262144 parsing limits.
+No source expression is expanded at a cached use.
+
+Stored aggregate nodes and child slots, expanded aggregate construction, and expanded
+declared results each retain their separate 262144-unit budgets. Every default result
+shares the **declared constant values** counter with named constants, including
+primitive/Unit defaults and cached aliases. Containing required construction charges
+its whole expanded result, including shared omitted children. A cached lookup itself
+does not allocate another arena node or reevaluate its source.
+
+Every omitted ordinary default charges its full expanded subobject count to the
+shared 65536 materialization/repetition budget before its checked plan entry is
+appended. Explicit overrides have no omitted-default charge or unused materialization;
+their actual explicit expressions retain ordinary accounting. The 262144 generated-IR
+budget continues to cover raw emissions and cleanup reservations, including default
+materialization and nonexecuted repetition arms. Existing instruction transfers,
+replacements, removals and terminator treatment are unchanged. Checked counters
+reject resource exhaustion through source diagnostics, not panic or partial codegen.
+Intersecting limits can reject before an individual maximum; these budgets are not
+a universal time, memory or host-stack bound.
+
+Runtime calls, borrowing/movement within defaults, field-dependent defaults, function
+parameter defaults, default operators, aggregate update syntax, Optionals and general
+temporary projections remain outside this implementation. This supported boundary
+does not narrow the broader accepted contracts.

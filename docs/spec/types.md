@@ -66,6 +66,18 @@ Closed public enum additions may break exhaustive source matches. Explicit non-e
 
 Explicit numeric mappings use unique, compile-time-established values representable in the declared integer type; initially all variants must specify values and unit enums are prioritized. Numeric-to-enum conversion rejects unknown identifiers. A tag cannot generally reconstruct a payload variant. Explicit Known/Unknown wrappers may preserve external identifiers; no implicit Unknown variant is invented. Numeric mappings are separate from ABI and serialization. Bit flags are library abstractions with an explicit reject/preserve/discard policy for unknown bits. Untagged unions are a separate low-level facility requiring unsafe access or checked interpretation.
 
+## Implemented explicit field defaults (v0.16)
+
+Nominal fields may declare an explicit required initializer with `field: Type = value`.
+Both ordinary and `copy struct` declarations support it; defaults do not confer Copy.
+A construction may omit precisely those fields with declared defaults. Field-specific
+materialization eligibility permits eligible fields in a destructor-bearing runtime
+owner, while preserving recursive exclusion for the field's own type. There is no
+implicit defaulting based solely on a field type having defaults. See the
+[completion order, dependency rules and supported boundary](constants.md#explicit-aggregate-defaults-v016).
+Optional types remain deferred, including implementation of the accepted absent-default
+exception; the accepted contract above is unchanged.
+
 ## Optional values
 
 Ordinary safe values, references and owning indirection are non-nullable. Optional is an ordinary generic ADT with absent and present alternatives; zero, false, empty and NaN can all be present. Nested states stay distinct. Contextual construction and injection follow [compatibility](compatibility.md#approved-adaptation); an absence literal means the outermost expected Optional's absence and needs context.

@@ -18,7 +18,13 @@ pub struct Program {
 pub struct Struct {
     pub copy: bool,
     pub name: Name,
-    pub fields: Vec<Parameter>,
+    pub fields: Vec<FieldDeclaration>,
+}
+#[derive(Debug, Clone)]
+pub struct FieldDeclaration {
+    pub name: Name,
+    pub ty: TypeAnnotation,
+    pub default: Option<std::sync::Arc<Expr>>,
 }
 #[derive(Debug, Clone)]
 pub struct Function {
