@@ -245,10 +245,23 @@ pub struct Widening {
     pub from: Type,
     pub to: Type,
 }
+/// Checked source-order completion. Explicit entries index written initializers;
+/// omitted entries hold immutable typed values, never default source expressions.
+#[derive(Debug, Clone)]
+pub enum FieldInitializer {
+    Explicit(usize),
+    Default(crate::const_eval::ConstValue),
+}
+#[derive(Debug, Clone)]
+pub struct ConstructionPlan {
+    pub nominal: usize,
+    pub fields: Vec<(usize, FieldInitializer)>,
+}
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSemantics {
     pub materializations: Vec<(Span, crate::const_eval::ConstValue)>,
     pub repetitions: HashMap<Span, usize>,
+    pub constructions: HashMap<Span, ConstructionPlan>,
     pub scopes: Vec<Scope>,
     /// Parameters first, then locals in declaration order. IDs are function-local.
     pub locals: Vec<Local>,
@@ -272,6 +285,7 @@ pub struct ArrayType {
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub constants: Vec<crate::named_constants::NamedConstant>,
+    pub defaults: HashMap<(usize, usize), crate::const_eval::ConstValue>,
     pub constant_arena: crate::constant_values::ValueArena,
     pub(crate) capabilities: crate::aggregate::Capabilities,
     pub arrays: Vec<ArrayType>,
@@ -339,6 +353,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     let prepared = crate::named_constants::evaluate(&syntax, &resolutions)?;
     let named = prepared.named;
     let arena = prepared.arena;
+    let defaults = prepared.defaults;
     let structs = prepared.structs;
     let arrays = prepared.arrays;
     let annotations = prepared.annotations;
@@ -481,6 +496,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
             arena: &arena,
+            defaults: &defaults,
             shapes: &shapes,
             materialization_work: &mut materialization_work,
             annotations: &annotations,
@@ -518,6 +534,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     Ok(CheckedProgram {
         constants: named,
         constant_arena: arena,
+        defaults,
         capabilities,
         arrays,
         structs,
@@ -552,6 +569,7 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    defaults: &'a HashMap<(usize, usize), crate::const_eval::ConstValue>,
     arena: &'a crate::constant_values::ValueArena,
     shapes: &'a [crate::aggregate::Shape],
     materialization_work: &'a mut usize,
@@ -1318,7 +1336,11 @@ impl Checker<'_> {
                     return Err(error(name.span, "construction requires a struct type"));
                 };
                 let mut seen = std::collections::HashSet::new();
-                for (field, value) in fields {
+                let mut plan = ConstructionPlan {
+                    nominal: s,
+                    fields: Vec::new(),
+                };
+                for (written, (field, value)) in fields.iter().enumerate() {
                     let index = self.structs[s]
                         .fields
                         .iter()
@@ -1332,14 +1354,36 @@ impl Checker<'_> {
                         self.structs[s].fields[index].1,
                         "incompatible field initializer",
                     )?;
+                    plan.fields
+                        .push((index, FieldInitializer::Explicit(written)));
                     self.info.uses.push(ResolvedUse {
                         span: field.span,
                         target: Resolution::Field(s, Box::new(ProjectionPath::single(index))),
                     });
                 }
-                if seen.len() != self.structs[s].fields.len() {
-                    return Err(error(expr.span, "missing initializer field"));
+                for index in 0..self.structs[s].fields.len() {
+                    if seen.contains(&index) {
+                        continue;
+                    }
+                    let value = *self.defaults.get(&(s, index)).ok_or_else(|| {
+                        error(
+                            expr.span,
+                            format!(
+                                "missing initializer field '{}'",
+                                self.structs[s].fields[index].0
+                            ),
+                        )
+                    })?;
+                    crate::constant_values::charge(
+                        self.materialization_work,
+                        self.arena.expanded(value),
+                        crate::constant_values::MAX_MATERIALIZATION_UNITS,
+                        expr.span,
+                        "cumulative constant materialization/repetition",
+                    )?;
+                    plan.fields.push((index, FieldInitializer::Default(value)));
                 }
+                self.info.constructions.insert(expr.span, plan);
                 Type::Struct(s)
             }
             _ => unreachable!("dispatched expression"),

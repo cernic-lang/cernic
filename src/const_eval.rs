@@ -184,6 +184,7 @@ pub(crate) fn evaluate_with(
         budget,
         resolve,
         &mut Context {
+            defaults: &HashMap::new(),
             types,
             caps: &caps,
             arena: &mut arena,
@@ -191,6 +192,7 @@ pub(crate) fn evaluate_with(
     )
 }
 pub(crate) struct Context<'a> {
+    pub defaults: &'a HashMap<(usize, usize), ConstValue>,
     pub types: Types<'a>,
     pub caps: &'a Capabilities,
     pub arena: &'a mut ValueArena,
@@ -248,15 +250,18 @@ fn evaluate_prepared(
     integers: &HashMap<Span, usize>,
 ) -> Result<ConstValue, Diagnostic> {
     let mut selections = HashMap::new();
-    let typing = Typing {
+    let mut typing = Typing {
+        defaults: world.defaults,
+        budget,
         types: world.types,
         caps: world.caps,
         integers,
     };
-    let info = type_check_in(expr, context, resolve, &typing, &mut selections)?;
+    let info = type_check_in(expr, context, resolve, &mut typing, &mut selections)?;
     let types = info.expressions.iter().map(|e| (e.span, e.ty)).collect();
     let widenings = info.widenings.iter().map(|w| (w.span, w.to)).collect();
     Evaluator {
+        constructions: info.constructions,
         resolve,
         types,
         widenings,
@@ -288,6 +293,7 @@ pub(crate) fn required_integer_with(
     usize::try_from(n).map_err(|_| error(expr.span, "required length/index is unrepresentable"))
 }
 struct Evaluator<'a> {
+    constructions: HashMap<Span, semantic::ConstructionPlan>,
     selections: HashMap<Span, usize>,
     arena: &'a mut ValueArena,
     resolve: &'a dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
@@ -339,9 +345,18 @@ impl Evaluator<'_> {
     fn aggregate(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
         Ok(match &e.kind {
             ExprKind::Construct { fields, .. } => {
-                let mut children = vec![ConstValue::Unit; fields.len()];
-                for (field, e) in fields {
-                    children[self.selections[&field.span]] = self.expression(e)?;
+                let plan = self.constructions[&e.span].clone();
+                let mut children = vec![ConstValue::Unit; plan.fields.len()];
+                for (field, initializer) in plan.fields {
+                    children[field] = match initializer {
+                        semantic::FieldInitializer::Explicit(index) => {
+                            self.expression(&fields[index].1)?
+                        }
+                        semantic::FieldInitializer::Default(value) => {
+                            self.budget.charge(e.span)?;
+                            value
+                        }
+                    };
                 }
                 self.arena.insert(self.types[&e.span], children, e.span)?
             }
@@ -519,6 +534,8 @@ fn binary(
 // Small primitive-only traversal avoids the much larger runtime checker's stack
 // frames. Literal range and operator compatibility policy remain shared.
 struct Typing<'a> {
+    defaults: &'a HashMap<(usize, usize), ConstValue>,
+    budget: &'a mut Budget,
     types: Types<'a>,
     caps: &'a Capabilities,
     integers: &'a HashMap<Span, usize>,
@@ -538,7 +555,9 @@ fn type_check(
         expr,
         context,
         resolve,
-        &Typing {
+        &mut Typing {
+            defaults: &HashMap::new(),
+            budget: &mut Budget::default(),
             types,
             caps: &caps,
             integers: &HashMap::new(),
@@ -550,13 +569,13 @@ fn type_check_in(
     expr: &Expr,
     context: Option<Type>,
     resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-    world: &Typing<'_>,
+    world: &mut Typing<'_>,
     selections: &mut HashMap<Span, usize>,
 ) -> Result<semantic::FunctionSemantics, Diagnostic> {
     fn established(
         e: &Expr,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
     ) -> Result<Option<Type>, Diagnostic> {
         Ok(match &e.kind {
             ExprKind::Unit => Some(Type::Unit),
@@ -633,7 +652,7 @@ fn type_check_in(
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         Ok(match &e.kind {
@@ -647,7 +666,11 @@ fn type_check_in(
                 }
                 let declaration = &world.types.structs[id];
                 let mut seen = std::collections::HashSet::new();
-                for (field, value) in fields {
+                let mut plan = semantic::ConstructionPlan {
+                    nominal: id,
+                    fields: Vec::new(),
+                };
+                for (written, (field, value)) in fields.iter().enumerate() {
                     let index = declaration
                         .fields
                         .iter()
@@ -660,10 +683,27 @@ fn type_check_in(
                     let actual = visit(value, Some(expected), info, resolve, world, selections)?;
                     adapt(value, actual, expected, info)?;
                     selections.insert(field.span, index);
+                    plan.fields
+                        .push((index, semantic::FieldInitializer::Explicit(written)));
                 }
-                if seen.len() != declaration.fields.len() {
-                    return Err(error(e.span, "missing initializer field"));
+                for index in 0..declaration.fields.len() {
+                    world.budget.charge(e.span)?;
+                    if seen.contains(&index) {
+                        continue;
+                    }
+                    let value = *world.defaults.get(&(id, index)).ok_or_else(|| {
+                        error(
+                            e.span,
+                            format!(
+                                "missing initializer field '{}'",
+                                declaration.fields[index].0
+                            ),
+                        )
+                    })?;
+                    plan.fields
+                        .push((index, semantic::FieldInitializer::Default(value)));
                 }
+                info.constructions.insert(e.span, plan);
                 ty
             }
             ExprKind::Array(_) | ExprKind::Repeat { .. } => {
@@ -728,7 +768,7 @@ fn type_check_in(
         e: &Expr,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         let (base, nodes) = projection_prefix(e)?;
@@ -756,7 +796,7 @@ fn type_check_in(
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         Ok(match &e.kind {
@@ -777,7 +817,7 @@ fn type_check_in(
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         Ok(match &e.kind {
@@ -836,7 +876,7 @@ fn type_check_in(
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         Ok(match &e.kind {
@@ -873,7 +913,7 @@ fn type_check_in(
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
-        world: &Typing<'_>,
+        world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         let ty = match &e.kind {
@@ -930,6 +970,7 @@ mod tests {
             let mut budget = Budget::default();
             let mut arena = checked.constant_arena.clone();
             let mut world = Context {
+                defaults: &checked.defaults,
                 types: Types {
                     structs: &checked.structs,
                     arrays: &checked.arrays,
@@ -1141,6 +1182,7 @@ mod tests {
             let types = HashMap::from([(e.span, to), (left.span, from), (right.span, to)]);
             let mut budget = Budget::default();
             let mut evaluator = Evaluator {
+                constructions: HashMap::new(),
                 resolve: &unresolved,
                 arena: &mut ValueArena::default(),
                 selections: HashMap::new(),
@@ -1165,6 +1207,7 @@ mod tests {
         types.insert(right.span, Type::I64);
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            constructions: HashMap::new(),
             resolve: &unresolved,
             arena: &mut ValueArena::default(),
             selections: HashMap::new(),
@@ -1272,6 +1315,7 @@ mod tests {
         assert!(budget.charge(S).is_err());
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            constructions: HashMap::new(),
             resolve: &unresolved,
             arena: &mut ValueArena::default(),
             selections: HashMap::new(),

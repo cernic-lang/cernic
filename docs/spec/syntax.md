@@ -159,3 +159,32 @@ Required expressions additionally accept complete struct construction, contextua
 `[expression; count]` requires a constant nonnegative integer count and an expected array type with that exact length. The element type must be Copy at **all** lengths. A nonzero count evaluates/adapts the initializer once, then duplicates the resulting Copy value. Zero never executes the initializer, but names, typing and applicable ownership validity still receive static checking. Required repetition also checks complete eligibility and conservative dependencies at zero. `[ORIGIN, ORIGIN]` can independently materialize a non-Copy constant twice; `[ORIGIN; 2]`, `[ORIGIN; 1]` and `[ORIGIN; 0]` require Copy.
 
 Constant declarations and projections have no place or persistent address identity. Direct or grouped assignment, move, drop and borrowing of them remain rejected. A materialized local has the ordinary rules for its type; non-Copy owner reads and partial movement remain restricted. Shared-borrow materialization is still deferred. Nominal fields named `len` remain ordinary fields; this milestone does not broaden the existing array `.len` boundary.
+
+
+## Explicit aggregate default syntax (v0.16)
+
+```text
+field_declaration = name ":" type ["=" required_expression]
+struct_declaration = ["copy"] "struct" name "{" field_declaration
+                     ("," field_declaration)* [","] "}"
+construction = struct_name "{" [name ":" expression
+               ("," name ":" expression)* [","]] "}"
+```
+
+For example, `struct S { x: i32 = 42, marker: unit = () }` permits `S {}` or
+`S { x: 7 }`. A field without an initializer remains mandatory. Default expressions
+use the required-expression parser and limits, not the smaller ordinary-expression
+node cap. They resolve at the declaration, not at the construction site. Function
+parameters still have no defaults and all field types remain explicit.
+
+Empty construction is recognized in value contexts and inside expression delimiters.
+In an undelimited `if`/`while` condition, an immediately following empty brace pair
+remains the condition's block unless a projection follows it. This preserves existing
+`if flag {}` and `while flag {}` programs, including subsequent dereference assignments.
+Calls such as `if enabled(S {}) { ... }` are unambiguous. Parsing a projection does
+not extend the existing semantic boundary for runtime temporary projections.
+
+The [default contract](constants.md#explicit-aggregate-defaults-v016) specifies module
+resolution, mandatory validation, exact omission rules, fresh materialization and
+written-explicit-then-declaration-default completion order. The syntax is provisional;
+it introduces no tuples, implicit defaults, update expressions or Optional syntax.

@@ -27,6 +27,9 @@ pub(crate) fn resolve(
     for s in &program.structs {
         for f in &s.fields {
             r.annotation(&f.ty);
+            if let Some(default) = &f.default {
+                r.expression(default);
+            }
         }
     }
     for f in &program.functions {

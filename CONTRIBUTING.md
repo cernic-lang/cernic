@@ -54,7 +54,7 @@ cargo +1.97.0 test --locked --all-targets
 
 Do not regenerate lockfiles or change the documented minimum to hide failures. Minimum-version discrepancies require operator review.
 
-The primary smoke scripts build the compiler, check `cernic 0.15.0`, compile all twenty-four examples into temporary directories and directly execute each output. Factorial returns 120, gcd returns 21, and the others (including destruction, cleanup, borrowing, reborrowing borrowed returns, field borrowing and projected returns) return 42. Native destructor trace tests run through the existing production debug/release and MSRV jobs; instrumentation is unavailable in production compiler commands. To run the same Windows smoke check in PowerShell:
+The primary smoke scripts build the compiler, check `cernic 0.16.0`, compile all twenty-five examples into temporary directories and directly execute each output. Factorial returns 120, gcd returns 21, and the others (including destruction, cleanup, borrowing, reborrowing borrowed returns, field borrowing and projected returns) return 42. Native destructor trace tests run through the existing production debug/release and MSRV jobs; instrumentation is unavailable in production compiler commands. To run the same Windows smoke check in PowerShell:
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.99.1-x86_64-pc-windows-msvc'
@@ -79,3 +79,13 @@ CI uses only SHA-pinned GitHub-owned checkout with credential persistence disabl
 Use Git for working history. There are no mandatory ZIP checkpoints, nested archive chains, per-change SHA manifests, acceptance matrices, new administrative IDs or mandatory reconciliation reports. Do not copy execution logs into several documentation trees. Preserve a failure when it explains a decision or regression; keep routine CI output with its run.
 
 Frozen research is preserved separately in the original development workspace, outside this repository and separate from active semantics. Do not amend it. For a future semantic amendment, change the authoritative subject document deliberately, explain the reason in the commit/ADR when warranted, and retain a test demonstrating the resulting behavior. Significant unresolved semantic changes still require discussion.
+
+
+For v0.16 defaults, `tests/aggregate_defaults.rs` covers declaration-context resolution,
+precise default prerequisites, cached values, checked construction plans, ownership,
+resource boundaries and real compiler-executable nesting tests. Native destructor
+traces in `src/destruction_tests.rs` compare explicit and defaulted constructions.
+These run in the existing debug, release and MSRV test commands. The smoke scripts
+also execute `aggregate_defaults`; `check`, `tokens`, `ast` and `ir` coverage for it
+is persistent in the integration tests. Local verification is separate from the
+independent approval review and hosted CI release gates.
