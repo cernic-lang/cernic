@@ -311,3 +311,64 @@ fn nested_short_circuit_results_cross_blocks_only_through_places() {
         3
     );
 }
+
+#[test]
+fn repetitions_keep_one_initializer_and_zero_execution_arm() {
+    for count in [0, 1, 3] {
+        let p = lower(&format!(
+            "fn value()->i32{{return 42;}}fn f()->[i32;{count}]{{return [value();{count}];}}"
+        ));
+        let f = &p.functions[1];
+        assert_eq!(
+            instructions(f)
+                .filter(|i| matches!(i.kind, InstructionKind::Call { .. }))
+                .count(),
+            1
+        );
+        let array = instructions(f)
+            .find_map(|i| {
+                if let InstructionKind::Array { elements, .. } = &i.kind {
+                    Some(elements)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(array.len(), count);
+        if count == 0 {
+            let block = &f.blocks[f.entry.0];
+            let TerminatorKind::Branch {
+                condition,
+                then_block,
+                else_block,
+            } = block.terminator.as_ref().unwrap().kind
+            else {
+                panic!()
+            };
+            assert!(
+                block
+                    .instructions
+                    .iter()
+                    .any(|i| i.result.is_some_and(|v| v.id == condition)
+                        && matches!(i.kind, InstructionKind::Const(Constant::Boolean(false))))
+            );
+            let call = f
+                .blocks
+                .iter()
+                .position(|b| {
+                    b.instructions
+                        .iter()
+                        .any(|i| matches!(i.kind, InstructionKind::Call { .. }))
+                })
+                .unwrap();
+            assert!(reachable(f, then_block, BlockId(call)));
+            assert!(!reachable(f, else_block, BlockId(call)));
+            assert!(!reachable(f, BlockId(call), else_block));
+        }
+    }
+    let p = lower("fn f()->unit{return ();}");
+    assert!(
+        instructions(&p.functions[0])
+            .any(|i| matches!(i.kind, InstructionKind::Const(Constant::Unit)))
+    );
+}

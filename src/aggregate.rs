@@ -92,7 +92,7 @@ impl std::fmt::Display for ProjectionPath {
 pub(crate) struct Shape {
     pub depth: usize,
     pub components: usize,
-    subobjects: usize,
+    pub subobjects: usize,
 }
 /// The tables remain separate: nominal IDs and structural IDs are never interchangeable.
 #[derive(Clone, Copy)]
@@ -277,6 +277,8 @@ pub(crate) fn validate_signature(
 pub(crate) struct TypeCapabilities {
     pub copy: bool,
     pub needs_drop: bool,
+    /// Typed constant materialization is independent of copying an existing owner.
+    pub materialize: bool,
 }
 #[derive(Debug, Clone)]
 pub(crate) struct Capabilities {
@@ -291,12 +293,50 @@ impl Capabilities {
             Type::Reference { mutable, .. } => TypeCapabilities {
                 copy: !mutable,
                 needs_drop: false,
+                materialize: false,
             },
             _ => TypeCapabilities {
                 copy: true,
                 needs_drop: false,
+                materialize: true,
             },
         }
+    }
+    pub fn materialization_error(&self, mut ty: Type, types: Types<'_>) -> Option<String> {
+        if self.get(ty).materialize {
+            return None;
+        }
+        let mut path = Vec::new();
+        loop {
+            match ty {
+                Type::Struct(id) => {
+                    let s = &types.structs[id];
+                    if s.destructor.is_some() {
+                        path.push(format!("type '{}' has custom destruction", s.name));
+                        break;
+                    }
+                    let (name, child) = s
+                        .fields
+                        .iter()
+                        .find(|(_, child)| !self.get(*child).materialize)
+                        .expect("ineligible structural child");
+                    path.push(format!("field '{}.{name}'", s.name));
+                    ty = *child;
+                }
+                Type::Array(id) => {
+                    path.push("array element".into());
+                    ty = types.arrays[id].element;
+                }
+                _ => {
+                    path.push("reference values are unsupported".into());
+                    break;
+                }
+            }
+        }
+        Some(format!(
+            "ineligible constant materialization type: {}",
+            path.join(" -> ")
+        ))
     }
     /// Call after graph validation and after all destructor associations are known.
     pub fn derive(types: Types<'_>) -> Result<Self, (usize, String)> {
@@ -309,6 +349,7 @@ impl Capabilities {
                 return Ok(TypeCapabilities {
                     copy: !matches!(ty, Type::Reference { mutable: true, .. }),
                     needs_drop: false,
+                    materialize: ty.referent().is_none(),
                 });
             };
             if let Some(caps) = memo[id] {
@@ -321,6 +362,7 @@ impl Capabilities {
                     TypeCapabilities {
                         copy: child.copy,
                         needs_drop: a.length != 0 && child.needs_drop,
+                        materialize: child.materialize,
                     }
                 }
                 Type::Struct(n) => {
@@ -329,6 +371,7 @@ impl Capabilities {
                         return Err((n, "Copy declaration cannot have a custom destructor".into()));
                     }
                     let mut needs_drop = s.destructor.is_some();
+                    let mut materialize = s.destructor.is_none();
                     for (name, ty) in &s.fields {
                         let child = visit(*ty, types, memo)?;
                         if s.copy && !child.copy {
@@ -338,10 +381,12 @@ impl Capabilities {
                             ));
                         }
                         needs_drop |= child.needs_drop;
+                        materialize &= child.materialize;
                     }
                     TypeCapabilities {
                         copy: s.copy,
                         needs_drop,
+                        materialize,
                     }
                 }
                 _ => unreachable!(),

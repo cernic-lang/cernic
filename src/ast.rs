@@ -86,6 +86,11 @@ pub struct Expr {
 }
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Unit,
+    Repeat {
+        value: Box<Expr>,
+        count: std::sync::Arc<Expr>,
+    },
     Borrow {
         mutable: bool,
         operand: Box<Expr>,
@@ -191,6 +196,7 @@ impl Expr {
             | ExprKind::Group(operand)
             | ExprKind::Unary { operand, .. } => vec![operand],
             ExprKind::Binary { left, right, .. } => vec![left, right],
+            ExprKind::Repeat { value, count } => vec![value, count],
             ExprKind::Field { owner, field } => {
                 let mut v = vec![owner.as_ref()];
                 if let ProjectionKind::Index(e) = &field.kind {

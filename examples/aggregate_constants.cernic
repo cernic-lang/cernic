@@ -1,0 +1,28 @@
+struct Dimensions {
+    width: i32,
+    height: i32,
+}
+
+struct PacketConfig {
+    dimensions: Dimensions,
+    header: [u32; 4],
+}
+
+const DEFAULT_DIMENSIONS: Dimensions = Dimensions { width: 6, height: 7 };
+const DEFAULT_CONFIG: PacketConfig = PacketConfig {
+    dimensions: DEFAULT_DIMENSIONS,
+    header: [0; 4],
+};
+const CAPACITY: i32 = DEFAULT_CONFIG.dimensions.width * DEFAULT_CONFIG.dimensions.height;
+const_assert(CAPACITY == 42);
+
+fn main() -> i32 {
+    var first: PacketConfig = DEFAULT_CONFIG;
+    let second: PacketConfig = DEFAULT_CONFIG;
+    first.dimensions.width = 10;
+    let buffer: [i32; CAPACITY] = [1; CAPACITY];
+    if first.dimensions.width == 10 && second.dimensions.width == 6 && buffer[41] == 1 {
+        return CAPACITY;
+    }
+    return 0;
+}

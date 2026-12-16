@@ -65,9 +65,9 @@ fn declarations_materialize_typed_values_without_places() {
         ("const A:i32=1;fn A()->i32{return 1;}", "constant/function"),
         ("const A:i32=MISSING;", "unresolved constant"),
         ("fn f()->i32{return 0;}const A:i32=f;", "function identity"),
-        ("const A:unit=1;", "currently require"),
-        ("const A:[i32;1]=[1];", "currently require"),
-        ("const A:&i32=&B;const B:i32=1;", "currently require"),
+        ("const A:unit=1;", "incompatible constant operand"),
+        ("const A:[i32;1]=[1,2];", "initializer count"),
+        ("const A:&i32=&B;const B:i32=1;", "ownership and reference"),
         ("fn f()->unit{const A:i32=1;return;}", "expected expression"),
         (
             "fn f()->unit{const_assert(true);return;}",

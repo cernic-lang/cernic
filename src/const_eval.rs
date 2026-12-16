@@ -1,6 +1,8 @@
-//! Required primitive evaluation, separate from ordinary runtime expressions.
+//! Required constant evaluation, separate from ordinary runtime expressions.
 use crate::{
-    ast::{BinaryOp, Expr, ExprKind, UnaryOp},
+    aggregate::{Capabilities, Types},
+    ast::{BinaryOp, Expr, ExprKind, ProjectionKind, UnaryOp},
+    constant_values::ValueArena,
     diagnostics::{Diagnostic, Phase},
     semantic::{self, Type},
     source::Span,
@@ -34,6 +36,8 @@ impl Budget {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstValue {
+    Unit,
+    Aggregate { ty: Type, node: usize },
     I32(i32),
     I64(i64),
     U32(u32),
@@ -43,6 +47,8 @@ pub enum ConstValue {
 impl ConstValue {
     pub fn ty(self) -> Type {
         match self {
+            Self::Unit => Type::Unit,
+            Self::Aggregate { ty, .. } => ty,
             Self::I32(_) => Type::I32,
             Self::I64(_) => Type::I64,
             Self::U32(_) => Type::U32,
@@ -52,6 +58,8 @@ impl ConstValue {
     }
     pub(crate) fn ir_constant(self) -> crate::ir::Constant {
         match self {
+            Self::Unit => crate::ir::Constant::Unit,
+            Self::Aggregate { .. } => unreachable!("aggregate materialization uses construction"),
             Self::Bool(b) => crate::ir::Constant::Boolean(b),
             _ => crate::ir::Constant::Integer(self.magnitude(Span::new(0, 0)).expect("integer")),
         }
@@ -73,7 +81,7 @@ impl ConstValue {
             Self::I64(n) => i128::from(n),
             Self::U32(n) => i128::from(n),
             Self::U64(n) => i128::from(n),
-            Self::Bool(_) => {
+            Self::Bool(_) | Self::Unit | Self::Aggregate { .. } => {
                 return Err(error(
                     span,
                     "required length/index must have an integer result",
@@ -124,11 +132,17 @@ pub(crate) fn validate<'a>(
                     "ownership and reference operations are unsupported in required constants",
                 ));
             }
-            _ => {
-                return Err(error(
-                    e.span,
-                    "unsupported required constant expression (including binding-dependent length queries)",
-                ));
+            ExprKind::Unit => {}
+            ExprKind::Construct { .. }
+            | ExprKind::Array(_)
+            | ExprKind::Repeat { .. }
+            | ExprKind::Field { .. } => {
+                pending.extend(
+                    e.children()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, depth + 1)),
+                );
             }
         }
     }
@@ -158,23 +172,107 @@ pub(crate) fn evaluate_with(
     budget: &mut Budget,
     resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
 ) -> Result<ConstValue, Diagnostic> {
+    let types = Types {
+        structs: &[],
+        arrays: &[],
+    };
+    let caps = Capabilities::derive(types).expect("empty types");
+    let mut arena = ValueArena::default();
+    evaluate_in(
+        expr,
+        context,
+        budget,
+        resolve,
+        &mut Context {
+            types,
+            caps: &caps,
+            arena: &mut arena,
+        },
+    )
+}
+pub(crate) struct Context<'a> {
+    pub types: Types<'a>,
+    pub caps: &'a Capabilities,
+    pub arena: &'a mut ValueArena,
+}
+pub(crate) fn integer_result(value: ConstValue, span: Span) -> Result<usize, Diagnostic> {
+    let n = value.magnitude(span)?;
+    if n < 0 {
+        return Err(error(
+            span,
+            "required length/index has a negative final value",
+        ));
+    }
+    usize::try_from(n).map_err(|_| error(span, "required length/index is unrepresentable"))
+}
+pub(crate) fn evaluate_in(
+    expr: &Expr,
+    context: Option<Type>,
+    budget: &mut Budget,
+    resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+    world: &mut Context<'_>,
+) -> Result<ConstValue, Diagnostic> {
+    // Check the whole tree before preparing nested required index/count contexts.
+    // Postorder preparation avoids recursive evaluator reentry for nested indices.
     validate(expr, budget)?;
-    let info = type_check(expr, context, resolve)?;
-    let types: HashMap<_, _> = info.expressions.iter().map(|e| (e.span, e.ty)).collect();
-    let widenings: HashMap<_, _> = info.widenings.iter().map(|w| (w.span, w.to)).collect();
+    let mut integers = HashMap::new();
+    let mut pending = vec![(expr, false)];
+    while let Some((e, done)) = pending.pop() {
+        if !done {
+            pending.push((e, true));
+            pending.extend(e.children().into_iter().rev().map(|c| (c, false)));
+            continue;
+        }
+        let required = match &e.kind {
+            ExprKind::Field { field, .. } => match &field.kind {
+                ProjectionKind::Index(e) => Some(e.as_ref()),
+                _ => None,
+            },
+            ExprKind::Repeat { count, .. } => Some(count.as_ref()),
+            _ => None,
+        };
+        if let Some(required) = required {
+            validate(required, budget)?;
+            let value = evaluate_prepared(required, None, budget, resolve, world, &integers)?;
+            integers.insert(required.span, integer_result(value, required.span)?);
+        }
+    }
+    evaluate_prepared(expr, context, budget, resolve, world, &integers)
+}
+fn evaluate_prepared(
+    expr: &Expr,
+    context: Option<Type>,
+    budget: &mut Budget,
+    resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+    world: &mut Context<'_>,
+    integers: &HashMap<Span, usize>,
+) -> Result<ConstValue, Diagnostic> {
+    let mut selections = HashMap::new();
+    let typing = Typing {
+        types: world.types,
+        caps: world.caps,
+        integers,
+    };
+    let info = type_check_in(expr, context, resolve, &typing, &mut selections)?;
+    let types = info.expressions.iter().map(|e| (e.span, e.ty)).collect();
+    let widenings = info.widenings.iter().map(|w| (w.span, w.to)).collect();
     Evaluator {
         resolve,
         types,
         widenings,
         budget,
         steps: 0,
+        selections,
+        arena: world.arena,
     }
     .expression(expr)
 }
+
 #[cfg(test)]
 pub(crate) fn required_integer(expr: &Expr, budget: &mut Budget) -> Result<usize, Diagnostic> {
     required_integer_with(expr, budget, &unresolved)
 }
+#[cfg(test)]
 pub(crate) fn required_integer_with(
     expr: &Expr,
     budget: &mut Budget,
@@ -190,11 +288,44 @@ pub(crate) fn required_integer_with(
     usize::try_from(n).map_err(|_| error(expr.span, "required length/index is unrepresentable"))
 }
 struct Evaluator<'a> {
+    selections: HashMap<Span, usize>,
+    arena: &'a mut ValueArena,
     resolve: &'a dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
     types: HashMap<Span, Type>,
     widenings: HashMap<Span, Type>,
     budget: &'a mut Budget,
     steps: usize,
+}
+// Preserve every grouping node for typing, widening and executed-visit accounting.
+// Unlike ordinary place inspection, required evaluation must retain these records.
+fn projection_prefix(mut base: &Expr) -> Result<(&Expr, Vec<&Expr>), Diagnostic> {
+    let mut nodes = Vec::new();
+    let mut fields = 0;
+    loop {
+        let next = match &base.kind {
+            ExprKind::Field { owner, .. } => {
+                if fields == crate::aggregate::MAX_DEPTH {
+                    return Err(error(
+                        base.span,
+                        "projection path resource limit exceeded (64)",
+                    ));
+                }
+                fields += 1;
+                owner.as_ref()
+            }
+            ExprKind::Group(inner) => inner.as_ref(),
+            _ => break,
+        };
+        if nodes.len() == MAX_DEPTH {
+            return Err(error(
+                base.span,
+                "constant expression depth limit exceeded (128)",
+            ));
+        }
+        nodes.push(base);
+        base = next;
+    }
+    Ok((base, nodes))
 }
 impl Evaluator<'_> {
     fn step(&mut self, span: Span) -> Result<(), Diagnostic> {
@@ -205,6 +336,54 @@ impl Evaluator<'_> {
             .ok_or_else(|| error(span, "constant evaluation step limit exceeded (4096)"))?;
         self.budget.charge(span)
     }
+    fn aggregate(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
+        Ok(match &e.kind {
+            ExprKind::Construct { fields, .. } => {
+                let mut children = vec![ConstValue::Unit; fields.len()];
+                for (field, e) in fields {
+                    children[self.selections[&field.span]] = self.expression(e)?;
+                }
+                self.arena.insert(self.types[&e.span], children, e.span)?
+            }
+            ExprKind::Array(elements) => {
+                let mut children = Vec::with_capacity(elements.len());
+                for element in elements {
+                    children.push(self.expression(element)?);
+                }
+                self.arena.insert(self.types[&e.span], children, e.span)?
+            }
+            ExprKind::Repeat { value, .. } => {
+                let count = self.selections[&e.span];
+                let children = if count == 0 {
+                    Vec::new()
+                } else {
+                    vec![self.expression(value)?; count]
+                };
+                self.arena.insert(self.types[&e.span], children, e.span)?
+            }
+            _ => unreachable!("aggregate expression"),
+        })
+    }
+    fn projection(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
+        let (base, nodes) = projection_prefix(e)?;
+        // expression already charged the outer node. Retain the original preorder
+        // charges before evaluating the base and applying selections on the way out.
+        for node in nodes.iter().skip(1) {
+            self.step(node.span)?;
+        }
+        let mut value = self.expression(base)?;
+        for (index, node) in nodes.into_iter().enumerate().rev() {
+            if let ExprKind::Field { field, .. } = &node.kind {
+                value = self.arena.children(value)[self.selections[&field.span]];
+            }
+            if index != 0
+                && let Some(to) = self.widenings.get(&node.span)
+            {
+                value = value.widen(*to, node.span)?;
+            }
+        }
+        Ok(value)
+    }
     fn expression(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
         self.step(e.span)?;
         let value = match &e.kind {
@@ -214,6 +393,11 @@ impl Evaluator<'_> {
                 self.types[&e.span],
                 e.span,
             )?,
+            ExprKind::Unit => ConstValue::Unit,
+            ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
+                self.aggregate(e)?
+            }
+            ExprKind::Field { .. } => self.projection(e)?,
             ExprKind::Boolean(b) => ConstValue::Bool(*b),
             ExprKind::Name(name) => (self.resolve)(name)?,
             ExprKind::Group(inner) => self.expression(inner)?,
@@ -334,28 +518,88 @@ fn binary(
 
 // Small primitive-only traversal avoids the much larger runtime checker's stack
 // frames. Literal range and operator compatibility policy remain shared.
+struct Typing<'a> {
+    types: Types<'a>,
+    caps: &'a Capabilities,
+    integers: &'a HashMap<Span, usize>,
+}
+#[cfg(test)]
 fn type_check(
     expr: &Expr,
     context: Option<Type>,
     resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
 ) -> Result<semantic::FunctionSemantics, Diagnostic> {
+    let types = Types {
+        structs: &[],
+        arrays: &[],
+    };
+    let caps = Capabilities::derive(types).unwrap();
+    type_check_in(
+        expr,
+        context,
+        resolve,
+        &Typing {
+            types,
+            caps: &caps,
+            integers: &HashMap::new(),
+        },
+        &mut HashMap::new(),
+    )
+}
+fn type_check_in(
+    expr: &Expr,
+    context: Option<Type>,
+    resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+    world: &Typing<'_>,
+    selections: &mut HashMap<Span, usize>,
+) -> Result<semantic::FunctionSemantics, Diagnostic> {
     fn established(
         e: &Expr,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
     ) -> Result<Option<Type>, Diagnostic> {
         Ok(match &e.kind {
+            ExprKind::Unit => Some(Type::Unit),
+            ExprKind::Array(_) | ExprKind::Repeat { .. } => None,
+            ExprKind::Construct { name, .. } => Some(semantic::type_name(name, world.types)?),
+            ExprKind::Field { .. } => {
+                let (base, nodes) = projection_prefix(e)?;
+                let mut ty = established(base, resolve, world)?;
+                for node in nodes.into_iter().rev() {
+                    if let ExprKind::Field { owner, field } = &node.kind {
+                        let owner_ty = ty.ok_or_else(|| {
+                            error(
+                                owner.span,
+                                "constant projection requires an established aggregate type",
+                            )
+                        })?;
+                        ty = Some(
+                            semantic::resolve_projection(
+                                owner_ty,
+                                field,
+                                world.types,
+                                world.integers,
+                            )?
+                            .1,
+                        );
+                    }
+                }
+                ty
+            }
             ExprKind::Integer(_) => None,
             ExprKind::Name(name) => Some(resolve(name)?.ty()),
             ExprKind::Boolean(_)
             | ExprKind::Unary {
                 op: UnaryOp::Not, ..
             } => Some(Type::Bool),
-            ExprKind::Group(e) | ExprKind::Unary { operand: e, .. } => established(e, resolve)?,
+            ExprKind::Group(e) | ExprKind::Unary { operand: e, .. } => {
+                established(e, resolve, world)?
+            }
             ExprKind::Binary { op, left, right } if semantic::integer_operation(*op) => {
                 semantic::established_operands(
                     *op,
-                    established(left, resolve)?,
-                    established(right, resolve)?,
+                    established(left, resolve, world)?,
+                    established(right, resolve, world)?,
                     e.span,
                 )?
             }
@@ -384,26 +628,164 @@ fn type_check(
         }
         Ok(())
     }
-    fn visit(
+    fn aggregate(
         e: &Expr,
         context: Option<Type>,
         info: &mut semantic::FunctionSemantics,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
-        let ty = match &e.kind {
+        Ok(match &e.kind {
+            ExprKind::Construct { name, fields } => {
+                let Type::Struct(id) = semantic::type_name(name, world.types)? else {
+                    return Err(error(name.span, "construction requires a struct type"));
+                };
+                let ty = Type::Struct(id);
+                if let Some(reason) = world.caps.materialization_error(ty, world.types) {
+                    return Err(error(e.span, reason));
+                }
+                let declaration = &world.types.structs[id];
+                let mut seen = std::collections::HashSet::new();
+                for (field, value) in fields {
+                    let index = declaration
+                        .fields
+                        .iter()
+                        .position(|(n, _)| n == &field.text)
+                        .ok_or_else(|| error(field.span, "unknown initializer field"))?;
+                    if !seen.insert(index) {
+                        return Err(error(field.span, "duplicate initializer field"));
+                    }
+                    let expected = declaration.fields[index].1;
+                    let actual = visit(value, Some(expected), info, resolve, world, selections)?;
+                    adapt(value, actual, expected, info)?;
+                    selections.insert(field.span, index);
+                }
+                if seen.len() != declaration.fields.len() {
+                    return Err(error(e.span, "missing initializer field"));
+                }
+                ty
+            }
+            ExprKind::Array(_) | ExprKind::Repeat { .. } => {
+                let Some(Type::Array(id)) = context else {
+                    return Err(error(
+                        e.span,
+                        "array literal requires an expected array type",
+                    ));
+                };
+                let ty = Type::Array(id);
+                let array = world.types.arrays[id];
+                if let Some(reason) = world.caps.materialization_error(ty, world.types) {
+                    return Err(error(e.span, reason));
+                }
+                match &e.kind {
+                    ExprKind::Array(elements) => {
+                        if elements.len() != array.length {
+                            return Err(error(
+                                e.span,
+                                "array initializer count does not match declared length",
+                            ));
+                        }
+                        for value in elements {
+                            let actual = visit(
+                                value,
+                                Some(array.element),
+                                info,
+                                resolve,
+                                world,
+                                selections,
+                            )?;
+                            adapt(value, actual, array.element, info)?;
+                        }
+                    }
+                    ExprKind::Repeat { value, count } => {
+                        let count = world.integers[&count.span];
+                        if count != array.length {
+                            return Err(error(
+                                e.span,
+                                "array repetition count does not match declared length",
+                            ));
+                        }
+                        if !world.caps.get(array.element).copy {
+                            return Err(error(
+                                value.span,
+                                "array repetition requires a Copy element type at every length",
+                            ));
+                        }
+                        let actual =
+                            visit(value, Some(array.element), info, resolve, world, selections)?;
+                        adapt(value, actual, array.element, info)?;
+                        selections.insert(e.span, count);
+                    }
+                    _ => unreachable!(),
+                }
+                ty
+            }
+            _ => unreachable!("aggregate expression"),
+        })
+    }
+    fn projection(
+        e: &Expr,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        let (base, nodes) = projection_prefix(e)?;
+        let mut ty = visit(base, None, info, resolve, world, selections)?;
+        for (index, node) in nodes.into_iter().enumerate().rev() {
+            if let ExprKind::Field { field, .. } = &node.kind {
+                let (step, next) =
+                    semantic::resolve_projection(ty, field, world.types, world.integers)?;
+                let (crate::aggregate::ProjectionStep::Field(selected)
+                | crate::aggregate::ProjectionStep::Index(selected)) = step;
+                selections.insert(field.span, selected);
+                ty = next;
+            }
+            if index != 0 {
+                info.expressions.push(semantic::ExpressionType {
+                    span: node.span,
+                    ty,
+                });
+            }
+        }
+        Ok(ty)
+    }
+    fn primitive(
+        e: &Expr,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        Ok(match &e.kind {
             ExprKind::Integer(n) => {
                 let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
                 semantic::literal(n, false, ty, e.span)?;
                 ty
             }
+            ExprKind::Unit => Type::Unit,
             ExprKind::Boolean(_) => Type::Bool,
             ExprKind::Name(name) => resolve(name)?.ty(),
-            ExprKind::Group(inner) => visit(inner, context, info, resolve)?,
+            ExprKind::Group(inner) => visit(inner, context, info, resolve, world, selections)?,
+            _ => unreachable!("dispatched required expression"),
+        })
+    }
+    fn unary_expression(
+        e: &Expr,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        Ok(match &e.kind {
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 operand,
             } => {
-                let t = visit(operand, Some(Type::Bool), info, resolve)?;
+                let t = visit(operand, Some(Type::Bool), info, resolve, world, selections)?;
                 adapt(operand, t, Type::Bool, info)?;
                 Type::Bool
             }
@@ -411,13 +793,13 @@ fn type_check(
                 op: UnaryOp::Complement,
                 operand,
             } => {
-                let ty = established(operand, resolve)?
+                let ty = established(operand, resolve, world)?
                     .or(context.filter(|t| t.is_integer()))
                     .unwrap_or(Type::I32);
                 if !ty.is_integer() {
                     return Err(error(e.span, "bitwise complement requires an integer"));
                 }
-                let t = visit(operand, Some(ty), info, resolve)?;
+                let t = visit(operand, Some(ty), info, resolve, world, selections)?;
                 adapt(operand, t, ty, info)?;
                 ty
             }
@@ -425,7 +807,7 @@ fn type_check(
                 op: UnaryOp::Negate,
                 operand,
             } => {
-                let ty = established(operand, resolve)?
+                let ty = established(operand, resolve, world)?
                     .or(context.filter(|t| t.is_integer()))
                     .unwrap_or(Type::I32);
                 if !matches!(ty, Type::I32 | Type::I64) {
@@ -441,11 +823,23 @@ fn type_check(
                         ty,
                     });
                 } else {
-                    let t = visit(operand, Some(ty), info, resolve)?;
+                    let t = visit(operand, Some(ty), info, resolve, world, selections)?;
                     adapt(operand, t, ty, info)?;
                 }
                 ty
             }
+            _ => unreachable!("dispatched required expression"),
+        })
+    }
+    fn binary_expression(
+        e: &Expr,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        Ok(match &e.kind {
             ExprKind::Binary { op, left, right } => {
                 let logical = matches!(op, BinaryOp::ShortCircuitAnd | BinaryOp::ShortCircuitOr);
                 let operand = if logical {
@@ -453,14 +847,14 @@ fn type_check(
                 } else {
                     semantic::primitive_operand_type(
                         *op,
-                        established(left, resolve)?,
-                        established(right, resolve)?,
+                        established(left, resolve, world)?,
+                        established(right, resolve, world)?,
                         context,
                         e.span,
                     )?
                 };
-                let a = visit(left, Some(operand), info, resolve)?;
-                let b = visit(right, Some(operand), info, resolve)?;
+                let a = visit(left, Some(operand), info, resolve, world, selections)?;
+                let b = visit(right, Some(operand), info, resolve, world, selections)?;
                 adapt(left, a, operand, info)?;
                 adapt(right, b, operand, info)?;
                 if semantic::integer_operation(*op) {
@@ -469,14 +863,38 @@ fn type_check(
                     Type::Bool
                 }
             }
-            _ => unreachable!("validated eligibility"),
-        };
+            _ => unreachable!("dispatched required expression"),
+        })
+    }
+    // Keep recursive dispatch separate from per-variant temporaries. Required
+    // constructors and arithmetic can compose up to the existing AST boundary.
+    fn visit(
+        e: &Expr,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        let ty = match &e.kind {
+            ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
+                aggregate(e, context, info, resolve, world, selections)
+            }
+            ExprKind::Field { .. } => projection(e, info, resolve, world, selections),
+            ExprKind::Unary { .. } => {
+                unary_expression(e, context, info, resolve, world, selections)
+            }
+            ExprKind::Binary { .. } => {
+                binary_expression(e, context, info, resolve, world, selections)
+            }
+            _ => primitive(e, context, info, resolve, world, selections),
+        }?;
         info.expressions
             .push(semantic::ExpressionType { span: e.span, ty });
         Ok(ty)
     }
     let mut info = semantic::FunctionSemantics::default();
-    let ty = visit(expr, context, &mut info, resolve)?;
+    let ty = visit(expr, context, &mut info, resolve, world, selections)?;
     if let Some(context) = context {
         adapt(expr, ty, context, &mut info)?;
     }
@@ -496,6 +914,45 @@ mod tests {
     }
     fn eval(text: &str, ty: Option<Type>) -> Result<ConstValue, Diagnostic> {
         evaluate(&expr(text), ty, &mut Budget::default())
+    }
+    #[test]
+    fn iterative_projection_preserves_group_visits_selection_and_widening() {
+        let checked = crate::semantic::check(
+            crate::parser::parse("struct S{x:[i32;2]}const C:S=S{x:[20,22]};").unwrap(),
+        )
+        .unwrap();
+        for groups in 0..=3 {
+            let e = expr(&format!(
+                "{}C.x{}[1]",
+                "(".repeat(groups),
+                ")".repeat(groups)
+            ));
+            let mut budget = Budget::default();
+            let mut arena = checked.constant_arena.clone();
+            let mut world = Context {
+                types: Types {
+                    structs: &checked.structs,
+                    arrays: &checked.arrays,
+                },
+                caps: &checked.capabilities,
+                arena: &mut arena,
+            };
+            let value = evaluate_in(
+                &e,
+                Some(Type::I64),
+                &mut budget,
+                &|name| {
+                    assert_eq!(name.text, "C");
+                    Ok(checked.constants[0].value)
+                },
+                &mut world,
+            )
+            .unwrap();
+            assert_eq!(value, ConstValue::I64(22));
+            // Full static tree, independent required index validation/execution,
+            // then selected execution. Each added group pays both visits.
+            assert_eq!(budget.work, 9 + 2 * groups);
+        }
     }
     #[test]
     fn required_typing_and_short_circuit_use_ordinary_semantics() {
@@ -685,6 +1142,8 @@ mod tests {
             let mut budget = Budget::default();
             let mut evaluator = Evaluator {
                 resolve: &unresolved,
+                arena: &mut ValueArena::default(),
+                selections: HashMap::new(),
                 types,
                 widenings: HashMap::from([(left.span, to)]),
                 budget: &mut budget,
@@ -707,6 +1166,8 @@ mod tests {
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
             resolve: &unresolved,
+            arena: &mut ValueArena::default(),
+            selections: HashMap::new(),
             types,
             widenings: HashMap::from([(left.span, Type::I64)]),
             budget: &mut budget,
@@ -812,6 +1273,8 @@ mod tests {
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
             resolve: &unresolved,
+            arena: &mut ValueArena::default(),
+            selections: HashMap::new(),
             types: HashMap::new(),
             widenings: HashMap::new(),
             budget: &mut budget,

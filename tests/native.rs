@@ -1010,3 +1010,38 @@ fn named_values_shadowing_loans_and_eager_bitwise_order_execute() {
     }
     assert_eq!(execute_text("const M:u32=15;const R:u64=M|16;fn f(a:u32)->u64{return a|16;}fn main()->i32{if f(M)==R{return 42;}return 1;}").status.code(),Some(42));
 }
+
+#[test]
+fn aggregate_constants_materialize_independent_native_owners() {
+    for text in [
+        include_str!("../examples/aggregate_constants.cernic"),
+        "struct P{x:i32}const O:P=P{x:20};fn make()->P{return O;}fn take(p:P)->i32{return p.x;}fn main()->i32{var a:P=O;var b:P=make();let p:&mut i32=&mut a.x;let q:&mut i32=&mut b.x;*p=42;*q=22;let c:P=move a;drop b;let d:P=O;if c.x==42&&d.x==20&&take(O)==20{return 42;}return 0;}",
+        "struct P{x:i32}struct L{a:P,b:[P;2]}const V:L=L{a:P{x:10},b:[P{x:20},P{x:22}]};fn make()->P{return V.b[1];}fn main()->i32{var a:P=V.b[1];let b:P=make();a.x=1;var l:L=V;l=V;let n:i32=b.x+l.b[0].x;drop l;let c:L=V;if c.b[1].x==22&&a.x==1{return n;}return 0;}",
+        "struct W{a:u64,b:i64,c:u32}const V:W=W{a:18446744073709551615,b:-9223372036854775808,c:4294967295};fn make()->W{return V;}fn main()->i32{let x:W=make();if x.a==18446744073709551615&&x.b==-9223372036854775808&&x.c==4294967295{return 42;}return 0;}",
+        "const U:unit=();struct Z{u:unit}const Z0:Z=Z{u:()};fn id(u:unit)->unit{return u;}fn make()->Z{return Z0;}fn main()->i32{let z:Z=make();let u:unit=id(z.u);let a:[unit;3]=[U;3];drop a;return 42;}",
+        "const I:[u32;2]=[0,1];fn get(a:&mut [i32;2])->&mut i32 from a[I[1]]{return &mut a[1];}fn main()->i32{var a:[i32;2]=[20,0];let r:&mut i32=get(&mut a);*r=22;return a[0]+a[1];}",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
+}
+#[test]
+fn array_repetition_native_execution_is_zero_or_exactly_once() {
+    for text in [
+        "fn mark(s:&mut i32)->i32{*s=*s+1;return 14;}fn main()->i32{var s:i32=0;let a:[i32;3]=[mark(&mut s);3];if s==1{return a[0]+a[1]+a[2];}return 0;}",
+        "fn mark(s:&mut i32)->i32{*s=*s+1;return 42;}fn main()->i32{var s:i32=0;let a:[i32;1]=[mark(&mut s);1];if s==1{return a[0];}return 0;}",
+        "fn fail()->i32{return 1/0;}fn main()->i32{let a:[i32;0]=[fail();0];return 42;}",
+        "fn consume(x:i32)->i32{return x;}fn main()->i32{let x:i32=42;let a:[i32;0]=[consume(move x);0];return x;}",
+        "fn mark(s:&mut i32)->bool{*s=*s+1;return true;}fn value(b:bool)->i32{if b{return 21;}return 0;}fn main()->i32{var s:i32=0;let a:[i32;2]=[value(false||mark(&mut s));2];if s==1{return a[0]+a[1];}return 0;}",
+        "copy struct P{x:i32}fn make(s:&mut i32)->P{*s=*s+1;return P{x:21};}fn main()->i32{var s:i32=0;var a:[P;2]=[make(&mut s);2];a[0].x=1;if s==1&&a[1].x==21{return 42;}return 0;}",
+        "fn mark(s:&mut i32)->i32{*s=*s+1;return 7;}fn main()->i32{var s:i32=0;let a:[[i32;3];2]=[[mark(&mut s);3];2];if s==1{return a[0][0]+a[0][1]+a[0][2]+a[1][0]+a[1][1]+a[1][2];}return 0;}",
+        "fn take(a:[i32;0])->i32{return 42;}fn mark(s:&mut i32)->i32{*s=0;return 1;}fn main()->i32{var x:i32=20;var y:i32=7;x=take([mark(&mut y);0]);if y==7{return x;}return 0;}",
+    ] {
+        assert_eq!(execute_text(text).status.code(), Some(42), "{text}");
+    }
+    expect_panic(
+        execute_text(
+            "fn fail()->i32{return 1/0;}fn main()->i32{let a:[i32;1]=[fail();1];return a[0];}",
+        ),
+        "division by zero",
+    );
+}
