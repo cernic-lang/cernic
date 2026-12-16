@@ -64,7 +64,7 @@ Immutable typed aggregate nodes retain canonical types and child values. Compile
 
 Each ordinary named constant or constant-rooted projection materializes a fresh value, using existing primitive and aggregate construction IR. Only the selected projected value is constructed. This creates no global owner, declaration initialization, runtime lookup, static promotion or declaration cleanup. Materialized locals enter ordinary ownership, borrowing, replacement and cleanup. Eligible non-Copy values can be materialized repeatedly without making their runtime owners Copy.
 
-Repetition is separately Copy-based: evaluate once for positive counts and never for zero; still type-check at zero and retain all required eligibility/dependency obligations. Calls may appear in ordinary repetition initializers, but required constant calls remain ineligible. Shared borrowing directly from constants, general temporary projections/borrowing, static storage, runtime/field-dependent defaults, aggregate equality, partial ownership and dynamic indexing remain deferred.
+Repetition is separately Copy-based: evaluate once for positive counts and never for zero; still type-check at zero and retain all required eligibility/dependency obligations. Calls may appear in ordinary repetition initializers, but required constant calls remain ineligible. Shared borrowing directly from constants, general temporary projections/borrowing, runtime/field-dependent defaults, aggregate equality, partial ownership and dynamic indexing remain deferred.
 
 ### Aggregate resource accounting
 
@@ -180,3 +180,83 @@ Runtime calls, borrowing/movement within defaults, field-dependent defaults, fun
 parameter defaults, default operators, aggregate update syntax, Optionals and general
 temporary projections remain outside this implementation. This supported boundary
 does not narrow the broader accepted contracts.
+
+## Immutable static storage (v0.17)
+
+Provisional module declarations use `static NAME: Type = required_expression;`.
+Every declaration has an explicit type and initializer, immutable persistent storage,
+and a distinct compilation-local identity. Statics, constants and functions share the
+module value namespace; nominal types remain separate. Locals and parameters may
+shadow a static. Signature origins resolve parameter-first, then to a module static.
+
+Static initialization uses the existing required evaluator, with declared-type context,
+checked intermediate arithmetic and ordinary lossless widening. Eligible non-Copy
+structs are allowed: eligibility is independent of Copy and recursively excludes custom
+destruction and references, including through zero-length arrays. Unit, supported
+primitives, nested structs/arrays, constants, projections, repetition and explicit field
+defaults are supported. Every initializer is validated and evaluated once, even when
+unused. Skipped operands retain eligibility, typing and conservative dependencies;
+only selected arithmetic executes. No runtime constructor or initialization guard exists.
+
+Static tasks share the bounded mixed prerequisite graph with constants, nominal shapes
+and defaults. Shapes never depend on unrelated static initialization. Omitted fields
+contribute precise default prerequisites. Static declarations cannot be value prerequisites:
+direct static reads reject in other static initializers, constants, defaults, lengths,
+indices, repetition counts and assertions, including skipped operands.
+
+`&NAME` and supported field/index paths create shared references to the declaration's
+persistent storage. They do not materialize an owner or consume the declaration.
+Different declarations retain different semantic identities even when their values or
+physical addresses coincide. Direct reads (including `.len`), assignment, move, drop,
+and exclusive borrowing of statics or their projections are unsupported. Grouping does
+not change this. Existing reads through valid shared descriptors remain available:
+primitive/Unit reads and Copy aggregate extraction create ordinary values; non-Copy
+extraction rejects. Descriptor `.len` retains its existing initialization rules.
+
+`fn port() -> &u32 from CONFIG.port { return &CONFIG.port; }` declares an exact static
+origin, not an arbitrary persistent lifetime. Every reachable return must preserve that
+static and canonical path. Borrowed-input forwarding retains the actual caller origin.
+Static results are shared-only. Local descriptors still obey initialization, movement,
+reassignment and retained-parent rules; static lifetime does not extend a local owner's
+lifetime or erase a possible local origin at a join. See [memory](memory.md#immutable-static-origins).
+
+Direct static reads, mutable/local/lazy statics, reference-valued initializers, symbolic
+reference graphs, automatic promotion and public symbol ABI remain deferred. These are
+implementation boundaries, not amendments to the broader CONST-001 contract. The
+absent-Optional default exception and structural Copy rules are unchanged.
+
+### Static resource accounting
+
+All v0.16 limits and units remain. A separate **4096 static declaration-node cap** matches
+the existing constant, nominal and default caps. The combined prerequisite graph can have
+at most 16384 nodes, subject to the unchanged 32768 mixed-edge, 16384 written-constant-edge
+and 262144 shared-work limits. Static collection/discovery, root/completion and edge
+processing use the existing charges. Required parsing, evaluation, arena storage and
+expanded construction remain shared; every static result independently charges the
+262144 expanded declared-result budget, including cached aliases.
+
+Module IR stores complete typed preorder values, bounded to 4096 subobjects per static
+and 262144 cumulatively. It has no arena handles or initializer graph edges. Independent
+validation reconstructs shape from exact types, checks every primitive and child, and
+rejects missing/excess nodes, invalid identities and ineligible types before native use.
+Depth remains 64. Source values may share evaluator data, but each declaration receives
+its own IR value and physical storage charges.
+
+The **1048576-byte cumulative static-data cap** bounds the sum of physical object extents
+on the supported native layout: payload, internal/trailing padding, and minimum aligned
+addressable backing for zero-sized values. This practical 1 MiB cap is independently
+reachable below the declared-value cap (128 distinct arrays of 1024 u64 values), and
+bounds encoder buffers independently of the per-object layout limit. Checked addition
+rejects before allocating each encoded buffer. The same cap is checked during source
+checking and independent IR validation. Inter-object alignment gaps, relocation tables,
+symbol/string tables and object-format overhead are excluded; object count and existing
+compiler budgets provide separate bounds. This cap does not bound the entire object
+file, compilation time or total compiler memory.
+
+Repeated borrowing emits no additional static object and incurs no fresh-materialization
+charge. Each `StaticRef` instruction uses the existing shared generated-IR budget,
+including nonexecuted validation arms. Cleanup reservation, instruction transfers,
+substitutions, removals and excluded terminators retain their previous accounting.
+Malformed IR is subject to the static shape, eligibility, expansion and physical-byte
+checks independently of source-side counters. Resource rejection is a controlled
+compilation diagnostic, never permission to omit data or cleanup.

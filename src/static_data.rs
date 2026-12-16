@@ -1,0 +1,237 @@
+//! Persistent declaration identities and independently checked, flat typed data.
+//! Preorder nodes have no evaluator handles or graph edges. Child counts come
+//! from exact semantic types; cycles and shared executable backing are unrepresentable.
+use crate::{
+    aggregate::{Capabilities, Types},
+    const_eval::ConstValue,
+    constant_values::ValueArena,
+    ir::Constant,
+    semantic::Type,
+    source::Span,
+};
+
+pub const MAX_STATICS: usize = 4096;
+/// Physical object extents, including padding and minimum addressable backing.
+pub const MAX_STATIC_BYTES: usize = 1_048_576;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StaticId(pub usize);
+#[derive(Debug, Clone)]
+pub struct StaticValue {
+    pub ty: Type,
+    /// None denotes an aggregate node, followed by its children in preorder.
+    pub primitive: Option<Constant>,
+}
+#[derive(Debug, Clone)]
+pub struct StaticData {
+    pub id: StaticId,
+    pub name: String,
+    pub ty: Type,
+    pub initializer: Vec<StaticValue>,
+    pub span: Span,
+}
+pub(crate) fn materialize(
+    id: usize,
+    s: &crate::named_constants::EvaluatedStatic,
+    arena: &ValueArena,
+) -> StaticData {
+    let mut initializer = Vec::with_capacity(arena.expanded(s.value));
+    let mut pending = vec![s.value];
+    while let Some(value) = pending.pop() {
+        initializer.push(StaticValue {
+            ty: value.ty(),
+            primitive: match value {
+                ConstValue::Aggregate { .. } => None,
+                _ => Some(value.ir_constant()),
+            },
+        });
+        pending.extend(arena.children(value).iter().rev().copied());
+    }
+    StaticData {
+        id: StaticId(id),
+        name: s.name.clone(),
+        ty: s.ty,
+        initializer,
+        span: s.declaration,
+    }
+}
+pub(crate) fn charge_bytes(total: &mut usize, size: usize) -> Result<(), String> {
+    *total = total
+        .checked_add(size)
+        .filter(|n| *n <= MAX_STATIC_BYTES)
+        .ok_or("cumulative static data resource limit exceeded (1048576 bytes)")?;
+    Ok(())
+}
+pub(crate) fn validate(
+    statics: &[StaticData],
+    types: Types<'_>,
+    caps: &Capabilities,
+) -> Result<(), String> {
+    if statics.len() > MAX_STATICS {
+        return Err("static declaration resource limit exceeded (4096)".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut total_nodes = 0usize;
+    let mut total_bytes = 0;
+    for (id, s) in statics.iter().enumerate() {
+        if s.id != StaticId(id) {
+            return Err("invalid static declaration identity".into());
+        }
+        if !names.insert(&s.name) {
+            return Err("duplicate static declaration".into());
+        }
+        if !types.valid(s.ty) {
+            return Err("invalid static declared type".into());
+        }
+        if let Some(reason) = caps.materialization_error(s.ty, types) {
+            return Err(format!("ineligible static type: {reason}"));
+        }
+        total_nodes = total_nodes
+            .checked_add(s.initializer.len())
+            .filter(|n| *n <= crate::constant_values::MAX_VALUE_UNITS)
+            .ok_or("static initializer subobject resource limit exceeded (262144)")?;
+        if s.initializer.len() > crate::aggregate::MAX_SUBOBJECTS {
+            return Err("static initializer subobject resource limit exceeded (4096)".into());
+        }
+        let mut pending = vec![(s.ty, 0usize)];
+        let mut cursor = 0;
+        while let Some((expected, depth)) = pending.pop() {
+            if depth > crate::aggregate::MAX_DEPTH {
+                return Err("static initializer depth resource limit exceeded (64)".into());
+            }
+            let value = s
+                .initializer
+                .get(cursor)
+                .ok_or("incomplete static initializer")?;
+            cursor += 1;
+            if value.ty != expected {
+                return Err("static initializer type or nominal identity mismatch".into());
+            }
+            if expected.is_aggregate() {
+                if value.primitive.is_some() {
+                    return Err("aggregate static initializer requires children".into());
+                }
+                pending.extend(
+                    types
+                        .children(expected)
+                        .into_iter()
+                        .rev()
+                        .map(|ty| (ty, depth + 1)),
+                );
+            } else {
+                let valid = match (value.primitive, expected) {
+                    (Some(Constant::Integer(n)), Type::I32) => i32::try_from(n).is_ok(),
+                    (Some(Constant::Integer(n)), Type::I64) => i64::try_from(n).is_ok(),
+                    (Some(Constant::Integer(n)), Type::U32) => u32::try_from(n).is_ok(),
+                    (Some(Constant::Integer(n)), Type::U64) => u64::try_from(n).is_ok(),
+                    (Some(Constant::Boolean(_)), Type::Bool)
+                    | (Some(Constant::Unit), Type::Unit) => true,
+                    _ => false,
+                };
+                if !valid {
+                    return Err("invalid static primitive value or encoding".into());
+                }
+            }
+        }
+        if cursor != s.initializer.len() {
+            return Err("excess static initializer children".into());
+        }
+        let layout = crate::native_layout::layout(s.ty, types)?;
+        charge_bytes(&mut total_bytes, layout.size.max(1) as usize)?;
+    }
+    Ok(())
+}
+
+/// Called only for independently validated data; charge before allocating bytes.
+pub(crate) fn encode(
+    s: &StaticData,
+    types: Types<'_>,
+    total: &mut usize,
+    little_endian: bool,
+) -> Result<(Vec<u8>, u64), String> {
+    let layout = crate::native_layout::layout(s.ty, types)?;
+    let size = layout.size.max(1) as usize;
+    charge_bytes(total, size)?;
+    let mut bytes = vec![0; size];
+    for (value, offset) in s
+        .initializer
+        .iter()
+        .filter(|v| !v.ty.is_aggregate())
+        .zip(&layout.offsets)
+    {
+        let mut encoded: Vec<u8> = match (value.primitive, value.ty) {
+            (Some(Constant::Integer(n)), Type::I32 | Type::U32) => {
+                (n as u32).to_le_bytes().to_vec()
+            }
+            (Some(Constant::Integer(n)), Type::I64 | Type::U64) => {
+                (n as u64).to_le_bytes().to_vec()
+            }
+            (Some(Constant::Boolean(b)), Type::Bool) => vec![u8::from(b)],
+            (Some(Constant::Unit), Type::Unit) => vec![],
+            _ => return Err("invalid static data encoding".into()),
+        };
+        if !little_endian {
+            encoded.reverse();
+        }
+        let start = usize::try_from(*offset).map_err(|_| "negative static offset")?;
+        let end = start
+            .checked_add(encoded.len())
+            .ok_or("static extent overflow")?;
+        bytes
+            .get_mut(start..end)
+            .ok_or("static data extent outside object")?
+            .copy_from_slice(&encoded);
+    }
+    Ok((bytes, 1u64 << layout.align_shift))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn static_byte_counter_is_checked_and_has_no_partial_charge() {
+        let mut total = MAX_STATIC_BYTES - 1;
+        charge_bytes(&mut total, 1).unwrap();
+        assert!(charge_bytes(&mut total, 1).is_err());
+        assert_eq!(total, MAX_STATIC_BYTES);
+        let mut total = usize::MAX;
+        assert!(charge_bytes(&mut total, 1).is_err());
+        assert_eq!(total, usize::MAX);
+    }
+    #[test]
+    fn static_encoding_charges_padding_zero_backing_and_target_byte_order() {
+        let types = Types {
+            structs: &[],
+            arrays: &[],
+        };
+        let mut s = StaticData {
+            id: StaticId(0),
+            name: "S".into(),
+            ty: Type::U32,
+            span: Span::new(0, 0),
+            initializer: vec![StaticValue {
+                ty: Type::U32,
+                primitive: Some(Constant::Integer(0x01020304)),
+            }],
+        };
+        let mut total = 0;
+        assert_eq!(
+            encode(&s, types, &mut total, true).unwrap(),
+            (vec![4, 3, 2, 1], 4)
+        );
+        assert_eq!(
+            encode(&s, types, &mut total, false).unwrap(),
+            (vec![1, 2, 3, 4], 4)
+        );
+        assert_eq!(total, 8);
+        s.ty = Type::Unit;
+        s.initializer = vec![StaticValue {
+            ty: Type::Unit,
+            primitive: Some(Constant::Unit),
+        }];
+        assert_eq!(encode(&s, types, &mut total, true).unwrap(), (vec![0], 1));
+        assert_eq!(total, 9);
+        let mut exhausted = MAX_STATIC_BYTES;
+        assert!(encode(&s, types, &mut exhausted, true).is_err());
+        assert_eq!(exhausted, MAX_STATIC_BYTES);
+    }
+}

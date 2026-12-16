@@ -25,6 +25,8 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
         .map_err(|(id, msg)| ValidationError(format!("aggregate #{id}: {msg}")))?;
     let capabilities = crate::aggregate::Capabilities::derive(program.types())
         .map_err(|(id, msg)| ValidationError(format!("struct #{id}: {msg}")))?;
+    crate::static_data::validate(&program.statics, program.types(), &capabilities)
+        .map_err(ValidationError)?;
     // Resolve every contract before any body or call is analyzed (also forward calls).
     for f in &program.functions {
         crate::aggregate::validate_signature(&f.parameters, f.result, &shapes, program.types())
@@ -33,6 +35,7 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
             &f.parameters,
             f.result,
             f.borrowed_return,
+            &program.statics,
             program.types(),
         )
         .map_err(|message| ValidationError(format!("function {}: {message}", f.name)))?;
@@ -67,7 +70,7 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
             require(ty.referent().is_none(), "unsupported aggregate field type")?;
         }
     }
-    let mut names = HashSet::new();
+    let mut names: HashSet<_> = program.statics.iter().map(|s| &s.name).collect();
     for (id, function) in program.functions.iter().enumerate() {
         require(
             destructors.contains(&id)
@@ -172,6 +175,14 @@ fn validate_function(
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::StaticRef { storage, field } => {
+                    let s = program.statics.get(storage.0).ok_or_else(|| {
+                        ValidationError("invalid static-reference identity".into())
+                    })?;
+                    let ty = crate::semantic::projected_type(s.ty, *field, program.types())
+                        .map_err(|e| ValidationError(e.into()))?;
+                    ty.reference(false)
+                }
                 InstructionKind::Length(p) => {
                     let ty = place_type(*p)?;
                     require(

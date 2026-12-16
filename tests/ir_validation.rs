@@ -50,6 +50,7 @@ fn place() -> Place {
 }
 fn base() -> Program {
     Program {
+        statics: vec![],
         arrays: vec![],
         structs: vec![],
         functions: vec![Function {

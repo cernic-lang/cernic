@@ -20,6 +20,15 @@ type Live = BTreeSet<Key>;
 enum Origin {
     Place(usize),
     Parameter(usize),
+    Static(crate::static_data::StaticId),
+}
+impl From<crate::semantic::ReturnOrigin> for Origin {
+    fn from(origin: crate::semantic::ReturnOrigin) -> Self {
+        match origin {
+            crate::semantic::ReturnOrigin::Parameter(p) => Self::Parameter(p),
+            crate::semantic::ReturnOrigin::Static(s) => Self::Static(s),
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Region {
@@ -90,13 +99,14 @@ fn validate_outgoing(
         .borrowed_return
         .ok_or_else(|| error(span, "borrowed return requires an explicit origin contract"))?;
     let required = BTreeSet::from([Region {
-        root: Origin::Parameter(contract.origin_parameter),
+        root: contract.origin.into(),
         field: contract.field,
     }]);
     if ids.is_empty() || ids.iter().any(|id| origins(*id, loans) != required) {
         let actual: BTreeSet<_> = ids.iter().flat_map(|id| origins(*id, loans)).collect();
         let describe = |region: Region| {
             let root = match region.root {
+                Origin::Static(s) => format!("static #{}", s.0),
                 Origin::Parameter(p) => {
                     let name = f
                         .places
@@ -127,7 +137,7 @@ fn validate_outgoing(
             format!(
                 "borrowed return must derive exclusively from declared origin {}; returned {} derives from {actual}",
                 describe(Region {
-                    root: Origin::Parameter(contract.origin_parameter),
+                    root: contract.origin.into(),
                     field: contract.field
                 }),
                 f.result,
@@ -186,7 +196,9 @@ fn forward(
 ) -> bool {
     let mut changed = false;
     let result = match i.kind {
-        InstructionKind::Borrow { .. } | InstructionKind::Parameter(_)
+        InstructionKind::StaticRef { .. }
+        | InstructionKind::Borrow { .. }
+        | InstructionKind::Parameter(_)
             if i.result.is_some_and(|v| v.ty.referent().is_some()) =>
         {
             Set::from([i.result.unwrap().id.0])
@@ -205,14 +217,17 @@ fn forward(
             ref arguments,
         } => {
             if let Some(contract) = program.functions[function.0].borrowed_return {
-                let input = values
-                    .get(&arguments[contract.origin_parameter].0)
-                    .cloned()
-                    .unwrap_or_default();
+                let input = match contract.origin {
+                    crate::semantic::ReturnOrigin::Parameter(p) => {
+                        values.get(&arguments[p].0).cloned().unwrap_or_default()
+                    }
+                    crate::semantic::ReturnOrigin::Static(_) => Set::new(),
+                };
                 let id = i.result.unwrap().id.0;
                 if let Some(loan) = loans.get_mut(&id) {
-                    // Projection or attenuation creates a derived result with the
-                    // transferred argument capability retained as ancestor.
+                    // Static results have a persistent root and no argument parents.
+                    // Parameter projection/attenuation retains the transferred
+                    // argument capability as ancestor.
                     let before = loan.parents.len();
                     loan.parents.extend(input);
                     changed = loan.parents.len() != before;
@@ -391,6 +406,18 @@ pub(crate) fn analyze(
         }
         for i in &block.instructions {
             let loan = match i.kind {
+                InstructionKind::StaticRef { storage, field } => Some(Loan {
+                    mutable: false,
+                    regions: [Region {
+                        root: Origin::Static(storage),
+                        field,
+                    }]
+                    .into(),
+                    field: ProjectionPath::EMPTY,
+                    parents: Set::new(),
+                    parent_place: None,
+                    span: i.span,
+                }),
                 InstructionKind::Borrow {
                     field,
                     place,
@@ -436,26 +463,36 @@ pub(crate) fn analyze(
                 },
                 InstructionKind::Call { function, .. } => {
                     let callee = &program.functions[function.0];
-                    callee
-                        .borrowed_return
-                        .filter(|c| {
-                            !c.field.is_empty()
-                                || matches!(
-                                    (callee.parameters[c.origin_parameter], callee.result),
-                                    (
-                                        Type::Reference { mutable: true, .. },
-                                        Type::Reference { mutable: false, .. }
-                                    )
+                    callee.borrowed_return.and_then(|c| match c.origin {
+                        crate::semantic::ReturnOrigin::Static(storage) => Some(Loan {
+                            mutable: false,
+                            regions: [Region {
+                                root: Origin::Static(storage),
+                                field: c.field,
+                            }]
+                            .into(),
+                            field: ProjectionPath::EMPTY,
+                            parents: Set::new(),
+                            parent_place: None,
+                            span: i.span,
+                        }),
+                        crate::semantic::ReturnOrigin::Parameter(p) => (!c.field.is_empty()
+                            || matches!(
+                                (callee.parameters[p], callee.result),
+                                (
+                                    Type::Reference { mutable: true, .. },
+                                    Type::Reference { mutable: false, .. }
                                 )
-                        })
-                        .map(|c| Loan {
+                            ))
+                        .then_some(Loan {
                             mutable: matches!(callee.result, Type::Reference { mutable: true, .. }),
                             regions: BTreeSet::new(),
                             field: c.field,
                             parents: Set::new(),
                             parent_place: None,
                             span: i.span,
-                        })
+                        }),
+                    })
                 }
                 _ => None,
             };

@@ -23,9 +23,11 @@ mod loan_analysis;
 pub mod lowering;
 mod name_resolution;
 mod named_constants;
+mod native_layout;
 pub mod parser;
 pub mod semantic;
 pub mod source;
+pub mod static_data;
 
 pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagnostics::Diagnostic> {
     let checked = semantic::check(parser::parse(&source.text)?)?;

@@ -139,6 +139,7 @@ pub(crate) fn lower_raw(
     }
     Ok((
         Program {
+            statics: checked.statics.clone(),
             arrays: checked.arrays.clone(),
             functions,
             structs: checked.structs.clone(),
@@ -863,6 +864,18 @@ impl Builder<'_> {
                 expr.span,
             )?,
             ast::ExprKind::Borrow { mutable, operand } => {
+                if let Some(Resolution::StaticField(storage, field)) =
+                    self.records.uses.get(&operand.span)
+                {
+                    return self.emit(
+                        InstructionKind::StaticRef {
+                            storage: *storage,
+                            field: **field,
+                        },
+                        ty,
+                        expr.span,
+                    );
+                }
                 let kind = if let ast::ExprKind::Field { owner, field } =
                     &crate::semantic::ungroup(operand).kind
                 {

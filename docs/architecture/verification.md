@@ -29,3 +29,17 @@ Distinguish modeled safety/lifecycle violations from ordinary application errors
 Testing is not a formal soundness proof. It samples permitted executions and cannot establish all paths, all targets, foreign behavior or concurrency interleavings. The checker must still uphold its static contracts; the machine must not accept weakened language semantics merely to run more examples. Explicit panics follow the specified cleanup boundary rather than being mistaken for leaked ordinary owners.
 
 Use named source fixtures once source execution exists. Preserve useful current generated/exhaustive tests without counting input cases as test functions or reruns as new coverage. Keep an ordinary regression test for each defect. The prior numbered scenarios and acceptance inventories remain historical evidence preserved separately in the original development workspace, outside this repository, not new administrative gates.
+
+## Immutable static evidence
+
+Static-storage tests combine source acceptance/rejection, independently constructed
+malformed module IR, native object inspection and execution. The object tests compare
+explicit expected byte sequences and inspect private symbols, alignment, relocations
+and non-writable flags; linked-image tests also execute loads through static references.
+This distinguishes persistent data emission from constant folding or stack materialization.
+Typed initializer graphs cannot carry compiler-process addresses or evaluator handles.
+
+Executable-level nesting and resource fixtures run in development debug/release and
+MSRV test profiles. Controlled rejections require exit status 1 and the intended diagnostic;
+a compiler crash is never accepted as rejection. Windows evidence does not substitute
+for Linux execution or the separate hosted CI and independent approval gates.

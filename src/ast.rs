@@ -7,6 +7,7 @@ pub struct Name {
 }
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub statics: Vec<StaticDeclaration>,
     pub constants: Vec<ConstantDeclaration>,
     pub assertions: Vec<std::sync::Arc<Expr>>,
     pub functions: Vec<Function>,
@@ -221,6 +222,14 @@ impl Expr {
 
 #[derive(Debug, Clone)]
 pub struct ConstantDeclaration {
+    pub name: Name,
+    pub ty: TypeAnnotation,
+    pub value: std::sync::Arc<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticDeclaration {
     pub name: Name,
     pub ty: TypeAnnotation,
     pub value: std::sync::Arc<Expr>,

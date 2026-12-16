@@ -1,0 +1,31 @@
+const DEFAULT_PORT: u32 = 8080;
+
+struct Config {
+    port: u32 = DEFAULT_PORT,
+    values: [i32; 3] = [10, 20, 42],
+    enabled: bool = true,
+}
+
+static CONFIG: Config = Config {};
+
+fn get_config() -> &Config from CONFIG {
+    return &CONFIG;
+}
+
+fn get_result() -> &i32 from CONFIG.values[2] {
+    return &CONFIG.values[2];
+}
+
+fn identity(value: &i32) -> &i32 from value {
+    return value;
+}
+
+fn main() -> i32 {
+    let config: &Config = get_config();
+    let result: &i32 = identity(get_result());
+
+    if config.port == DEFAULT_PORT && config.enabled && config.values[2] == 42 {
+        return *result;
+    }
+    return 0;
+}

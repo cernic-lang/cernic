@@ -97,7 +97,7 @@ Reference bindings obey ordinary delayed initialization, immutable initializatio
 
 ### Explicit borrowed-return notation
 
-Every reference result requires exactly one `from parameter` or `from parameter.inner.field` clause after its type, including functions with only one input. The name resolves to a borrowed parameter of that function, before bodies are checked. `from` is contextual at this location and remains an ordinary identifier elsewhere. Function parameter lists also accept a trailing comma. Non-reference results cannot carry this clause; multiple origins are rejected.
+Every reference result requires exactly one origin clause after its type, including functions with only one input: `from parameter`, a projected parameter path, or a resolved static origin supported in v0.17. The name resolves before bodies are checked, parameter-first and then to a module static. `from` is contextual at this location and remains an ordinary identifier elsewhere. Function parameter lists also accept a trailing comma. Non-reference results cannot carry this clause; multiple origins are rejected.
 
 ```cernic
 fn identity(value: &i32) -> &i32 from value {
@@ -188,3 +188,22 @@ The [default contract](constants.md#explicit-aggregate-defaults-v016) specifies 
 resolution, mandatory validation, exact omission rules, fresh materialization and
 written-explicit-then-declaration-default completion order. The syntax is provisional;
 it introduces no tuples, implicit defaults, update expressions or Optional syntax.
+
+## Immutable static syntax (v0.17)
+
+```text
+static_declaration = "static" name ":" type "=" required_expression ";"
+return_origin = "from" (borrowed_parameter | static_name) projection*
+```
+
+`static` is contextual only at module declaration position. It remains an identifier
+for functions, types, fields, parameters and locals elsewhere; no new lexer keyword
+reserves those existing names. Local declarations beginning `static NAME: ...` and
+`static mut ...` are rejected. Explicit types and initializers are mandatory.
+
+Shared borrowing accepts a static root with grouping and existing bounded field/fixed-index
+paths: `&CONFIG`, `&((CONFIG.port))`, `&CONFIG.values[2]`. The same paths may appear in
+exact `from` contracts. A parameter of the origin's name takes precedence over a module
+static. Static origins require shared results with the exact projected referent type.
+There are no implicit borrows or direct static value/length queries. See the
+[implemented contract](constants.md#immutable-static-storage-v017).

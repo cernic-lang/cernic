@@ -191,11 +191,35 @@ impl Parser<'_> {
         Ok(())
     }
     fn program(mut self) -> Result<Program, Diagnostic> {
+        let mut statics = Vec::new();
         let mut constants = Vec::new();
         let mut assertions = Vec::new();
         let mut functions = Vec::new();
         let mut structs = Vec::new();
         while !self.at(Kind::Eof) {
+            // Contextual only at module declaration position; existing identifiers survive.
+            if self.at(Kind::Ident)
+                && &self.text[self.current().span.start..self.current().span.end] == "static"
+            {
+                if statics.len() >= crate::static_data::MAX_STATICS {
+                    return Err(self.error("static declaration resource limit exceeded (4096)"));
+                }
+                let start = self.take().span;
+                let name = self.name()?;
+                self.expect(Kind::Colon)?;
+                let ty = self.type_annotation()?;
+                self.expect(Kind::Eq)?;
+                let value = self.required_expression()?;
+                self.required_constants.pop();
+                let end = self.expect(Kind::Semi)?.span;
+                statics.push(StaticDeclaration {
+                    name,
+                    ty,
+                    value,
+                    span: start.through(end),
+                });
+                continue;
+            }
             if self.at(Kind::Const) {
                 if constants.len() >= crate::named_constants::MAX_DECLARATIONS {
                     return Err(self.error("constant declaration resource limit exceeded (4096)"));
@@ -293,6 +317,7 @@ impl Parser<'_> {
             }
         }
         Ok(Program {
+            statics,
             constants,
             assertions,
             functions,

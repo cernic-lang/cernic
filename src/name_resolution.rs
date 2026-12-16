@@ -21,6 +21,10 @@ pub(crate) fn resolve(
         r.annotation(&c.ty);
         r.expression(&c.value);
     }
+    for s in &program.statics {
+        r.annotation(&s.ty);
+        r.expression(&s.value);
+    }
     for a in &program.assertions {
         r.expression(a);
     }

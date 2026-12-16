@@ -54,7 +54,7 @@ cargo +1.97.0 test --locked --all-targets
 
 Do not regenerate lockfiles or change the documented minimum to hide failures. Minimum-version discrepancies require operator review.
 
-The primary smoke scripts build the compiler, check `cernic 0.16.0`, compile all twenty-five examples into temporary directories and directly execute each output. Factorial returns 120, gcd returns 21, and the others (including destruction, cleanup, borrowing, reborrowing borrowed returns, field borrowing and projected returns) return 42. Native destructor trace tests run through the existing production debug/release and MSRV jobs; instrumentation is unavailable in production compiler commands. To run the same Windows smoke check in PowerShell:
+The primary smoke scripts build the compiler, check `cernic 0.17.0`, compile all twenty-six examples into temporary directories and directly execute each output. Factorial returns 120, gcd returns 21, and the others (including destruction, cleanup, borrowing, reborrowing borrowed returns, field borrowing and projected returns) return 42. Native destructor trace tests run through the existing production debug/release and MSRV jobs; instrumentation is unavailable in production compiler commands. To run the same Windows smoke check in PowerShell:
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.99.1-x86_64-pc-windows-msvc'
@@ -89,3 +89,28 @@ These run in the existing debug, release and MSRV test commands. The smoke scrip
 also execute `aggregate_defaults`; `check`, `tokens`, `ast` and `ir` coverage for it
 is persistent in the integration tests. Local verification is separate from the
 independent approval review and hosted CI release gates.
+
+## Native compiler commands
+
+| Host | Toolchain | Status |
+|---|---|---|
+| Windows x86-64 MSVC | Visual Studio C++ Build Tools, Windows SDK and MSVC runtime libraries; discovered automatically | Baseline native compilation and execution verified in hosted CI on Windows Server 2025 with Rust 1.99.1 and 1.97.0 |
+| Linux x86-64 GNU | GCC/Clang-compatible `cc` driver and system development/startup libraries | Baseline native compilation and execution verified in hosted CI on Ubuntu 24.04 with Rust 1.99.1 and 1.97.0 |
+
+Windows GNU, Linux musl, other architectures/OSes and cross-compilation are rejected by the native commands. Frontend commands remain independent of native target support. Cranelift 0.137.1 requires Rust 1.97 or newer. `CERNIC_LINKER` can specify one linker executable path (no shell command or embedded flags): `link.exe` for MSVC or a GCC/Clang compiler driver on Linux. Nothing installs or modifies system toolchains automatically.
+
+Executable builds require a parameterless `main` returning `i32` or `unit`. `hello` and `maximum` return 42; `factorial` returns 120 and `gcd` returns 21. Unit main returns zero. The default output is the source stem in the current directory, with `.exe` on Windows; `-o` uses the exact supplied path. `--emit obj` writes COFF `.obj` on Windows or ELF `.o` on Linux without linking, without requiring main, and without an entry wrapper. These objects are inspection/development artifacts, not a stable library ABI; ordinary executable builds generate the platform entry wrapper.
+
+`run` builds in a temporary directory, inherits stdin/stdout/stderr, propagates program status, and removes temporary artifacts after completion. An ordinary nonzero return is not a compiler error. Windows preserves the i32 exit bit pattern; Unix-like exit codes expose only the low eight bits. Unix abnormal termination is reported and mapped to 128 + signal. On Windows Cernic panic status and recognized system-exception statuses are reported separately; an explicit source return with identical bits is indistinguishable by exit status alone. When invoked through `cargo run`, Cargo itself labels any nonzero program status as an error; invoking `cernic run` directly avoids that Cargo message.
+
+Arithmetic uses explicit overflow/underflow, zero-divisor and signed-division checks. Panic diagnostics identify the operation and source filename/line/column before abort-only termination: `TerminateProcess` with status `0xE043434E` on Windows, `abort`/SIGABRT on Linux. Reporting is best effort using static strings and a system write call; there is no unwinding, stack trace or cleanup guarantee. Signed MIN % -1 returns zero, while MIN / -1 panics, as specified in [primitive arithmetic](docs/spec/types.md#primitive-arithmetic).
+
+Builds stage artifacts and publish only after successful emission/linking. Failed builds leave prior output unchanged and report failure; output aliases of the input source are rejected. `tests/native.rs` compiles actual source, links and runs programs with bounded execution time, including full-width numeric comparisons and panic checks. On supported hosts missing native toolchains fail these tests with an explicit message, rather than counting unavailable execution as a pass. Unsupported hosts do not run the native test module. Generated executables need system runtime components but not the Cernic compiler.
+
+
+For immutable statics, `tests/immutable_statics.rs`, `tests/static_ir.rs` and
+`tests/static_native.rs` cover source behavior, malformed module data, executable
+nesting and resource boundaries, and actual object data/relocations/permissions.
+The smoke scripts include `immutable_statics`, returning 42. Native destructor trace
+coverage includes static returns across local cleanup and cleanup panic. No new
+verification dependencies, toolchains or CI jobs are required.
