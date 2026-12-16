@@ -2,6 +2,26 @@
 
 Start with a concrete implementation objective and a small usable slice. Discuss a genuinely unresolved architectural question when it blocks that objective; otherwise implement, test actual behavior, update the relevant specification, commit, and continue.
 
+## Contribution licensing and certification
+
+Original Cernic software, tools, laboratory material, examples, tests and technical documentation are offered under [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE), at the recipient's choice. Contributions to that material must be available under **both** licenses. Contributions to the explicitly designated [language specification](docs/spec/LICENSE.md) are submitted under CC BY 4.0; reusable source examples there follow the dual software licensing terms. See the [licensing policy](docs/governance/licensing-policy.md) for exact boundaries.
+
+Contributors must have the necessary rights to submit under the applicable licenses. Disclose externally sourced material, its provenance and licensing terms, and preserve relevant copyright, license and attribution notices. Separately licensed material needs explicit identification and operator approval before inclusion. Do not submit material you lack rights to distribute. Contributors retain copyright; no copyright assignment or Contributor License Agreement is required.
+
+### Developer Certificate of Origin
+
+New contributions must carry a sign-off certifying the [Developer Certificate of Origin 1.1](DCO). Read the certificate before adding your sign-off:
+
+```text
+git commit -s -m "Describe contribution"
+```
+
+Git adds a `Signed-off-by: Name <email>` trailer using your configured identity. Use your own accurate identity and sign off only when you can make the certification, including any employer or third-party rights involved. DCO sign-off is a contributor certification, distinct from cryptographic commit signing (`git commit -S`); one does not substitute for the other.
+
+This requirement is prospective. Historical commits need no retroactive sign-off and shared history must not be rewritten for this adoption. No mandatory CI enforcement or GitHub app is introduced. The [future DCO recommendation](docs/governance/dco-enforcement.md) describes activation choices requiring operator approval.
+
+The existing development workflow below continues to govern architectural decisions, specification changes, compiler work, regressions, laboratory experiments, formatting, strict Clippy, MSRV, documentation and review. Licensing does not relax those requirements or authorize a commit, merge or release without the applicable approval.
+
 ## Make a change
 
 1. Identify the behavior to add or correct and its authoritative subject document.
