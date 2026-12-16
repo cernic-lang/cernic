@@ -19,6 +19,7 @@ pub struct BlockId(pub usize);
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub statics: Vec<crate::static_data::StaticData>,
     pub arrays: Vec<crate::semantic::ArrayType>,
     pub functions: Vec<Function>,
     pub structs: Vec<crate::semantic::StructType>,
@@ -109,6 +110,10 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    StaticRef {
+        storage: crate::static_data::StaticId,
+        field: ProjectionPath,
+    },
     /// Type-derived length. Checks descriptor state, but never uses its capability.
     Length(PlaceId),
     Array {
@@ -264,6 +269,13 @@ impl fmt::Display for ValidatedProgram {
 }
 impl fmt::Display for Program {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for s in &self.statics {
+            writeln!(
+                f,
+                "static #{} {}: {} = {:?}",
+                s.id.0, s.name, s.ty, s.initializer
+            )?;
+        }
         for (id, structure) in self.structs.iter().enumerate() {
             writeln!(
                 f,
@@ -292,7 +304,10 @@ impl fmt::Display for Program {
             }
             write!(f, ") -> {}", function.result)?;
             if let Some(contract) = function.borrowed_return {
-                write!(f, " from arg{}", contract.origin_parameter)?;
+                match contract.origin {
+                    crate::semantic::ReturnOrigin::Parameter(p) => write!(f, " from arg{p}")?,
+                    crate::semantic::ReturnOrigin::Static(s) => write!(f, " from static#{}", s.0)?,
+                }
                 if !contract.field.is_empty() {
                     write!(f, "{}", contract.field)?;
                 }
@@ -334,6 +349,9 @@ impl fmt::Display for Program {
                                 if *mutable { "_mut" } else { "" },
                                 place.0
                             )
+                        }
+                        InstructionKind::StaticRef { storage, field } => {
+                            format!("static_ref #{}{}", storage.0, field)
                         }
                         InstructionKind::Reborrow {
                             field,

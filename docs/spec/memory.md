@@ -146,3 +146,29 @@ An authorized initialized whole value, contained Copy aggregate or Copy referent
 Explicit movement and destruction of Copy bindings still vacate them and preserve immutable initialization history. Partial moves, partial destruction, aggregate-subobject replacement and movement out of references remain unsupported. Whole-object self-copy assignment is permitted when authorized; self-move remains rejected. Restricted destructor receivers still support only primitive inspection; aggregate receiver copying is deferred. Named array length queries retain their v0.11 type-only boundary and differ from initialized Copy reads.
 
 Tuple and closure Copy, generic conditional capability bounds and automatic expensive-copy warnings remain unimplemented. No size threshold changes Copy eligibility, and no user-defined Copy method or bytewise-copy guarantee is introduced.
+
+## Immutable static origins
+
+Version 0.17 adds explicit persistent immutable storage roots. A shared borrow of a
+static or its supported projected subobject retains exact declaration and semantic
+path identity. Persistent storage is neither a scoped owner nor a constant materialization.
+A local descriptor ending does not invalidate it; no static ownership, replacement,
+occupancy flag or shutdown cleanup is introduced.
+
+Resolved return contracts distinguish borrowed parameters from static declarations.
+A static contract authorizes only the exact named static/path, with shared access and
+identical referent type. Copies, moves, reassignment, branches, loops, reborrows and
+calls preserve possible origins. Borrowed-input calls propagate actual static origins;
+static-origin calls acquire no invented input dependency. Different statics and sibling
+paths never satisfy each other's exact contracts, including zero-sized subobjects.
+
+Persistent roots do not bypass descriptor state or retained-parent restrictions.
+An ordinary parent descriptor still cannot end while a retained descendant needs it,
+except for the existing already-validated outgoing-reference treatment. Possible local
+or incoming-parameter origins remain distinct and must satisfy their own lifetime and
+return obligations. Cleanup of unrelated owners, outgoing-reference liveness and
+abort-only failure retain the established rules. Static lifetime is not thread safety.
+
+Direct static extraction and mutation are unsupported. Reads through valid shared
+references use existing Copy authorization; static origin grants no additional Copy,
+exclusive permission, region, pointer arithmetic or broader temporary lifetime.

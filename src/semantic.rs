@@ -117,8 +117,14 @@ pub struct Signature {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BorrowedReturnContract {
-    pub origin_parameter: usize,
+    pub origin: ReturnOrigin,
     pub field: ProjectionPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnOrigin {
+    Parameter(usize),
+    Static(crate::static_data::StaticId),
 }
 
 pub(crate) fn projected_type(
@@ -179,6 +185,7 @@ pub(crate) fn validate_return_contract(
     parameters: &[Type],
     result: Type,
     contract: Option<BorrowedReturnContract>,
+    statics: &[crate::static_data::StaticData],
     types: Types<'_>,
 ) -> Result<(), &'static str> {
     let Type::Reference { mutable, to } = result else {
@@ -189,8 +196,23 @@ pub(crate) fn validate_return_contract(
         };
     };
     let contract = contract.ok_or("borrowed return requires an explicit 'from' origin contract")?;
+    let parameter = match contract.origin {
+        ReturnOrigin::Static(id) => {
+            let storage = statics
+                .get(id.0)
+                .ok_or("invalid static return origin identity")?;
+            if mutable {
+                return Err("static return origin permits shared results only");
+            }
+            if projected_type(storage.ty, contract.field, types)? != to.ty() {
+                return Err("borrowed return referent must match its static origin");
+            }
+            return Ok(());
+        }
+        ReturnOrigin::Parameter(p) => p,
+    };
     let input = parameters
-        .get(contract.origin_parameter)
+        .get(parameter)
         .ok_or("invalid borrowed return origin parameter index")?;
     let Type::Reference {
         mutable: input_mutable,
@@ -222,6 +244,8 @@ pub struct Scope {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
+    Static(crate::static_data::StaticId),
+    StaticField(crate::static_data::StaticId, Box<ProjectionPath>),
     Constant(usize),
     ConstantField(usize, Box<ProjectionPath>),
     Function(usize),
@@ -284,6 +308,7 @@ pub struct ArrayType {
 }
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
+    pub statics: Vec<crate::static_data::StaticData>,
     pub constants: Vec<crate::named_constants::NamedConstant>,
     pub defaults: HashMap<(usize, usize), crate::const_eval::ConstValue>,
     pub constant_arena: crate::constant_values::ValueArena,
@@ -322,6 +347,12 @@ pub(crate) fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnosti
 }
 
 pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
+    if syntax.statics.len() > crate::static_data::MAX_STATICS {
+        return Err(error(
+            Span::new(0, 0),
+            "static declaration resource limit exceeded (4096)",
+        ));
+    }
     let mut module = HashMap::new();
     for (id, c) in syntax.constants.iter().enumerate() {
         if module
@@ -334,6 +365,20 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             ));
         }
     }
+    for (id, s) in syntax.statics.iter().enumerate() {
+        if module
+            .insert(
+                s.name.text.clone(),
+                Resolution::Static(crate::static_data::StaticId(id)),
+            )
+            .is_some()
+        {
+            return Err(error(
+                s.name.span,
+                format!("duplicate static/value declaration '{}'", s.name.text),
+            ));
+        }
+    }
     for (id, f) in syntax.functions.iter().enumerate() {
         if f.destructor.is_some() {
             continue;
@@ -341,16 +386,21 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         if let Some(old) = module.insert(f.name.text.clone(), Resolution::Function(id)) {
             return Err(error(
                 f.name.span,
-                if matches!(old, Resolution::Constant(_)) {
-                    format!("constant/function name collision '{}'", f.name.text)
-                } else {
-                    format!("duplicate function '{}'", f.name.text)
+                match old {
+                    Resolution::Constant(_) => {
+                        format!("constant/function name collision '{}'", f.name.text)
+                    }
+                    Resolution::Static(_) => {
+                        format!("static/function name collision '{}'", f.name.text)
+                    }
+                    _ => format!("duplicate function '{}'", f.name.text),
                 },
             ));
         }
     }
     let resolutions = crate::name_resolution::resolve(&syntax, &module)?;
     let prepared = crate::named_constants::evaluate(&syntax, &resolutions)?;
+    let static_values = prepared.statics;
     let named = prepared.named;
     let arena = prepared.arena;
     let defaults = prepared.defaults;
@@ -382,6 +432,24 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             msg,
         )
     })?;
+    let mut static_bytes = 0;
+    for storage in &static_values {
+        let layout = crate::native_layout::layout(
+            storage.ty,
+            Types {
+                structs: &structs,
+                arrays: &arrays,
+            },
+        )
+        .map_err(|e| error(storage.declaration, e))?;
+        crate::static_data::charge_bytes(&mut static_bytes, layout.size.max(1) as usize)
+            .map_err(|e| error(storage.declaration, e))?;
+    }
+    let statics: Vec<_> = static_values
+        .iter()
+        .enumerate()
+        .map(|(id, s)| crate::static_data::materialize(id, s, &arena))
+        .collect();
     let mut signatures = Vec::new();
     for function in &syntax.functions {
         let borrowed_return = function
@@ -392,8 +460,13 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
                     .parameters
                     .iter()
                     .position(|p| p.name.text == origin.text)
-                    .map(|origin_parameter| BorrowedReturnContract {
-                        origin_parameter,
+                    .map(ReturnOrigin::Parameter)
+                    .or_else(|| match module.get(&origin.text) {
+                        Some(Resolution::Static(id)) => Some(ReturnOrigin::Static(*id)),
+                        _ => None,
+                    })
+                    .map(|origin| BorrowedReturnContract {
+                        origin,
                         field: ProjectionPath::EMPTY,
                     })
                     .ok_or_else(|| {
@@ -409,13 +482,17 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             let contract = borrowed_return
                 .as_mut()
                 .ok_or_else(|| error(function.span, "projected return requires an origin"))?;
-            let input = annotations[&function.parameters[contract.origin_parameter].ty.span];
-            let mut ty = input.referent().ok_or_else(|| {
-                error(
-                    function.span,
-                    "projected return requires a borrowed nominal struct input",
-                )
-            })?;
+            let mut ty = match contract.origin {
+                ReturnOrigin::Parameter(p) => annotations[&function.parameters[p].ty.span]
+                    .referent()
+                    .ok_or_else(|| {
+                        error(
+                            function.span,
+                            "projected return requires a borrowed nominal struct input",
+                        )
+                    })?,
+                ReturnOrigin::Static(id) => statics[id.0].ty,
+            };
             for field in &function.return_field {
                 let (step, next) = resolve_projection(
                     ty,
@@ -460,6 +537,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             &signature.parameters,
             signature.result,
             borrowed_return,
+            &statics,
             Types {
                 structs: &structs,
                 arrays: &arrays,
@@ -495,6 +573,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     let mut materialization_work = 0;
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
+            statics: &statics,
             arena: &arena,
             defaults: &defaults,
             shapes: &shapes,
@@ -532,6 +611,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
         functions.push(checker.info);
     }
     Ok(CheckedProgram {
+        statics,
         constants: named,
         constant_arena: arena,
         defaults,
@@ -569,6 +649,7 @@ impl Flow {
     }
 }
 struct Checker<'a> {
+    statics: &'a [crate::static_data::StaticData],
     defaults: &'a HashMap<(usize, usize), crate::const_eval::ConstValue>,
     arena: &'a crate::constant_values::ValueArena,
     shapes: &'a [crate::aggregate::Shape],
@@ -613,6 +694,36 @@ impl<'a> ProjectionChain<'a> {
     }
 }
 impl Checker<'_> {
+    fn static_borrow(&mut self, operand: &Expr, mutable: bool) -> Result<Option<Type>, Diagnostic> {
+        let chain = ProjectionChain::collect(operand, None)?;
+        let ExprKind::Name(name) = &ungroup(chain.base).kind else {
+            return Ok(None);
+        };
+        let Some(Resolution::Static(id)) = self.resolutions.get(&name.span) else {
+            return Ok(None);
+        };
+        if mutable {
+            return Err(error(
+                operand.span,
+                "exclusive borrowing of immutable static storage is forbidden",
+            ));
+        }
+        let mut ty = self.statics[id.0].ty;
+        let mut path = ProjectionPath::EMPTY;
+        for field in chain.projections.into_iter().rev() {
+            let (step, next) = resolve_projection(ty, field, self.types(), self.constants)?;
+            path = path
+                .append(ProjectionPath::step(step))
+                .map_err(|e| error(field.span, e))?;
+            ty = next;
+        }
+        self.info.uses.push(ResolvedUse {
+            span: operand.span,
+            target: Resolution::StaticField(*id, Box::new(path)),
+        });
+        Ok(ty.reference(false))
+    }
+
     fn constant_value(
         &self,
         expr: &Expr,
@@ -852,6 +963,10 @@ impl Checker<'_> {
     fn local(&self, name: &Name) -> Result<usize, Diagnostic> {
         match self.resolutions.get(&name.span) {
             Some(Resolution::Local(id)) => Ok(*id),
+            Some(Resolution::Static(_)) => Err(error(
+                name.span,
+                "direct static reads, assignment, move and drop are unsupported; use an explicit shared borrow",
+            )),
             Some(Resolution::Constant(_)) => Err(error(
                 name.span,
                 "named constant is a value, not a local place; direct assignment, move, drop and borrowing are unsupported",
@@ -1392,6 +1507,9 @@ impl Checker<'_> {
     fn place_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         Ok(match &expr.kind {
             ExprKind::Borrow { mutable, operand } => {
+                if let Some(ty) = self.static_borrow(operand, *mutable)? {
+                    return Ok(ty);
+                }
                 let base = if let ExprKind::Field { owner, field } = &ungroup(operand).kind {
                     let (local, index, ty) = self.field(owner, field)?;
                     self.field_permission(local, *mutable, operand.span)?;

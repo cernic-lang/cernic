@@ -668,3 +668,23 @@ fn zero_repetition_with_defaulted_destructor_arguments_has_no_execution_effects(
     assert!(output.status.success());
     assert_eq!(events, [7]);
 }
+
+#[test]
+fn static_reference_returns_preserve_local_cleanup_and_abort_delivery() {
+    let (events, output) = native(
+        "static S:i32=42;struct R{id:i32}drop R(self){record(self.id);}fn record(id:i32)->unit{return;}fn main()->unit{var n:i32=0;while n<2{let r:R=R{id:n};let p:&i32=&S;record(*p);n=n+1;}return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [42, 0, 42, 1]);
+    let (events, output) = native(
+        "static S:i32=42;struct R{id:i32}drop R(self){record(self.id);}fn record(id:i32)->unit{return;}fn get(early:bool)->&i32 from S{let a:R=R{id:1};{let b:R=R{id:2};if early{return &S;}}let c:R=R{id:3};return &S;}fn main()->unit{let a:&i32=get(true);record(*a);let b:&i32=get(false);record(*b);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 42, 2, 3, 1, 42]);
+    let (events, output) = native(
+        "static S:i32=42;struct R{id:i32}drop R(self){record(self.id);let bad:i32=1/0;}fn record(id:i32)->unit{return;}fn get()->&i32 from S{let a:R=R{id:7};return &S;}fn main()->unit{let r:&i32=get();record(*r);return;}",
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Cernic panic"));
+    assert_eq!(events, [7]);
+}

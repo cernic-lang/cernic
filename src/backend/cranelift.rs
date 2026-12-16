@@ -1,4 +1,5 @@
 use crate::aggregate::{ProjectionPath, ProjectionStep, Types};
+use crate::native_layout::{Layout, layout};
 use crate::{
     ir,
     semantic::Type,
@@ -180,6 +181,29 @@ pub fn object(
         .map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(object);
     let runtime = runtime(&mut module)?;
+    let mut static_ids = Vec::new();
+    let mut static_bytes = 0;
+    for storage in &program.program().statics {
+        let (bytes, alignment) = crate::static_data::encode(
+            storage,
+            program.program().types(),
+            &mut static_bytes,
+            module.isa().endianness() == cl::Endianness::Little,
+        )?;
+        let id = module
+            .declare_data(
+                &format!("__cernic_static_{}", storage.id.0),
+                Linkage::Local,
+                false,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut data = DataDescription::new();
+        data.define(bytes.into_boxed_slice());
+        data.set_align(alignment);
+        module.define_data(id, &data).map_err(|e| e.to_string())?;
+        static_ids.push(id);
+    }
     let mut ids = Vec::new();
     for (id, f) in program.program().functions.iter().enumerate() {
         let sig = signature(&module, &f.parameters, f.result, program.program().types());
@@ -193,7 +217,11 @@ pub fn object(
         lower_function(
             &mut module,
             &runtime,
-            &ids,
+            &Symbols {
+                functions: &ids,
+                data: &static_ids,
+                storage: &program.program().statics,
+            },
             ids[index],
             function,
             source,
@@ -246,109 +274,6 @@ pub fn object(
 }
 
 // Internal addressable layout, independent of the aggregate return scratch ABI.
-struct Layout {
-    offsets: Vec<i32>,
-    field_offsets: Vec<i32>,
-    starts: Vec<usize>,
-    size: u32,
-    align_shift: u8,
-}
-fn layout(ty: Type, structs: Types<'_>) -> Result<Layout, String> {
-    if !ty.is_aggregate() {
-        let size = machine_type(ty).map_or(0, |t| t.bytes());
-        return Ok(Layout {
-            offsets: vec![0],
-            field_offsets: vec![],
-            starts: vec![],
-            size,
-            align_shift: size.max(1).trailing_zeros() as u8,
-        });
-    }
-    if let Type::Array(a) = ty {
-        let a = structs.arrays[a];
-        let child = layout(a.element, structs)?;
-        let alignment = 1u32 << child.align_shift;
-        let size = u32::try_from(a.length)
-            .map_err(|_| "array length too large")?
-            .checked_mul(child.size)
-            .ok_or("array layout too large")?;
-        let size = size.max(alignment); // Minimum aligned storage for a zero-extent root/subobject.
-        if size > crate::aggregate::MAX_LAYOUT_BYTES {
-            return Err("native aggregate layout resource limit exceeded".into());
-        }
-        let mut offsets = Vec::new();
-        for index in 0..a.length {
-            let base = u32::try_from(index)
-                .map_err(|_| "array index too large")?
-                .checked_mul(child.size)
-                .ok_or("array offset too large")?;
-            for offset in &child.offsets {
-                offsets.push(
-                    i32::try_from(base)
-                        .map_err(|_| "array offset too large")?
-                        .checked_add(*offset)
-                        .ok_or("array offset too large")?,
-                );
-            }
-        }
-        return Ok(Layout {
-            offsets,
-            field_offsets: vec![],
-            starts: vec![],
-            size,
-            align_shift: child.align_shift,
-        });
-    }
-    let children = structs.children(ty);
-    let mut offset = 0u32;
-    let mut alignment = 1u32;
-    let mut offsets = Vec::new();
-    let mut field_offsets = Vec::new();
-    let mut starts = Vec::new();
-    for ty in &children {
-        let child = layout(*ty, structs)?;
-        let align = 1u32 << child.align_shift;
-        alignment = alignment.max(align);
-        offset = offset
-            .checked_add(align - 1)
-            .ok_or("addressable layout too large")?
-            & !(align - 1);
-        starts.push(offsets.len());
-        field_offsets.push(i32::try_from(offset).map_err(|_| "addressable offset too large")?);
-        for child_offset in child.offsets {
-            offsets.push(
-                i32::try_from(offset)
-                    .map_err(|_| "addressable offset too large")?
-                    .checked_add(child_offset)
-                    .ok_or("addressable offset too large")?,
-            );
-        }
-        offset = offset
-            .checked_add(child.size)
-            .ok_or("addressable layout too large")?;
-    }
-    let size = offset
-        .max(1)
-        .checked_add(alignment - 1)
-        .ok_or("addressable layout too large")?
-        & !(alignment - 1);
-    if size > crate::aggregate::MAX_LAYOUT_BYTES {
-        return Err("native aggregate layout resource limit exceeded".into());
-    }
-    for (index, ty) in children.iter().enumerate() {
-        if *ty == Type::Unit {
-            field_offsets[index] = field_offsets[index].min((size - 1) as i32);
-            offsets[starts[index]] = field_offsets[index];
-        }
-    }
-    Ok(Layout {
-        offsets,
-        field_offsets,
-        starts,
-        size,
-        align_shift: alignment.trailing_zeros() as u8,
-    })
-}
 fn projection(
     mut ty: Type,
     path: ProjectionPath,
@@ -471,15 +396,22 @@ fn destroy_place(
     }
 }
 
+struct Symbols<'a> {
+    functions: &'a [FuncId],
+    data: &'a [cranelift_module::DataId],
+    storage: &'a [crate::static_data::StaticData],
+}
 fn lower_function(
     module: &mut ObjectModule,
     runtime: &Runtime,
-    ids: &[FuncId],
+    symbols: &Symbols<'_>,
     id: FuncId,
     f: &ir::Function,
     source: &Source,
     structs: Types<'_>,
 ) -> Result<(), String> {
+    let ids = symbols.functions;
+    let statics = (symbols.data, symbols.storage);
     let capabilities =
         crate::aggregate::Capabilities::derive(structs).expect("validated capabilities");
     let mut ctx = module.make_context();
@@ -831,6 +763,15 @@ fn lower_function(
                     Some(b.ins().iconst(types::I64, structs.arrays[a].length as i64))
                 }
 
+                ir::InstructionKind::StaticRef { storage, field } => {
+                    let global = module.declare_data_in_func(statics.0[storage.0], b.func);
+                    let ptr = b
+                        .ins()
+                        .symbol_value(module.target_config().pointer_type(), global);
+                    let offset =
+                        projection(statics.1[storage.0].ty, *field, structs, &struct_layouts).0;
+                    Some(b.ins().iadd_imm_s(ptr, i64::from(offset)))
+                }
                 ir::InstructionKind::Borrow { place, field, .. } => {
                     let offset =
                         projection(f.places[place.0].ty, *field, structs, &struct_layouts).0;

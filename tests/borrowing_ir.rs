@@ -1,4 +1,11 @@
 //! Hand-built IR: none of these fixtures depends on source lowering.
+use cernic::semantic::ReturnOrigin;
+fn parameter_origin(origin: ReturnOrigin) -> usize {
+    match origin {
+        ReturnOrigin::Parameter(p) => p,
+        _ => panic!("parameter fixture"),
+    }
+}
 use cernic::{
     ir::*,
     ir_validation::validate,
@@ -78,6 +85,7 @@ fn place(ty: Type) -> Place {
 }
 fn base(mutable: bool) -> Program {
     Program {
+        statics: vec![],
         arrays: vec![],
         structs: vec![],
         functions: vec![Function {
@@ -129,7 +137,7 @@ fn nested_fixture(mut p: Program) -> Program {
     };
     for f in &mut p.functions {
         if let Some(contract) = &mut f.borrowed_return
-            && f.parameters[contract.origin_parameter].referent() == Some(Type::Struct(0))
+            && f.parameters[parameter_origin(contract.origin)].referent() == Some(Type::Struct(0))
         {
             extend(&mut contract.field);
         }
@@ -224,7 +232,7 @@ fn array_fixture(mut p: Program) -> Program {
     };
     for f in &mut p.functions {
         if let Some(c) = &mut f.borrowed_return
-            && f.parameters[c.origin_parameter].referent() == Some(Type::Struct(0))
+            && f.parameters[parameter_origin(c.origin)].referent() == Some(Type::Struct(0))
         {
             path(&mut c.field);
         }
@@ -723,7 +731,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
     f.places.push(parameter);
     f.borrowed_return = Some(cernic::semantic::BorrowedReturnContract {
         field: cernic::aggregate::ProjectionPath::EMPTY,
-        origin_parameter: 0,
+        origin: ReturnOrigin::Parameter(0),
     });
     f.blocks[0].instructions.pop();
     f.blocks[0]
@@ -1077,7 +1085,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
         result,
         borrowed_return: Some(cernic::semantic::BorrowedReturnContract {
             field: cernic::aggregate::ProjectionPath::EMPTY,
-            origin_parameter: 0,
+            origin: ReturnOrigin::Parameter(0),
         }),
         places: vec![parameter],
         scopes: vec![Scope {
@@ -1112,6 +1120,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
 }
 fn returning_program(mutable: bool) -> Program {
     Program {
+        statics: vec![],
         arrays: vec![],
         functions: vec![returned_function(mutable, false)],
         structs: vec![],
@@ -1137,11 +1146,7 @@ fn raw_return_contracts_and_actual_origins_are_independent() {
         bad.functions[0].borrowed_return = None;
         rejects(&bad, "borrowed return requires");
         let mut bad = p.clone();
-        bad.functions[0]
-            .borrowed_return
-            .as_mut()
-            .unwrap()
-            .origin_parameter = 1;
+        bad.functions[0].borrowed_return.as_mut().unwrap().origin = ReturnOrigin::Parameter(1);
         rejects(&bad, "parameter index");
         let mut bad = p.clone();
         bad.functions[0].parameters[0] = Type::I32;
@@ -1587,11 +1592,8 @@ fn post_exit_reference_uses_preserve_outgoing_liveness_and_consumption() {
 fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
     for mutable in [false, true] {
         let mut p = returning_program(mutable);
-        p.functions[0]
-            .borrowed_return
-            .as_mut()
-            .unwrap()
-            .origin_parameter = usize::MAX;
+        p.functions[0].borrowed_return.as_mut().unwrap().origin =
+            ReturnOrigin::Parameter(usize::MAX);
         rejects(&p, "parameter index");
     }
     // Exact referent identity is checked from raw types, including unit and
@@ -1607,6 +1609,7 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
     ] {
         for (input_mutable, result_mutable) in [(false, false), (true, true), (true, false)] {
             let mut p = Program {
+                statics: vec![],
                 arrays: vec![],
                 functions: vec![returned_function(
                     input_mutable,
@@ -1807,6 +1810,7 @@ fn projected_function(mutable: bool, output_mutable: bool) -> Function {
 fn raw_projected_signature_and_actual_return_region() {
     for (input, output) in [(false, false), (true, false), (true, true)] {
         let p = Program {
+            statics: vec![],
             arrays: vec![],
             structs: vec![point_type()],
             functions: vec![projected_function(input, output)],
@@ -1834,6 +1838,7 @@ fn raw_projected_signature_and_actual_return_region() {
         deep_rejects(&bad, "contract");
     }
     let mut p = Program {
+        statics: vec![],
         arrays: vec![],
         structs: vec![point_type()],
         functions: vec![projected_function(false, false)],
@@ -1844,7 +1849,7 @@ fn raw_projected_signature_and_actual_return_region() {
     p.functions[0].parameters.push(sr(false));
     p.functions[0].result = r(true);
     p.functions[0].borrowed_return = Some(cernic::semantic::BorrowedReturnContract {
-        origin_parameter: 0,
+        origin: ReturnOrigin::Parameter(0),
         field: cernic::aggregate::ProjectionPath::single(0),
     });
     // Shared input cannot contract an exclusive result even before body validation.
@@ -2256,6 +2261,7 @@ fn projected_scope_instances_and_entry_capabilities_do_not_revive() {
     p.functions[0].blocks[1].instructions.insert(6, last);
     deep_accepts(&p);
     let mut p = Program {
+        statics: vec![],
         arrays: vec![],
         structs: vec![point_type()],
         functions: vec![projected_function(true, true)],
@@ -2275,6 +2281,7 @@ fn recursive_owner() -> Program {
     receiver.kind = PlaceKind::Receiver;
     receiver.mutable = false;
     Program {
+        statics: vec![],
         arrays: vec![],
         structs: vec![
             cernic::semantic::StructType {
@@ -2555,6 +2562,7 @@ fn raw_nested_graphs_and_expansion_limits_precede_body_analysis() {
         destructor: None,
     };
     let mut p = Program {
+        statics: vec![],
         arrays: vec![],
         functions: vec![],
         structs: vec![structure(
@@ -2718,6 +2726,7 @@ fn raw_intermediate_aggregate_reborrows_compose_relative_paths() {
         .ty = Type::Struct(1);
     rejects(&bad, "aggregate field extraction");
     let mut p = nested_fixture(Program {
+        statics: vec![],
         arrays: vec![],
         structs: vec![point_type()],
         functions: vec![projected_function(true, true)],
@@ -2758,6 +2767,7 @@ fn array_owner() -> Program {
 fn raw_array_tables_require_canonical_valid_acyclic_bounded_types() {
     use cernic::semantic::ArrayType as A;
     let mut p = Program {
+        statics: vec![],
         structs: vec![],
         functions: vec![],
         arrays: vec![A {
@@ -3155,6 +3165,7 @@ fn raw_typed_index_paths_reject_kind_bounds_and_parent_expansion() {
 #[test]
 fn raw_copy_declarations_require_independent_capability_validation() {
     let mut p = Program {
+        statics: vec![],
         structs: vec![point_type()],
         arrays: vec![],
         functions: vec![],

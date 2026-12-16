@@ -20,12 +20,23 @@ pub struct NamedConstant {
     pub value: ConstValue,
     pub declaration: Span,
 }
+#[derive(Debug, Clone)]
+pub(crate) struct EvaluatedStatic {
+    pub name: String,
+    pub ty: Type,
+    pub value: ConstValue,
+    pub declaration: Span,
+}
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
 }
 pub(crate) fn constant_id(n: &Name, uses: &HashMap<Span, Resolution>) -> Result<usize, Diagnostic> {
     match uses.get(&n.span) {
         Some(Resolution::Constant(id)) => Ok(*id),
+        Some(Resolution::Static(_)) => Err(error(
+            n.span,
+            "direct static value reads are unsupported in required expressions",
+        )),
         Some(Resolution::Local(_)) => Err(error(
             n.span,
             format!(
@@ -46,6 +57,7 @@ pub(crate) fn constant_id(n: &Name, uses: &HashMap<Span, Resolution>) -> Result<
 
 pub(crate) struct Prepared {
     pub named: Vec<NamedConstant>,
+    pub statics: Vec<EvaluatedStatic>,
     pub defaults: HashMap<(usize, usize), ConstValue>,
     pub arena: ValueArena,
     pub structs: Vec<StructType>,
@@ -333,7 +345,14 @@ pub(crate) fn evaluate(
             }
         }
     }
-    let mut edges = vec![Vec::new(); default_base + defaults.len()];
+    if p.statics.len() > crate::static_data::MAX_STATICS {
+        return Err(error(
+            Span::new(0, 0),
+            "static declaration resource limit exceeded (4096)",
+        ));
+    }
+    let static_base = default_base + defaults.len();
+    let mut edges = vec![Vec::new(); static_base + p.statics.len()];
     let mut type_edges = vec![0usize; edges.len()];
     let spans: Vec<_> = p
         .constants
@@ -345,6 +364,7 @@ pub(crate) fn evaluate(
                 .iter()
                 .map(|&(s, f)| p.structs[s].fields[f].name.span),
         )
+        .chain(p.statics.iter().map(|s| s.name.span))
         .collect();
     // Format only the bounded diagnostic path, rather than duplicating a possibly
     // long nominal name for every default in an otherwise valid compilation.
@@ -353,6 +373,8 @@ pub(crate) fn evaluate(
             p.constants[id].name.text.clone()
         } else if id < default_base {
             p.structs[id - count].name.text.clone()
+        } else if id >= static_base {
+            p.statics[id - static_base].name.text.clone()
         } else {
             let (s, f) = defaults[id - default_base];
             format!(
@@ -392,6 +414,11 @@ pub(crate) fn evaluate(
     }
     // Nominal IDs do not require complete shapes. Only actual shape/value
     // prerequisites become edges, including zero-length and skipped operands.
+    for (id, s) in p.statics.iter().enumerate() {
+        discovery.budget.charge(s.span)?;
+        discovery.annotation(&s.ty, &mut edges[static_base + id])?;
+        discovery.expression(&s.value, &mut edges[static_base + id])?;
+    }
     let mut state = vec![0u8; edges.len()];
     let mut order = Vec::new();
     for root in 0..edges.len() {
@@ -458,6 +485,7 @@ pub(crate) fn evaluate(
         declared_work: 0,
         out: Prepared {
             named: Vec::new(),
+            statics: Vec::new(),
             defaults: HashMap::new(),
             arena: ValueArena::default(),
             structs,
@@ -466,6 +494,7 @@ pub(crate) fn evaluate(
             annotations: HashMap::new(),
         },
     };
+    let mut static_values = vec![None; p.statics.len()];
     for id in order {
         if id < count {
             let c = &p.constants[id];
@@ -488,6 +517,30 @@ pub(crate) fn evaluate(
                 "expanded declared constant values",
             )?;
             formation.values[id] = Some(value);
+        } else if id >= static_base {
+            let s = &p.statics[id - static_base];
+            let ty = formation.annotation(&s.ty)?;
+            formation.refresh(s.span)?;
+            if let Some(reason) = formation
+                .caps
+                .as_ref()
+                .unwrap()
+                .materialization_error(ty, formation.types())
+            {
+                return Err(error(
+                    s.ty.span,
+                    format!("ineligible static type: {reason}"),
+                ));
+            }
+            let value = formation.evaluate(&s.value, Some(ty))?;
+            constant_values::charge(
+                &mut formation.declared_work,
+                formation.out.arena.expanded(value),
+                constant_values::MAX_VALUE_UNITS,
+                s.span,
+                "expanded declared constant values",
+            )?;
+            static_values[id - static_base] = Some(value);
         } else if id >= default_base {
             let (s, f) = defaults[id - default_base];
             let field = &p.structs[s].fields[f];
@@ -554,6 +607,20 @@ pub(crate) fn evaluate(
                 ty: value.ty(),
                 value,
                 declaration: c.span,
+            }
+        })
+        .collect();
+    formation.out.statics = p
+        .statics
+        .iter()
+        .zip(static_values)
+        .map(|(s, value)| {
+            let value = value.expect("evaluated static");
+            EvaluatedStatic {
+                name: s.name.text.clone(),
+                ty: value.ty(),
+                value,
+                declaration: s.span,
             }
         })
         .collect();

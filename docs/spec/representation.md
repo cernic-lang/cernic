@@ -86,3 +86,24 @@ Internal scalar decomposition traverses elements in ascending index order and re
 ### Native semantic Copy implementation
 
 Version 0.12 copies recursively flattened semantic components rather than arbitrary object bytes. Addressable sources are read from coherent storage; scalar sources use their current component values. Projected reads select only the validated subobject, and reference-relative reads add only the relative suffix. Padding and unrelated fields are not read. Destinations receive independent values; shared storage is not substituted for owned copying. Unit payloads remain omitted and zero-component copies still establish independent semantic initialization. Existing private scalar argument, scratch-return and pointer-return conventions remain; no stable ABI or general bytewise-copy capability follows.
+
+### Immutable static native data (v0.17)
+
+Module static initializers are encoded through the same addressable layout routine as
+ordinary native owners. Exact primitive widths, target byte order, field offsets,
+complete array strides and natural alignment are preserved. The compiler fills its
+encoded padding with zero; this is an implementation choice, not a source guarantee
+that padding is observable or has a particular value.
+
+Cranelift object-module definitions are immutable/non-writable, with private symbols.
+Reference instructions resolve those symbols through object relocations and linking;
+no compiler-process address enters a generated value. The existing native pointer
+calling convention is unchanged. Windows may use intermediate `.refptr` relocations;
+no particular section, address or public symbol ABI is promised.
+
+Unit receives at least one byte of addressable backing. Empty arrays and aggregates
+retain the existing minimum aligned storage rules, and nested layouts use those same
+child extents. Safe zero-sized references do not use null. Distinct declarations and
+zero-sized subobjects retain semantic identities independently of coincident offsets.
+Physical extents, including padding and minimum backing, count toward the cumulative
+[static-data budget](constants.md#static-resource-accounting).

@@ -46,7 +46,7 @@ Signed/unsigned add, subtract and multiply use overflow-result instructions foll
 
 Failure blocks write static operation/location messages to stderr using `_write` (Windows) or `write` (Linux), then terminate the process using `TerminateProcess` or `abort`. No allocation is required for generated diagnostics. A defensive explicit trap follows the non-returning termination call; required arithmetic failures do not rely on accidental hardware faults. No unwind/cleanup behavior is introduced. Full debug information, stack traces and operand-value diagnostics are deferred.
 
-`backend/linker.rs` uses the installed MSVC linker/runtime/SDK on Windows or the system C compiler driver on Linux, with structured arguments and an optional `CERNIC_LINKER` executable override. `backend/mod.rs` stages objects/executables in unique directories and publishes completed output by rename, preserving old output on failure and protecting source paths. Object-only emission omits the native entry wrapper. The [README](../../README.md#native-builds-and-execution) documents toolchains, verified hosts, exit-status behavior and limitations. The standalone native path is not an interpreter, JIT, C transpiler or historical reference-machine integration.
+`backend/linker.rs` uses the installed MSVC linker/runtime/SDK on Windows or the system C compiler driver on Linux, with structured arguments and an optional `CERNIC_LINKER` executable override. `backend/mod.rs` stages objects/executables in unique directories and publishes completed output by rename, preserving old output on failure and protecting source paths. Object-only emission omits the native entry wrapper. The [native command guide](../../CONTRIBUTING.md#native-compiler-commands) documents toolchains, verified hosts, exit-status behavior and limitations. The standalone native path is not an interpreter, JIT, C transpiler or historical reference-machine integration.
 
 ## Static references and coherent native storage
 
@@ -440,3 +440,84 @@ returned 42, factorial 120, gcd 21, and every other example 42. The CLI reports
 persistent tests. Linux script syntax is checked separately; local WSL lacks Rust
 and the C linker, so Linux native execution is unavailable. These local results do
 not establish hosted v0.16 CI or independent release approval.
+
+## Immutable static storage (v0.17)
+
+Dedicated AST declarations become separate bounded prerequisite nodes. Module resolution
+assigns `StaticId` identities; every required use of a static as a value rejects before
+evaluation. Static tasks depend on their annotation and conservative expression inputs,
+including precise omitted defaults, but no other task depends on a static value.
+All initializers execute once using the existing typed evaluator/arena and shared budgets.
+`EvaluatedStatic` separates evaluation results from named constants; the checked program
+retains module-level `StaticData`, not local owners.
+
+`ReturnOrigin::Parameter` and `ReturnOrigin::Static` replace parameter-only signature
+origins. Static borrows resolve their base identity first, then iterate bounded canonical
+field/index paths. `StaticRef` has only shared authorization, no local-place operand and
+no owner initialization effect. Exact signature validation is shared with the independent
+IR validator. The loan analyzer adds a persistent root variant alongside local owners
+and incoming parameters. Static-origin calls create shared root capabilities without
+indexing a nonexistent input; borrowed-input calls keep ordinary provenance/ancestor
+transfer. Descriptor liveness, parent termination, possible-origin joins, local owner
+invalidation and the outgoing-return exemption remain unchanged.
+
+IR initializers use flat typed preorder nodes, with child arity established by validated
+nominal/array types. Independent iterative traversal verifies exact root/child types,
+complete initialization, representable primitive values, recursive eligibility and
+bounds. Evaluator arena handles, alias edges, cyclic initializer graphs and arbitrary
+Boolean bit patterns are not representable in this IR. Raw integer-as-Boolean values
+are rejected. Static IDs must match declaration positions; names are unique among
+statics and functions. Every body still passes existing structural, operand, ownership,
+cleanup and loan validation before native emission.
+
+`native_layout.rs` extracts the existing owner layout routine without a second layout
+algorithm. Native data encoding walks the flat semantic values against that routine's
+primitive offsets, writes exact target-endian payloads into a precharged zero-filled
+buffer, and emits one private non-writable data object per declaration. References use
+Cranelift data symbols and relocations. No local static slots, runtime initialization,
+guards, occupancy flags, allocation or shutdown destruction are generated.
+
+The [static accounting contract](../spec/constants.md#static-resource-accounting) defines
+4096 static nodes and 1 MiB of cumulative physical data. These complement the unchanged
+required evaluation, expanded values, type/layout and instruction budgets. Source and
+independent IR checks both enforce physical extent before backend encoding. Borrowing
+pays instruction work but not fresh owner materialization. Cleanup preflight and its
+shared compilation budget are unchanged.
+
+The flat IR intentionally expands shared compiler values once per declaration, bounded
+by declared-result accounting. It avoids unsafe/unvalidated arena handles at the module
+boundary and makes serialization iterative. Existing aggregate layout, expression and
+parser helpers remain bounded recursive paths; capability refreshes remain whole-graph.
+Combined executable tests exercise static initialization, projections and forwarding
+with retained parser/AST limits. These choices are not a universal stack, time, memory
+or soundness proof.
+
+### v0.17 verification evidence
+
+The clean baseline is `main` at `8b0f68dc43431c736e7fe34201d57248f00b53c5`, matching
+`v0.16.0`. All four jobs passed in [hosted run 31](https://github.com/cernic-lang/cernic/actions/runs/49721717791).
+Fresh local baseline checks passed 341 production tests in development debug/release
+and MSRV debug, 170 laboratory tests in each profile, formatting/strict Clippy and
+25 Windows native smoke examples.
+
+`tests/immutable_statics.rs` covers declaration context, exact identities and origins,
+required evaluation, forbidden operations, Copy reads, scopes/loops, parent retention,
+resource boundaries and actual compiler-executable combined nesting. `tests/static_ir.rs`
+constructs/mutates raw data and reference operations independently of source acceptance.
+`tests/static_native.rs` inspects actual object payloads, alignment, private symbols and
+relocations, verifies linked-image non-writable storage, and executes pointer loads.
+Native destructor tracing verifies reverse local cleanup before static-reference delivery
+and no delivery after cleanup panic. Existing ownership, stack and cleanup-budget tests
+remain applicable. Local completion is separate from independent approval and hosted
+v0.17 CI; neither is claimed here.
+
+The completed local implementation passes formatting and strict Clippy, with 379
+production tests in development debug, development release and Rust 1.97.0 debug
+(341 baseline plus 38 new test functions). The unchanged laboratory passes formatting,
+strict Clippy and 170 tests per profile. All 26 Windows smoke examples execute with
+their expected statuses, including immutable statics returning 42. The README example
+also returns 42; its documented build/check/run commands and 86 local links/anchors
+across the changed documentation are verified. The CLI reports `cernic 0.17.0`.
+Linux smoke syntax passes, but local Ubuntu WSL has no `rustc`, `cargo` or `cc`, so
+Linux native execution remains unverified locally. These results do not establish
+independent approval or hosted v0.17 CI success.
