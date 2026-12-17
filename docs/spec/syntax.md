@@ -117,7 +117,7 @@ Nested construction evaluates supplied initializers in written order. Completed 
 
 ## Fixed-size array subset (v0.11)
 
-`[T; N]` is a structural type: identity requires identical element types and lengths. Supported elements are primitives, unit, nominal structs and arrays. Reference elements are rejected even when N is zero. Version 0.13 lengths and indices accept the existing expression grammar, restricted to [eligible required primitive expressions](constants.md#implemented-required-evaluation-v013). Their evaluated integer result must be nonnegative; negative signed intermediate values are allowed. Runtime binding names, calls, binding-dependent `.len`, dynamic indexing, slices and array-wide conversions remain unsupported. Checked evaluation and shared aggregate budgets reject unrepresentable or excessive definitions before expansion. Mixed recursive by-value dependencies are rejected, including through zero-length arrays and in unused definitions.
+`[T; N]` is a structural type: identity requires identical element types and lengths. Supported elements are primitives, unit, nominal structs and arrays. Reference elements are rejected even when N is zero. Version 0.13 lengths and indices accept the existing expression grammar, restricted to [eligible required primitive expressions](constants.md#implemented-required-evaluation-v013). Their evaluated integer result must be nonnegative; negative signed intermediate values are allowed. Runtime binding names, calls and binding-dependent `.len` remain ineligible in required contexts. Ordinary runtime indexing is supported in v0.18 as described below; slices and array-wide conversions remain unsupported. Checked evaluation and shared aggregate budgets reject unrepresentable or excessive definitions before expansion. Mixed recursive by-value dependencies are rejected, including through zero-length arrays and in unused definitions.
 
 An initializer list such as `[10, 12, 20]` requires an established expected array type from a binding, assignment, argument, result or containing initializer. It must contain exactly N compatible expressions; a trailing comma is permitted. `[]` requires an expected zero-length array type. Expected types propagate into nested lists and permit existing primitive widening for individual initializers. Existing arrays do not convert element by element. Initializers execute left to right, with completed child ownership retained through later calls and control flow.
 
@@ -207,3 +207,25 @@ exact `from` contracts. A parameter of the origin's name takes precedence over a
 static. Static origins require shared results with the exact projected referent type.
 There are no implicit borrows or direct static value/length queries. See the
 [implemented contract](constants.md#immutable-static-storage-v017).
+
+## Implemented checked runtime indexing (v0.18)
+
+Ordinary local-owner and named-reference projections accept `array[index_expression]`:
+`i32`, `i64`, `u32` and `u64` indices, calls, grouping, dereference and nested accesses.
+Mixed field/fixed/runtime paths retain the 64-step limit. Eligible required indices remain
+compile-time evaluated and canonical; invalid required evaluation never falls back to
+runtime. Resolved runtime bindings shadow constants. Runtime-dependent indices use ordinary
+expression typing and arithmetic; their complete ordinary expression has a 512-node limit.
+Required index expressions retain their 4096-node limit and cumulative parsing/evaluation budgets.
+
+Copy selected values can be read, including primitive fields in non-Copy elements. Authorized
+mutable owners and exclusive descriptors support primitive subobject writes, including the
+existing Unit assignment behavior (evaluate/check/protect, with no payload store).
+Each index executes once and is bounds checked before the next index; assignment establishes
+and protects its exact destination before the RHS. Bounds panic is abort-only. Static storage
+is accessible through existing shared descriptors, not by direct static indexing.
+
+Runtime persistent borrowing/reborrowing, runtime return-contract paths, partial movement or
+destruction, aggregate-subobject replacement, dynamic array types, slices, general temporary
+projection and pointer operations remain deferred. Required type lengths, repetition counts,
+constants, defaults, statics and return contracts retain their previous eligibility rules.

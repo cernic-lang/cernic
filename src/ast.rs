@@ -12,6 +12,7 @@ pub struct Program {
     pub assertions: Vec<std::sync::Arc<Expr>>,
     pub functions: Vec<Function>,
     pub type_annotations: Vec<TypeAnnotation>,
+    pub index_candidates: Vec<std::sync::Arc<Expr>>,
     pub required_constants: Vec<std::sync::Arc<Expr>>,
     pub structs: Vec<Struct>,
 }

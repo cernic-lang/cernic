@@ -34,6 +34,7 @@ impl Program {
 }
 #[derive(Debug, Clone)]
 pub struct Function {
+    pub accesses: Vec<crate::indexed::AccessPlan>,
     pub name: String,
     pub parameters: Vec<Type>,
     pub result: Type,
@@ -110,6 +111,18 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    BeginIndexed(crate::indexed::AccessId),
+    CheckIndex {
+        access: crate::indexed::AccessId,
+        step: usize,
+        value: ValueId,
+    },
+    ReadIndexed(crate::indexed::AccessId),
+    ProtectIndexed(crate::indexed::AccessId),
+    WriteIndexed {
+        access: crate::indexed::AccessId,
+        value: ValueId,
+    },
     StaticRef {
         storage: crate::static_data::StaticId,
         field: ProjectionPath,
@@ -335,6 +348,19 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::BeginIndexed(id) => {
+                            format!("begin_indexed #{} {:?}", id.0, function.accesses[id.0])
+                        }
+                        InstructionKind::CheckIndex {
+                            access,
+                            step,
+                            value,
+                        } => format!("check_index #{} step {step} %{}", access.0, value.0),
+                        InstructionKind::ReadIndexed(id) => format!("read_indexed #{}", id.0),
+                        InstructionKind::ProtectIndexed(id) => format!("protect_indexed #{}", id.0),
+                        InstructionKind::WriteIndexed { access, value } => {
+                            format!("write_indexed #{} %{}", access.0, value.0)
+                        }
                         InstructionKind::Length(p) => format!("type_length @{}", p.0),
                         InstructionKind::Array { array, elements } => {
                             format!("array#{array} {elements:?}")

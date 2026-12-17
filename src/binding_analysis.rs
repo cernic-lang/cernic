@@ -46,6 +46,13 @@ pub(crate) fn analyze(
     f: &Function,
     cleanup: Option<&crate::aggregate::Capabilities>,
 ) -> Result<Analysis, Diagnostic> {
+    let authorized;
+    let f = if f.accesses.is_empty() {
+        f
+    } else {
+        authorized = crate::indexed::authorization(f);
+        &authorized
+    };
     // Scope stacks must agree exactly across every reachable CFG edge. Unlike
     // initialization facts, this is a structural invariant, not a lattice join.
     let mut scopes = vec![None; f.blocks.len()];
@@ -390,6 +397,14 @@ pub(crate) fn analyze(
     })
 }
 pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
+    let projected;
+    let i = if let Some(kind) = crate::indexed::protection_effect(f, &i.kind) {
+        projected = Instruction { kind, ..i.clone() };
+        &projected
+    } else {
+        i
+    };
+
     match i.kind {
         InstructionKind::Declare(p) => state[p.0] = VACANT | UNPROTECTED,
         InstructionKind::Protect(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | PROTECTED,
@@ -568,6 +583,14 @@ pub(crate) struct Protection {
 }
 pub(crate) type ProtectionState = Vec<std::collections::BTreeSet<Option<Protection>>>;
 pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut ProtectionState) {
+    let projected;
+    let i = if let Some(kind) = crate::indexed::protection_effect(f, &i.kind) {
+        projected = Instruction { kind, ..i.clone() };
+        &projected
+    } else {
+        i
+    };
+
     let installation = match i.kind {
         InstructionKind::Protect(p) => Some((
             p,

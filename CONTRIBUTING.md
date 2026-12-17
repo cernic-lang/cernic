@@ -134,3 +134,18 @@ nesting and resource boundaries, and actual object data/relocations/permissions.
 The smoke scripts include `immutable_statics`, returning 42. Native destructor trace
 coverage includes static returns across local cleanup and cleanup panic. No new
 verification dependencies, toolchains or CI jobs are required.
+
+
+## README scope
+
+Keep the README a concise project introduction: purpose, current capabilities, maturity,
+setup, commands and documentation links. A current version and CI badge are appropriate.
+Put release-specific review dispositions and verification results in implementation reports,
+pull requests and CI records, not temporary approval notes in the README. Keep the roadmap
+focused on implementation direction rather than approval checklists; use Git releases and
+tags for release history.
+
+Runtime-indexing changes should exercise real debug/release/MSRV compiler executables,
+full-width bounds failures, observable evaluation order, stable protected destinations,
+coherent owner storage and malformed checked-access IR. Run the existing cleanup and
+stack regressions as well as `tests/runtime_indexing*.rs` and the native trace tests.

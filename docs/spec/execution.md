@@ -99,3 +99,12 @@ Whole-owner flags handle mixed occupancy and reset at scope reentry. Whole-array
 ### Copy evaluation in the implemented aggregate subset
 
 Version 0.12 Copy reads observe initialized semantic components when the expression executes. Pending arguments and aggregate initializers retain that snapshot through later source mutation, calls and short-circuit control flow. An owned copied return is established before cleanup and never reloaded afterward. Whole-copy assignment evaluates its complete RHS before installation, including self-copy. Copying a field of a destructible owner neither consumes nor duplicates the owner's obligation. Explicit moves and drops still update whole-owner occupancy even for zero-component Copy values. Existing deterministic destruction order and abort-only panic behavior are unchanged.
+
+## Implemented checked array execution
+
+Runtime array indices evaluate once in projection order. Every applicable full-width bounds
+check completes before later index expressions or a write RHS. Negative and out-of-range
+indices panic even for zero-payload elements; zero-length arrays have no successful index.
+A checked assignment retains its original destination across RHS calls, control flow and
+index-variable changes. A failed check performs no payload access and does not evaluate the
+remaining destination or RHS. Indexing introduces no cleanup or unwind behavior of its own.

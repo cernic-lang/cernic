@@ -160,16 +160,15 @@ fn evaluated_projections_and_contracts_preserve_canonical_regions() {
             &format!("fn f(a:&[i32;4],n:i32)->&i32 from a[{index}]{{loop{{}}}}"),
             reason,
         );
-        rejects(
-            &format!("fn f(a:&[i32;4],n:i32)->i32{{return a[{index}];}}"),
-            reason,
-        );
+        let read = format!("fn f(a:&[i32;4],n:i32)->i32{{return a[{index}];}}");
+        if index == "n+1" {
+            accepts(&read);
+        } else {
+            rejects(&read, reason);
+        }
     }
     rejects("fn f(a:&[i32;1-1])->i32{return a[0+0];}", "out of bounds");
-    rejects(
-        "fn f(a:&[i32;2])->i32{return a[a.len-1];}",
-        "runtime-dependent",
-    );
+    accepts("fn f(a:&[i32;2])->i32{return a[a.len-1];}");
     rejects(
         "fn f()->i32{let outer:[i32;1]=[0];var r:&i32=&outer[0];loop{let a:[i32;2-1]=[42];if true{r=&a[1-1];}else{return *r;}}}",
         "conflicting access",

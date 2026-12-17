@@ -43,3 +43,15 @@ Executable-level nesting and resource fixtures run in development debug/release 
 MSRV test profiles. Controlled rejections require exit status 1 and the intended diagnostic;
 a compiler crash is never accepted as rejection. Windows evidence does not substitute
 for Linux execution or the separate hosted CI and independent approval gates.
+
+## Runtime indexing evidence
+
+`tests/runtime_indexing.rs` exercises actual compiler processes for acceptance and controlled
+rejection, plus native full-width loads, failed bounds checks, retained destinations and coherent
+storage. `tests/runtime_indexing_ir.rs` mutates independent raw access plans, operands, permissions,
+bounds evidence and CFG state. Native trace tests observe index/RHS order and destructor payloads;
+checking only final array contents would not establish exactly-once execution.
+
+The executable stack fixtures include 60 recursively nested runtime indices, mixed nominal/array
+paths and ordinary calls. Existing zero-count validation-arm, cleanup-budget and earlier stack
+regressions remain mandatory. These tests are finite evidence, not a universal resource or safety proof.

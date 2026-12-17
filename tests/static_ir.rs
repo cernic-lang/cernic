@@ -22,6 +22,7 @@ fn fixture() -> Program {
             }],
         }],
         functions: vec![Function {
+            accesses: Vec::new(),
             name: "f".into(),
             parameters: vec![],
             result: Type::I32.reference(false).unwrap(),

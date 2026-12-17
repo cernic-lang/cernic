@@ -1,0 +1,24 @@
+fn fill(values: &mut [i32; 6]) -> unit {
+    var index: i32 = 0;
+    while index < 6 {
+        values[index] = (index + 1) * 2;
+        index = index + 1;
+    }
+    return;
+}
+
+fn sum(values: &[i32; 6]) -> i32 {
+    var index: i32 = 0;
+    var total: i32 = 0;
+    while index < 6 {
+        total = total + values[index];
+        index = index + 1;
+    }
+    return total;
+}
+
+fn main() -> i32 {
+    var values: [i32; 6] = [0; 6];
+    fill(&mut values);
+    return sum(&values);
+}

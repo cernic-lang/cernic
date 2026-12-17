@@ -83,6 +83,7 @@ pub(crate) fn lower_raw(
             emitted: &mut emitted,
             capabilities: &checked.capabilities,
             function: Function {
+                accesses: Vec::new(),
                 name: signature.name.clone(),
                 parameters: signature.parameters.clone(),
                 result: signature.result,
@@ -151,6 +152,7 @@ fn bug(message: &str) -> LoweringError {
     LoweringError::Invalid(ValidationError(format!("lowering: {message}")))
 }
 struct Records {
+    indexed: HashMap<Span, crate::indexed::AccessPlan>,
     constructions: HashMap<Span, crate::semantic::ConstructionPlan>,
     materializations: HashMap<Span, crate::const_eval::ConstValue>,
     repetitions: HashMap<Span, usize>,
@@ -163,6 +165,7 @@ struct Records {
 impl Records {
     fn new(info: &FunctionSemantics) -> Self {
         Self {
+            indexed: info.indexed.clone(),
             materializations: info.materializations.iter().copied().collect(),
             constructions: info.constructions.clone(),
             repetitions: info.repetitions.clone(),
@@ -437,6 +440,24 @@ impl Builder<'_> {
                 self.effect(InstructionKind::EndExpression, statement.span)?;
             }
             ast::StatementKind::Write { target, value } => {
+                if self
+                    .records
+                    .indexed
+                    .contains_key(&crate::semantic::ungroup(target).span)
+                {
+                    let access = self.indexed_access(target)?;
+                    self.effect(InstructionKind::ProtectIndexed(access), target.span)?;
+                    let value = self.expression(value)?;
+                    self.effect(
+                        InstructionKind::WriteIndexed {
+                            access,
+                            value: value.id,
+                        },
+                        statement.span,
+                    )?;
+                    self.effect(InstructionKind::EndExpression, statement.span)?;
+                    return Ok(());
+                }
                 let (reference, field) = match &crate::semantic::ungroup(target).kind {
                     ast::ExprKind::Deref(reference) => {
                         (self.records.place(reference.span)?, ProjectionPath::EMPTY)
@@ -618,6 +639,9 @@ impl Builder<'_> {
             self.materialize(value, expr.span)
         } else {
             match &expr.kind {
+                ast::ExprKind::Field { .. } if self.records.indexed.contains_key(&expr.span) => {
+                    self.indexed_read(expr, ty)
+                }
                 ast::ExprKind::Group(inner) => self.expression(inner),
                 ast::ExprKind::Unary { .. } => self.unary_expression(expr, ty),
                 ast::ExprKind::Binary {
@@ -855,6 +879,56 @@ impl Builder<'_> {
             }
             _ => unreachable!("dispatched expression"),
         })
+    }
+    fn indexed_read(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
+        let access = self.indexed_access(expr)?;
+        self.emit(InstructionKind::ReadIndexed(access), ty, expr.span)
+    }
+    fn indexed_access(
+        &mut self,
+        expr: &ast::Expr,
+    ) -> Result<crate::indexed::AccessId, LoweringError> {
+        let plan = self
+            .records
+            .indexed
+            .get(&crate::semantic::ungroup(expr).span)
+            .cloned()
+            .ok_or_else(|| bug("missing indexed plan"))?;
+        let id = crate::indexed::AccessId(self.function.accesses.len());
+        let mut projections = Vec::new();
+        let mut base = crate::semantic::ungroup(expr);
+        while let ast::ExprKind::Field { owner, field } = &base.kind {
+            projections.push(field);
+            base = crate::semantic::ungroup(owner);
+        }
+        let dynamic: Vec<_> = projections
+            .into_iter()
+            .rev()
+            .zip(plan.path.iter())
+            .filter_map(|(p, step)| {
+                if matches!(step, crate::indexed::Step::Runtime)
+                    && let ast::ProjectionKind::Index(e) = &p.kind
+                {
+                    Some(e.as_ref())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.effect(InstructionKind::BeginIndexed(id), expr.span)?;
+        self.function.accesses.push(plan);
+        for (step, index) in dynamic.into_iter().enumerate() {
+            let value = self.expression(index)?;
+            self.effect(
+                InstructionKind::CheckIndex {
+                    access: id,
+                    step,
+                    value: value.id,
+                },
+                index.span,
+            )?;
+        }
+        Ok(id)
     }
     fn primary_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
         Ok(match &expr.kind {

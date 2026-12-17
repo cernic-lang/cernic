@@ -132,9 +132,9 @@ Unit fields have distinct semantic identities even when native addresses coincid
 
 Version 0.12 implements the structural Copy contract for supported arrays and explicitly opted-in nominal structs. Existing non-Copy arrays require explicit movement; eligible arrays copy through authorized reads. Fresh construction/call results transfer directly. A complete array owns all actual contained instances; zero length means no element instances, not absent complete-owner initialization or type identity.
 
-Regions now use typed Field and Index steps. Equal roots overlap exactly when either complete path is a prefix of the other; distinct indices diverge even for zero-payload elements with coincident addresses. Derived paths append to actual parent regions. Empty projections preserve the region, and ancestors retain their original extent/capability. Calls, exact returned provenance, joins, repeated instructions, descriptor stability and outgoing scope-exit restrictions follow the existing hierarchical rules. All indices are statically checked; this adds no dynamic bounds or borrow metadata.
+Regions now use typed Field and Index steps. Equal roots overlap exactly when either complete path is a prefix of the other; distinct indices diverge even for zero-payload elements with coincident addresses. Derived paths append to actual parent regions. Empty projections preserve the region, and ancestors retain their original extent/capability. Calls, exact returned provenance, joins, repeated instructions, descriptor stability and outgoing scope-exit restrictions follow the existing hierarchical rules. These constant indices are statically checked. The v0.18 runtime-index subset below adds dynamic bounds checks, without runtime borrow metadata.
 
-Indexed primitive assignment protects the exact typed path. Disjoint element access may proceed during the RHS; overlapping exclusive access and whole-owner/descriptor invalidation remain restricted. Definite matching protection, including absence alternatives at joins, is required before discharge. No partial ownership or per-element initialization state is introduced. The limited `.len` expression has no referent access or loan-liveness effect; descriptor-state and grammar requirements are specified in [syntax](syntax.md#fixed-size-array-subset-v011).
+Constant-indexed primitive assignment protects the exact typed path. Disjoint element access may proceed during the RHS; overlapping exclusive access and whole-owner/descriptor invalidation remain restricted. Definite matching protection, including absence alternatives at joins, is required before discharge. No partial ownership or per-element initialization state is introduced. The limited `.len` expression has no referent access or loan-liveness effect; descriptor-state and grammar requirements are specified in [syntax](syntax.md#fixed-size-array-subset-v011).
 
 
 ## Implemented Copy capabilities
@@ -172,3 +172,19 @@ abort-only failure retain the established rules. Static lifetime is not thread s
 Direct static extraction and mutation are unsupported. Reads through valid shared
 references use existing Copy authorization; static origin grants no additional Copy,
 exclusive permission, region, pointer arithmetic or broader temporary lifetime.
+
+## Implemented runtime-index authorization
+
+Runtime indexing reads only Copy selected values and writes only the established primitive
+subobject subset. A dynamic access conservatively authorizes the region before its first
+runtime index. Known nominal fields and constant-index prefixes retain disjointness; suffix
+precision after a runtime index is deferred. Distinct runtime expressions are never assumed
+disjoint. All possible reference origins and retained ancestors remain subject to the existing
+loan rules. No persistent dynamic reference or source-visible checked pointer is introduced.
+
+During index evaluation, the compiler retains numeric selections and forbids movement,
+destruction, whole replacement, descriptor retargeting and scope termination of the root.
+It captures no address until selection completes. Subsequent RHS protection uses the conservative
+region and retains the exact native destination until one matching write. Compatible reads
+remain allowed; conflicting access and invalidation remain rejected. These are implementation
+boundaries, not changes to the structural Copy or general reservation contracts.
