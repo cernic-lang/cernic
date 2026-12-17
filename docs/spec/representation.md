@@ -107,3 +107,14 @@ child extents. Safe zero-sized references do not use null. Distinct declarations
 zero-sized subobjects retain semantic identities independently of coincident offsets.
 Physical extents, including padding and minimum backing, count toward the cumulative
 [static-data budget](constants.md#static-resource-accounting).
+
+## Checked runtime array addresses
+
+Runtime-indexed owner storage uses the same addressable aggregate layout as ordinary borrows
+and immutable statics. A referenced owner has one coherent representation: constant-index
+access, dynamic access, whole copying/movement, calls, returns and cleanup observe the same
+payload. Destructor receiver ABI inputs also initialize that representation when needed.
+Element addresses use established field offsets and array strides after full-width bounds
+validation. Unit and zero-sized elements still undergo logical bounds checks; minimum
+addressable storage and semantic identity remain unchanged. Retained native destinations are
+compiler-internal, never reference values that source code can copy or return.

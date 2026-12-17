@@ -508,8 +508,9 @@ constructs/mutates raw data and reference operations independently of source acc
 relocations, verifies linked-image non-writable storage, and executes pointer loads.
 Native destructor tracing verifies reverse local cleanup before static-reference delivery
 and no delivery after cleanup panic. Existing ownership, stack and cleanup-budget tests
-remain applicable. Local completion is separate from independent approval and hosted
-v0.17 CI; neither is claimed here.
+remain applicable. The subsequent independent review approved v0.17, and all four jobs
+passed in [hosted run 33](https://github.com/cernic-lang/cernic/actions/runs/49859319350).
+The release tag `v0.17.0` peels to `a3b83660a4c4daaccddad298af452e3e5098fed9`.
 
 The completed local implementation passes formatting and strict Clippy, with 379
 production tests in development debug, development release and Rust 1.97.0 debug
@@ -519,5 +520,116 @@ their expected statuses, including immutable statics returning 42. The README ex
 also returns 42; its documented build/check/run commands and 86 local links/anchors
 across the changed documentation are verified. The CLI reports `cernic 0.17.0`.
 Linux smoke syntax passes, but local Ubuntu WSL has no `rustc`, `cargo` or `cc`, so
-Linux native execution remains unverified locally. These results do not establish
-independent approval or hosted v0.17 CI success.
+Linux native execution remains unverified locally; hosted verification is recorded above.
+
+
+## Checked runtime array indexing (v0.18)
+
+The approved baseline is main `b658a3d4c426beb2e57d0b75b0ea9a6a25276641`, preserving
+the governance commit after the v0.17 release. No dependency, toolchain or CI matrix change
+is required. `examples/runtime_indexing.cernic` fills an array through an exclusive descriptor
+and sums it through a shared descriptor, returning 42.
+
+### Classification and lowering
+
+The parser retains ordinary index candidates separately from mandatory required expressions.
+Candidates use the existing bounded required parser envelope so previously valid large constant
+indices still parse. After lexical resolution, iterative postorder classification caches each
+node's mode. There is no catch-and-fallback evaluation. Required candidates and nested required
+subindices evaluate normally; runtime indices and their enclosing ordinary expressions receive
+the existing 512-node check. Required candidate parsing still shares the cumulative 262144 work
+cap. Repetition counts and return-contract paths never become ordinary candidates.
+
+Semantic records retain typed root identities and bounded mixed paths. Recursive runtime-index
+checking/lowering dispatches separately from heavyweight place-expression helpers: native debug
+stack probes exposed large per-variant frames when nested indices traversed those helpers.
+The dedicated dispatch preserves all parser/AST limits without enlarged stacks or optimization
+changes. Parsing, ordinary expression checking/lowering and established layout still contain
+bounded recursion; path collection, classification and checked-state propagation are iterative.
+
+### Transient checked access IR
+
+Each function has an `AccessPlan` table: originating place and at most 64 fixed/runtime steps.
+`BeginIndexed` starts selection; ordered `CheckIndex` instructions identify the next dynamic
+step and its integer operand. Array identity, length, selected type and stride derive from the
+validated root/path rather than caller-supplied check claims. `ReadIndexed` consumes complete
+selection, or `ProtectIndexed` establishes a destination consumed once by `WriteIndexed`.
+Tokens are not ordinary Values, references, owners or parameters. Each plan has exactly one
+static begin site, which can execute afresh on loop iterations after consumption.
+
+Independent validation checks every plan, operand availability/type, selected Copy eligibility,
+write permission and result type. Sparse CFG state must agree exactly at joins; missing,
+repeated, unrelated or incomplete checks, invalidated roots, reuse, full-expression escape and
+return escape reject. Non-completing zero-count validation arms retain their ordinary static
+checks and cannot affect the executed continuation. The source `check` pipeline also checks
+token state before ownership and loan analysis; validated raw IR repeats these checks.
+
+For binding/loan analysis only, checked operations project onto existing region effects using
+the fixed prefix before the first dynamic step. This bounded analysis view retains CFG, spans,
+result/operand identities and instruction positions; it does not replace typed IR or reach the
+backend. Reads, liveness, possible origins, retained ancestors and protected writes reuse the
+existing analyses. Cleanup transfers use the same protection effects. Selected types and exact
+checked destinations remain independently validated on the original IR.
+
+During index evaluation only numeric offsets are retained. Root lifetime/descriptor identity
+cannot change, and reference origins remain live through the eventual access. After all checks,
+a write captures the exact native pointer before its RHS. Ordinary element mutation during
+index evaluation remains subject to normal authorization; it cannot change array shape or root
+identity. Protection then blocks conflicting RHS effects while permitting compatible reads.
+
+### Native storage and resource boundaries
+
+Indexed owners use the existing addressable slots, marked before function emission. All reads,
+writes, copies, moves, argument/return transfers and destructor observations use that coherent
+representation. Restricted receiver ABI inputs initialize slots as well. Fixed offsets and
+runtime strides use `native_layout`; no parallel layout algorithm or general pointer operation
+is introduced. Signed 32-bit indices sign-extend, unsigned 32-bit indices zero-extend, and 64-bit
+indices remain full width. An unsigned comparison against the length rejects negative signed
+values as well as positive overflow before offset arithmetic or payload access.
+
+All prior numerical limits remain unchanged. Each new IR operation uses the shared 262144
+instruction-emission budget, including validation arms; cleanup preflight reservations and
+transfer/substitution/removal accounting remain unchanged. Terminators remain outside the
+ordinary instruction metric. Independent validation also caps final retained instructions.
+Plans are bounded by their unique begin instructions and 64 path steps. Exact check/result types
+are reconstructed within that bound. Classification work is linear in the bounded candidate AST;
+ordinary node checks include nested runtime indices but omit separately required subindices.
+
+A new per-function cap of **262144 checked-destination analysis units** bounds sparse state
+and active-state inspection work. Charge one unit for each active plan retained at a reached
+block entry, each active plan inspected by another instruction, and each traversed scope ancestor
+in invalidation checking. Charge with checked arithmetic before state cloning or bulk inspection;
+rejected charges leave the counter unchanged. Empty states consume no entries; block headers and
+transient working copies are separate. This avoids a dense plan-count times block-count allocation
+and controls both pathological raw CFG state growth and repeated active-plan scanning.
+
+Native expansion has no switch/unrolling proportional to array length: one check emits at most
+two additional panic/continuation blocks and fixed-width arithmetic; one read expands to at most
+1024 primitive components under the existing type limit. Paths have at most 64 steps. Two native
+variables retain offset/pointer state per plan; one addressable slot per indexed owner uses the
+existing per-object 1 MiB layout bound. These protections bound these expansion factors, not total
+compiler memory/time, native code size or process stack use. Dense CFG and large native programs
+can still be expensive. No universal resource or stack-safety proof is claimed.
+
+
+### v0.18 local verification evidence
+
+Fresh Windows x86-64 MSVC verification passes production formatting, strict Clippy and
+413 tests in Rust 1.99.1 debug/release and Rust 1.97.0 debug (379 baseline plus 34 new
+functions: 20 source/CLI tests, nine malformed-IR tests, four native trace tests and one
+checked-accounting test). Existing stack, static-data and cleanup-budget regressions pass.
+Sixty nested runtime indices and combined nominal paths/calls execute through actual compiler
+executables in all three profiles. Native traces establish ordered exactly-once evaluation,
+earlier bounds failure suppressing later indices/RHS, Unit assignment effects and coherent
+destructor payloads. The static runtime-borrow regression and positive static-borrow call
+argument counterpart preserve the distinction between transient indexing and persistent loans.
+
+The unchanged laboratory passes formatting, strict Clippy and 170 tests in each profile.
+All 27 Windows native smoke examples pass, including runtime indexing returning 42.
+Independent CLI probes run check/tokens/ast/ir/native execution on Copy static aggregates,
+index-time element mutation, projected static subarrays and the exact README example in all
+three compiler configurations; valid native results are 42 and descriptor invalidation rejects
+with exit 1. Each executable reports `cernic 0.18.0`. The 105 local documentation links/anchors
+check successfully. Linux smoke syntax passes in WSL, but Linux native execution is unavailable
+locally because WSL has no Rust or C toolchain. Independent v0.18 approval and hosted CI are
+separate release gates; these local results do not claim either has passed.

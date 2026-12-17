@@ -85,11 +85,8 @@ fn lexical_resolution_is_shared_by_required_and_ordinary_expressions() {
     );
     accepts("const N:i32=2;fn f()->unit{let N:[i32;N]=[1,2];return;}");
     accepts("const N:i32=2;fn f(N:i32)->i32{return N;}");
-    for body in [
-        "let a:[i32;N];",
-        "let a:[i32;2]=[0,0];let v:i32=a[N];",
-        "return;let a:[i32;N];",
-    ] {
+    accepts("const N:i32=2;fn f()->unit{let N:i32=0;let a:[i32;2]=[0,0];let v:i32=a[N];return;}");
+    for body in ["let a:[i32;N];", "return;let a:[i32;N];"] {
         rejects(
             &format!("const N:i32=2;fn f()->unit{{let N:i32=0;{body}return;}}"),
             "runtime-dependent binding",

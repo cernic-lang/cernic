@@ -688,3 +688,48 @@ fn static_reference_returns_preserve_local_cleanup_and_abort_delivery() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Cernic panic"));
     assert_eq!(events, [7]);
 }
+
+#[test]
+fn runtime_indices_execute_once_in_projection_order_and_before_rhs() {
+    let text = "fn record(i:i32)->unit{return;}fn index(mark:i32,value:i32)->i32{record(mark);return value;}fn rhs()->i32{record(3);return 42;}fn main()->unit{var a:[[i32;2];2]=[[0,0],[0,0]];a[index(1,1)][index(2,0)]=rhs();record(a[index(4,1)][index(5,0)]);return;}";
+    let (events, output) = native(text);
+    assert!(output.status.success());
+    assert_eq!(events, [1, 2, 3, 4, 5, 42]);
+    let (events, output) = native(&text.replace("index(1,1)", "index(1,2)"));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("array index out of bounds"));
+    assert_eq!(events, [1]);
+    let (events, output) = native(&text.replace("index(2,0)", "index(2,2)"));
+    assert!(!output.status.success());
+    assert_eq!(events, [1, 2]);
+}
+#[test]
+fn runtime_index_calls_nested_reads_and_zero_sized_values_keep_effects() {
+    let (events, output) = native(
+        "fn record(i:i32)->unit{return;}fn idx()->i32{record(1);return 0;}fn rhs()->unit{record(2);return;}fn main()->unit{var a:[unit;1]=[()];a[idx()]=rhs();record(42);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [1, 2, 42]);
+
+    let (events, output) = native(
+        "fn record(i:i32)->unit{return;}fn idx(mark:i32,value:i32)->i32{record(mark);return value;}fn main()->unit{let indices:[i32;2]=[1,0];let a:[unit;2]=[();2];let u:unit=a[idx(1,indices[idx(2,0)])];record(42);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [2, 1, 42]);
+}
+#[test]
+fn runtime_writes_are_visible_to_destructors_after_move_and_return() {
+    let (events, output) = native(
+        "struct R{x:i32}drop R(self){let i:i32=0;record(self.x);}fn record(i:i32)->unit{return;}fn pass(a:[R;2])->[R;2]{return move a;}fn main()->unit{var a:[R;2]=[R{x:1},R{x:2}];let i:i32=1;a[i].x=42;let b:[R;2]=pass(move a);return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [42, 1]);
+}
+#[test]
+fn runtime_index_receiver_inspection_preserves_abort_only_cleanup() {
+    let (events, output) = native(
+        "struct R{a:[i32;1]}drop R(self){let i:i32=0;record(self.a[i]);}fn record(i:i32)->unit{return;}fn main()->unit{let r:R=R{a:[42]};return;}",
+    );
+    assert!(output.status.success());
+    assert_eq!(events, [42]);
+}

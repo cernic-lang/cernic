@@ -16,6 +16,7 @@ pub mod constant_values;
 ))]
 mod destruction_tests;
 pub mod diagnostics;
+pub mod indexed;
 pub mod ir;
 pub mod ir_validation;
 pub mod lexer;
@@ -34,6 +35,9 @@ pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagno
     let (raw, mut budget) =
         lowering::lower_raw(&checked).map_err(lowering::LoweringError::diagnostic)?;
     for function in &raw.functions {
+        indexed::validate(function, raw.types()).map_err(|message| {
+            diagnostics::Diagnostic::new(diagnostics::Phase::Semantic, function.span, message)
+        })?;
         let facts = binding_analysis::analyze(function, None)?;
         cleanup::reserve(function, &checked.capabilities, &facts, &mut budget)
             .map_err(lowering::LoweringError::diagnostic)?;

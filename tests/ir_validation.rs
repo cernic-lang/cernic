@@ -54,6 +54,7 @@ fn base() -> Program {
         arrays: vec![],
         structs: vec![],
         functions: vec![Function {
+            accesses: Vec::new(),
             borrowed_return: None,
             name: "f".into(),
             parameters: vec![],

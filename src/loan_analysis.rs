@@ -399,6 +399,13 @@ pub(crate) fn analyze(
     f: &Function,
     facts: &binding_analysis::Analysis,
 ) -> Result<(), Diagnostic> {
+    let authorized;
+    let f = if f.accesses.is_empty() {
+        f
+    } else {
+        authorized = crate::indexed::authorization(f);
+        &authorized
+    };
     let mut loans = BTreeMap::new();
     for (bid, block) in f.blocks.iter().enumerate() {
         if !facts.reachable[bid] {

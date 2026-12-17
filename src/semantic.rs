@@ -162,7 +162,14 @@ pub(crate) fn resolve_projection(
     constants: &HashMap<Span, usize>,
 ) -> Result<(ProjectionStep, Type), Diagnostic> {
     let step = match &field.kind {
-        ProjectionKind::Index(n) => ProjectionStep::Index(constants[&n.span]),
+        ProjectionKind::Index(n) => {
+            ProjectionStep::Index(*constants.get(&n.span).ok_or_else(|| {
+                error(
+                    n.span,
+                    "runtime-indexed borrowing or constant projection is unsupported",
+                )
+            })?)
+        }
         ProjectionKind::Field(n) => {
             let Type::Struct(s) = ty else {
                 return Err(error(n.span, "field access requires a struct"));
@@ -283,6 +290,7 @@ pub struct ConstructionPlan {
 }
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSemantics {
+    pub indexed: HashMap<Span, crate::indexed::AccessPlan>,
     pub materializations: Vec<(Span, crate::const_eval::ConstValue)>,
     pub repetitions: HashMap<Span, usize>,
     pub constructions: HashMap<Span, ConstructionPlan>,
@@ -875,6 +883,10 @@ impl Checker<'_> {
                 let ty = match &ungroup(target).kind {
                     ExprKind::Deref(reference) => self.reference_place(reference, true)?.1,
                     ExprKind::Field { owner, field } => {
+                        if let Some(ty) = self.indexed_expression(target, true)? {
+                            self.expected(value, ty, "incompatible indexed assignment type")?;
+                            return Ok(Flow::normal());
+                        }
                         let (local, index, ty) = self.field(owner, field)?;
                         self.field_permission(local, true, target.span)?;
                         if ty.is_aggregate() {
@@ -1071,7 +1083,7 @@ impl Checker<'_> {
             ExprKind::Field { owner, field } => Some(if self.length(owner, field)?.is_some() {
                 Type::U64
             } else {
-                self.field(owner, field)?.2
+                self.field_type(owner, field)?
             }),
             ExprKind::Move(operand) => {
                 let name = place_name(operand).ok_or_else(|| {
@@ -1120,6 +1132,111 @@ impl Checker<'_> {
             ty = next;
         }
         Ok((local, path, ty))
+    }
+    // Type evidence only: dynamic steps produce no fabricated canonical path.
+    fn field_type(&self, owner: &Expr, field: &Projection) -> Result<Type, Diagnostic> {
+        let chain = ProjectionChain::collect(owner, Some(field))?;
+        let base = match &ungroup(chain.base).kind {
+            ExprKind::Deref(e) => e.as_ref(),
+            _ => chain.base,
+        };
+        let name = place_name(base).ok_or_else(|| {
+            error(
+                base.span,
+                "field access requires a local or parameter owner",
+            )
+        })?;
+        let root = self.info.locals[self.local(name)?].ty;
+        if base.span != chain.base.span && root.referent().is_none() {
+            return Err(error(base.span, "expected reference type"));
+        }
+        let mut ty = root.referent().unwrap_or(root);
+        for p in chain.projections.into_iter().rev() {
+            ty = if let ProjectionKind::Index(e) = &p.kind
+                && !self.constants.contains_key(&e.span)
+            {
+                let Type::Array(a) = ty else {
+                    return Err(error(p.span, "index projection requires an array"));
+                };
+                self.arrays[a].element
+            } else {
+                resolve_projection(ty, p, self.types(), self.constants)?.1
+            };
+        }
+        Ok(ty)
+    }
+    fn has_runtime_index(&self, expr: &Expr) -> Result<bool, Diagnostic> {
+        Ok(ProjectionChain::collect(expr, None)?.projections.iter().any(|p|
+            matches!(&p.kind, ProjectionKind::Index(e) if !self.constants.contains_key(&e.span))))
+    }
+    fn indexed_expression(&mut self, expr: &Expr, write: bool) -> Result<Option<Type>, Diagnostic> {
+        if !self.has_runtime_index(expr)? {
+            return Ok(None);
+        }
+        let chain = ProjectionChain::collect(expr, None)?;
+        let base = match &ungroup(chain.base).kind {
+            ExprKind::Deref(e) => e.as_ref(),
+            _ => chain.base,
+        };
+        let name = place_name(base).ok_or_else(|| {
+            error(
+                base.span,
+                "indexed access requires a local or reference binding",
+            )
+        })?;
+        let local = self.local(name)?;
+        if write {
+            self.field_permission(local, true, expr.span)?;
+        }
+        let root = self.info.locals[local].ty;
+        if base.span != chain.base.span && root.referent().is_none() {
+            return Err(error(base.span, "expected reference type"));
+        }
+        let mut ty = root.referent().unwrap_or(root);
+        let mut path = Vec::new();
+        for p in chain.projections.into_iter().rev() {
+            if let ProjectionKind::Index(index) = &p.kind
+                && !self.constants.contains_key(&index.span)
+            {
+                let Type::Array(a) = ty else {
+                    return Err(error(p.span, "index projection requires an array"));
+                };
+                let element = self.arrays[a].element;
+                let it = self.expression(index, None)?;
+                if !it.is_integer() {
+                    return Err(error(index.span, "runtime array index requires an integer"));
+                }
+                path.push(crate::indexed::Step::Runtime);
+                ty = element;
+            } else {
+                let (step, next) = resolve_projection(ty, p, self.types(), self.constants)?;
+                path.push(crate::indexed::Step::Fixed(step));
+                ty = next;
+            }
+        }
+        if write && ty.is_aggregate() {
+            return Err(error(
+                expr.span,
+                "indexed assignment requires a primitive subobject",
+            ));
+        }
+        if !write && !self.capabilities.get(ty).copy {
+            return Err(error(expr.span, "runtime-indexed extraction requires Copy"));
+        }
+        if self.receiver && local == 0 && (write || ty.is_aggregate()) {
+            return Err(error(
+                expr.span,
+                "restricted receiver permits only primitive field inspection",
+            ));
+        }
+        self.info.indexed.insert(
+            ungroup(expr).span,
+            crate::indexed::AccessPlan {
+                root: crate::ir::PlaceId(local),
+                path: path.into_boxed_slice(),
+            },
+        );
+        Ok(Some(ty))
     }
     fn length(&self, owner: &Expr, field: &Projection) -> Result<Option<usize>, Diagnostic> {
         if !matches!(&field.kind, ProjectionKind::Field(n) if n.text == "len") {
@@ -1185,6 +1302,11 @@ impl Checker<'_> {
     fn expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
         if let Some(ty) = self.materialized_expression(expr)? {
             return Ok(ty);
+        }
+        if matches!(expr.kind, ExprKind::Field { .. })
+            && let Some(ty) = self.indexed_expression(expr, false)?
+        {
+            return Ok(self.record(expr, ty));
         }
         let ty = match &expr.kind {
             ExprKind::Call { .. } => self.call_expression(expr),
@@ -1507,6 +1629,12 @@ impl Checker<'_> {
     fn place_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         Ok(match &expr.kind {
             ExprKind::Borrow { mutable, operand } => {
+                if self.has_runtime_index(operand)? {
+                    return Err(error(
+                        operand.span,
+                        "runtime-indexed persistent borrowing is unsupported",
+                    ));
+                }
                 if let Some(ty) = self.static_borrow(operand, *mutable)? {
                     return Ok(ty);
                 }

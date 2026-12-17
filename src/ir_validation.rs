@@ -21,6 +21,16 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
+    let count = program
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .try_fold(0usize, |n, b| n.checked_add(b.instructions.len()))
+        .ok_or_else(|| ValidationError("generated IR instruction limit exceeded".into()))?;
+    require(
+        count <= crate::lowering::MAX_GENERATED_INSTRUCTIONS,
+        "generated IR instruction limit exceeded (262144)",
+    )?;
     let shapes = crate::aggregate::validate_graph(program.types())
         .map_err(|(id, msg)| ValidationError(format!("aggregate #{id}: {msg}")))?;
     let capabilities = crate::aggregate::Capabilities::derive(program.types())
@@ -150,10 +160,17 @@ fn validate_function(
         parameter_places.len() == f.parameters.len(),
         "missing parameter place",
     )?;
+    require(
+        f.accesses.len() <= crate::lowering::MAX_GENERATED_INSTRUCTIONS,
+        "checked access plan resource limit exceeded",
+    )?;
+    for plan in &f.accesses {
+        plan.shape(f, program.types()).map_err(ValidationError)?;
+    }
     let mut all_values = HashSet::new();
     let mut parameters = HashSet::new();
     for (bid, block) in f.blocks.iter().enumerate() {
-        let mut values = HashMap::new();
+        let mut values: HashMap<ValueId, Type> = HashMap::new();
         let mut consumed = HashSet::new();
         for instruction in &block.instructions {
             require(
@@ -175,6 +192,63 @@ fn validate_function(
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::BeginIndexed(id)
+                | InstructionKind::ReadIndexed(id)
+                | InstructionKind::ProtectIndexed(id)
+                | InstructionKind::WriteIndexed { access: id, .. }
+                | InstructionKind::CheckIndex { access: id, .. } => {
+                    let plan = f
+                        .accesses
+                        .get(id.0)
+                        .ok_or_else(|| ValidationError("invalid indexed access identity".into()))?;
+                    let (selected, arrays) =
+                        plan.shape(f, program.types()).map_err(ValidationError)?;
+                    let root = &f.places[plan.root.0];
+                    match instruction.kind {
+                        InstructionKind::CheckIndex { step, value, .. } => {
+                            require(step < arrays.len(), "invalid indexed bounds step")?;
+                            require(
+                                value_type(value)?.is_integer(),
+                                "runtime array index requires an integer",
+                            )?;
+                            None
+                        }
+                        InstructionKind::ReadIndexed(_) => {
+                            require(
+                                capabilities.get(selected).copy,
+                                "runtime-indexed extraction requires Copy",
+                            )?;
+                            require(
+                                root.kind != PlaceKind::Receiver || !selected.is_aggregate(),
+                                "restricted receiver indexed extraction",
+                            )?;
+                            Some(selected)
+                        }
+                        InstructionKind::ProtectIndexed(_)
+                        | InstructionKind::WriteIndexed { .. } => {
+                            require(
+                                root.kind != PlaceKind::Receiver
+                                    && match root.ty {
+                                        Type::Reference { mutable, .. } => mutable,
+                                        _ => root.mutable,
+                                    },
+                                "indexed write requires mutable owner or exclusive reference",
+                            )?;
+                            require(
+                                !selected.is_aggregate() && selected.referent().is_none(),
+                                "indexed assignment requires primitive subobject",
+                            )?;
+                            if let InstructionKind::WriteIndexed { value, .. } = instruction.kind {
+                                require(
+                                    value_type(value)? == selected,
+                                    "indexed write type mismatch",
+                                )?;
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                }
                 InstructionKind::StaticRef { storage, field } => {
                     let s = program.statics.get(storage.0).ok_or_else(|| {
                         ValidationError("invalid static-reference identity".into())
@@ -622,6 +696,7 @@ fn validate_function(
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
+    crate::indexed::validate(f, program.types()).map_err(ValidationError)?;
     let facts = crate::binding_analysis::analyze(f, Some(capabilities))
         .map_err(|d| ValidationError(d.message))?;
     crate::loan_analysis::analyze(program, f, &facts).map_err(|d| ValidationError(d.message))

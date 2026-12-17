@@ -89,6 +89,7 @@ fn base(mutable: bool) -> Program {
         arrays: vec![],
         structs: vec![],
         functions: vec![Function {
+            accesses: Vec::new(),
             borrowed_return: None,
             name: "f".into(),
             parameters: vec![],
@@ -703,6 +704,7 @@ fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
     receiver.kind = PlaceKind::Receiver;
     receiver.mutable = false;
     p.functions.push(Function {
+        accesses: Vec::new(),
         borrowed_return: None,
         name: "drop_R".into(),
         parameters: vec![Type::Struct(0)],
@@ -1080,6 +1082,7 @@ fn returned_function(mutable: bool, attenuate: bool) -> Function {
     parameter.mutable = false;
     let result = r(mutable && !attenuate);
     Function {
+        accesses: Vec::new(),
         name: "returned".into(),
         parameters: vec![r(mutable)],
         result,
@@ -2299,6 +2302,7 @@ fn recursive_owner() -> Program {
         ],
         functions: vec![
             Function {
+                accesses: Vec::new(),
                 name: "owner".into(),
                 parameters: vec![],
                 result: Type::Unit,
@@ -2347,6 +2351,7 @@ fn recursive_owner() -> Program {
                 )],
             },
             Function {
+                accesses: Vec::new(),
                 name: "drop_resource".into(),
                 parameters: vec![resource],
                 result: Type::Unit,

@@ -592,9 +592,13 @@ pub(crate) fn evaluate(
     for e in &p.required_constants {
         formation.integer(e)?;
     }
+    for e in &p.index_candidates {
+        prepare_index(e, &mut formation)?;
+    }
     for a in &p.type_annotations {
         formation.annotation(a)?;
     }
+    ordinary_index_budgets(p, &formation.out.integers)?;
     formation.refresh(Span::new(0, 0))?;
     formation.out.named = p
         .constants
@@ -625,4 +629,153 @@ pub(crate) fn evaluate(
         })
         .collect();
     Ok(formation.out)
+}
+
+// Classification is by resolved identities, never by catching evaluator failures.
+fn classify_index(
+    e: &Expr,
+    uses: &HashMap<Span, Resolution>,
+) -> Result<HashMap<Span, bool>, Diagnostic> {
+    let mut modes = HashMap::new();
+    let mut borrowed_roots = std::collections::HashSet::new();
+    let mut pending = vec![(e, false)];
+    while let Some((e, ready)) = pending.pop() {
+        if modes.contains_key(&e.span) {
+            continue;
+        }
+        if !ready {
+            // A static used as an explicit borrow root is not a direct value read.
+            // Only the root is exempt here; index operands retain ordinary resolution.
+            if let ExprKind::Borrow { operand, .. } = &e.kind {
+                let mut root = semantic::ungroup(operand);
+                while let ExprKind::Field { owner, .. } = &root.kind {
+                    root = semantic::ungroup(owner);
+                }
+                if let ExprKind::Name(n) = &root.kind {
+                    borrowed_roots.insert(n.span);
+                }
+            }
+            pending.push((e, true));
+            pending.extend(e.children().into_iter().rev().map(|e| (e, false)));
+            continue;
+        }
+        let own = match &e.kind {
+            ExprKind::Name(n) => match uses.get(&n.span) {
+                Some(Resolution::Local(_)) => true,
+                Some(Resolution::Static(_)) if borrowed_roots.contains(&n.span) => true,
+                Some(Resolution::Constant(_)) => false,
+                _ => {
+                    constant_id(n, uses)?;
+                    false
+                }
+            },
+            ExprKind::Call { name, .. } => {
+                if !matches!(uses.get(&name.span), Some(Resolution::Function(_))) {
+                    return Err(error(name.span, "unresolved or non-function index call"));
+                }
+                true
+            }
+            ExprKind::Deref(_) | ExprKind::Borrow { .. } | ExprKind::Move(_) => true,
+            _ => false,
+        };
+        modes.insert(e.span, own || e.children().iter().any(|e| modes[&e.span]));
+    }
+    Ok(modes)
+}
+fn prepare_index(e: &Expr, formation: &mut Formation<'_>) -> Result<(), Diagnostic> {
+    let modes = classify_index(e, formation.uses)?;
+    if !modes[&e.span] {
+        formation.integer(e)?;
+        return Ok(());
+    }
+    // Required subindices retain their larger budget; ordinary work in this
+    // index has the existing 512-node limit, including nested runtime indices.
+    let mut pending = vec![e];
+    let mut nodes = 0usize;
+    while let Some(part) = pending.pop() {
+        nodes += 1;
+        if nodes > 512 {
+            return Err(error(
+                e.span,
+                "ordinary runtime index expression node limit exceeded (512)",
+            ));
+        }
+        if let ExprKind::Field { owner, field } = &part.kind
+            && let ProjectionKind::Index(index) = &field.kind
+        {
+            pending.push(owner);
+            if modes[&index.span] {
+                pending.push(index);
+            } else {
+                formation.integer(index)?;
+            }
+        } else if let ExprKind::Repeat { value, count } = &part.kind {
+            formation.integer(count)?;
+            pending.push(value);
+        } else {
+            pending.extend(part.children());
+        }
+    }
+    Ok(())
+}
+
+fn ordinary_index_budgets(p: &Program, integers: &HashMap<Span, usize>) -> Result<(), Diagnostic> {
+    let mut statements: Vec<_> = p.functions.iter().flat_map(|f| f.body.iter()).collect();
+    while let Some(s) = statements.pop() {
+        let mut expressions = Vec::new();
+        match &s.kind {
+            StatementKind::Binding { value, .. } | StatementKind::Return(value) => {
+                expressions.extend(value)
+            }
+            StatementKind::Assign { value, .. } => expressions.push(value),
+            StatementKind::Write { target, value } => {
+                expressions.push(target);
+                expressions.push(value);
+            }
+            StatementKind::Call(e) | StatementKind::Drop(e) => expressions.push(e),
+            StatementKind::Block(b) | StatementKind::Loop(b) => statements.extend(&b.statements),
+            StatementKind::While { condition, body } => {
+                expressions.push(condition);
+                statements.extend(&body.statements);
+            }
+            StatementKind::If {
+                condition,
+                then_block,
+                otherwise,
+            } => {
+                expressions.push(condition);
+                statements.extend(&then_block.statements);
+                if let Some(s) = otherwise {
+                    statements.push(s);
+                }
+            }
+            _ => {}
+        }
+        for e in expressions {
+            let mut pending = vec![e];
+            let mut nodes = 0usize;
+            while let Some(part) = pending.pop() {
+                nodes += 1;
+                if nodes > 512 {
+                    return Err(error(
+                        e.span,
+                        "ordinary expression node resource limit exceeded (512)",
+                    ));
+                }
+                match &part.kind {
+                    ExprKind::Field { owner, field } => {
+                        pending.push(owner);
+                        if let ProjectionKind::Index(index) = &field.kind
+                            && !integers.contains_key(&index.span)
+                        {
+                            pending.push(index);
+                        }
+                    }
+                    ExprKind::Repeat { value, .. } => pending.push(value),
+                    _ => pending.extend(part.children()),
+                }
+            }
+        }
+    }
+    Ok(())
 }

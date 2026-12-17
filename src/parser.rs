@@ -16,6 +16,7 @@ pub fn parse(text: &str) -> Result<Program, Diagnostic> {
         statement_depth: 0,
         type_annotations: Vec::new(),
         type_depth: 0,
+        index_candidates: Vec::new(),
         required_constants: Vec::new(),
         constant_depth: 0,
         required_nodes: 0,
@@ -33,6 +34,7 @@ struct Parser<'a> {
     statement_depth: usize,
     type_annotations: Vec<TypeAnnotation>,
     type_depth: usize,
+    index_candidates: Vec<std::sync::Arc<Expr>>,
     required_constants: Vec<std::sync::Arc<Expr>>,
     constant_depth: usize,
     required_nodes: usize,
@@ -109,7 +111,7 @@ impl Parser<'_> {
         self.required_constants.push(result.clone());
         Ok(result)
     }
-    fn projection(&mut self) -> Result<Projection, Diagnostic> {
+    fn projection(&mut self, required: bool) -> Result<Projection, Diagnostic> {
         if self.eat(Kind::Dot) {
             let name = self.name()?;
             Ok(Projection {
@@ -118,7 +120,12 @@ impl Parser<'_> {
             })
         } else {
             self.expect(Kind::LBracket)?;
+            let candidate = !required && self.constant_depth == 0;
             let index = self.required_expression()?;
+            if candidate {
+                self.required_constants.pop();
+                self.index_candidates.push(index.clone());
+            }
             self.expect(Kind::RBracket)?;
             Ok(Projection {
                 span: index.span,
@@ -323,6 +330,7 @@ impl Parser<'_> {
             functions,
             structs,
             type_annotations: self.type_annotations,
+            index_candidates: self.index_candidates,
             required_constants: self.required_constants,
         })
     }
@@ -359,7 +367,7 @@ impl Parser<'_> {
             if return_field.len() >= crate::aggregate::MAX_DEPTH {
                 return Err(self.error("projection path resource limit exceeded (64)"));
             }
-            return_field.push(self.projection()?);
+            return_field.push(self.projection(true)?);
         }
         self.expect(Kind::LBrace)?;
         let mut body = Vec::new();
@@ -721,7 +729,7 @@ impl Parser<'_> {
             if self.nodes > self.node_limit() {
                 return Err(self.size_error());
             }
-            let field = self.projection()?;
+            let field = self.projection(false)?;
             let span = left.span.through(field.span);
             left = Expr {
                 kind: ExprKind::Field {

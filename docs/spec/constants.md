@@ -260,3 +260,14 @@ substitutions, removals and excluded terminators retain their previous accountin
 Malformed IR is subject to the static shape, eligibility, expansion and physical-byte
 checks independently of source-side counters. Resource rejection is a controlled
 compilation diagnostic, never permission to omit data or cleanup.
+
+## Ordinary index classification
+
+For ordinary indexing, resolved runtime bindings and supported runtime operations distinguish
+runtime-dependent indices from eligible required expressions. Classification inspects all
+operands, including skipped ones; static direct reads and unresolved names remain invalid.
+Eligible indices still undergo required typing/evaluation and canonical numeric conversion.
+Arithmetic failure, invalid projections or resource exhaustion never trigger runtime fallback.
+A genuinely runtime expression such as `index + 1 / 0` instead has ordinary runtime arithmetic
+behavior. Constant subindices nested in that expression remain required. This classification
+does not extend the eligibility of array lengths, repetition counts or any declaration initializer.

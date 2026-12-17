@@ -479,6 +479,32 @@ fn lower_function(
             )));
         }
     }
+    for plan in &f.accesses {
+        let p = plan.root.0;
+        if f.places[p].ty.referent().is_none() && slots[p].is_none() {
+            let layout = &layouts[p];
+            slots[p] = Some(b.create_sized_stack_slot(cl::StackSlotData::new(
+                cl::StackSlotKind::ExplicitSlot,
+                layout.size.max(1),
+                layout.align_shift,
+            )));
+        }
+    }
+    let access_offsets: Vec<_> = f
+        .accesses
+        .iter()
+        .map(|_| b.declare_var(types::I64))
+        .collect();
+    let access_pointers: Vec<_> = f
+        .accesses
+        .iter()
+        .map(|_| b.declare_var(types::I64))
+        .collect();
+    let access_layouts = f
+        .accesses
+        .iter()
+        .map(|p| indexed_layout(p, f, structs, &struct_layouts))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut flags = vec![None; f.places.len()];
     for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
         let place = match instruction.kind {
@@ -510,11 +536,22 @@ fn lower_function(
         let mut aggregates: HashMap<ir::ValueId, Vec<Option<cl::Value>>> = HashMap::new();
         for instruction in &f.blocks[index].instructions {
             if let ir::InstructionKind::Receiver(p) = instruction.kind {
-                for (offset, var) in
-                    (parameters[0]..).zip(aggregate_variables[p.0].iter().flatten())
-                {
-                    let value = b.block_params(blocks[f.entry.0])[offset];
-                    b.def_var(*var, value);
+                let mut parameter = parameters[0];
+                for (component, var) in aggregate_variables[p.0].iter().enumerate() {
+                    if let Some(var) = var {
+                        let value = b.block_params(blocks[f.entry.0])[parameter];
+                        parameter += 1;
+                        if let Some(slot) = slots[p.0] {
+                            b.ins().stack_store(
+                                types::I64,
+                                value,
+                                slot,
+                                layouts[p.0].offsets[component],
+                            );
+                        } else {
+                            b.def_var(*var, value);
+                        }
+                    }
                 }
                 continue;
             }
@@ -589,6 +626,27 @@ fn lower_function(
                 .filter(|t| t.is_aggregate());
             if let Some(ty) = aggregate_type {
                 let fields = match &instruction.kind {
+                    ir::InstructionKind::ReadIndexed(id) => {
+                        let ptr = indexed_pointer(
+                            &mut b,
+                            &f.accesses[id.0],
+                            f,
+                            &variables,
+                            &slots,
+                            access_offsets[id.0],
+                        );
+                        let child = layout(ty, structs)?;
+                        components(ty, structs)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, t)| {
+                                machine_type(t).map(|t| {
+                                    b.ins()
+                                        .load(t, cl::MemFlagsData::new(), ptr, child.offsets[i])
+                                })
+                            })
+                            .collect()
+                    }
                     ir::InstructionKind::Parameter(i) => {
                         let mut offset = parameters[*i];
                         components(ty, structs)
@@ -755,6 +813,81 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                ir::InstructionKind::BeginIndexed(id) => {
+                    let offset = b
+                        .ins()
+                        .iconst(types::I64, i64::from(access_layouts[id.0].0));
+                    b.def_var(access_offsets[id.0], offset);
+                    None
+                }
+                ir::InstructionKind::CheckIndex {
+                    access,
+                    step,
+                    value,
+                } => {
+                    let (length, stride) = access_layouts[access.0].1[*step];
+                    let (index_type, index) = get(*value)?;
+                    let index = index.ok_or("missing index payload")?;
+                    // Unsigned comparison also rejects every negative signed value.
+                    // Extend the original width first; never narrow before checking.
+                    let wide = if matches!(index_type, Type::I32 | Type::U32) {
+                        if signed(index_type) {
+                            b.ins().sextend(types::I64, index)
+                        } else {
+                            b.ins().uextend(types::I64, index)
+                        }
+                    } else {
+                        index
+                    };
+                    let invalid =
+                        b.ins()
+                            .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, wide, length as i64);
+                    panic_if(
+                        &mut b,
+                        module,
+                        runtime,
+                        invalid,
+                        source,
+                        instruction.span,
+                        "array index out of bounds",
+                    )?;
+                    let relative = b.ins().imul_imm_s(wide, i64::from(stride));
+                    let previous = b.use_var(access_offsets[access.0]);
+                    let offset = b.ins().iadd(previous, relative);
+                    b.def_var(access_offsets[access.0], offset);
+                    None
+                }
+                ir::InstructionKind::ProtectIndexed(id) => {
+                    let ptr = indexed_pointer(
+                        &mut b,
+                        &f.accesses[id.0],
+                        f,
+                        &variables,
+                        &slots,
+                        access_offsets[id.0],
+                    );
+                    b.def_var(access_pointers[id.0], ptr);
+                    None
+                }
+                ir::InstructionKind::ReadIndexed(id) => {
+                    let ptr = indexed_pointer(
+                        &mut b,
+                        &f.accesses[id.0],
+                        f,
+                        &variables,
+                        &slots,
+                        access_offsets[id.0],
+                    );
+                    machine_type(ty.unwrap())
+                        .map(|t| b.ins().load(t, cl::MemFlagsData::new(), ptr, 0))
+                }
+                ir::InstructionKind::WriteIndexed { access, value } => {
+                    let ptr = b.use_var(access_pointers[access.0]);
+                    if let Some(value) = get(*value)?.1 {
+                        b.ins().store(cl::MemFlagsData::new(), value, ptr, 0);
+                    }
+                    None
+                }
                 ir::InstructionKind::Length(p) => {
                     let ty = f.places[p.0].ty;
                     let Type::Array(a) = ty.referent().unwrap_or(ty) else {
@@ -1163,4 +1296,54 @@ fn binary(
         _ => return Err("backend implementation error: unsupported binary operation".into()),
     };
     Ok(b.ins().icmp(cc, a, c))
+}
+
+// The fixed offset and dynamic strides all use the owner/static layout routine.
+fn indexed_layout(
+    plan: &crate::indexed::AccessPlan,
+    f: &ir::Function,
+    types: Types<'_>,
+    layouts: &[Layout],
+) -> Result<(i32, Vec<(usize, u32)>), String> {
+    let root = f.places[plan.root.0].ty;
+    let mut ty = root.referent().unwrap_or(root);
+    let mut fixed = 0i32;
+    let mut dynamic = Vec::new();
+    for step in &plan.path {
+        match *step {
+            crate::indexed::Step::Fixed(step) => {
+                fixed = fixed
+                    .checked_add(projection(ty, ProjectionPath::step(step), types, layouts).0)
+                    .ok_or("indexed offset overflow")?;
+                ty = crate::semantic::projected_type(ty, ProjectionPath::step(step), types)
+                    .map_err(str::to_string)?;
+            }
+            crate::indexed::Step::Runtime => {
+                let Type::Array(a) = ty else {
+                    return Err("invalid indexed type".into());
+                };
+                let a = types.arrays[a];
+                dynamic.push((a.length, layout(a.element, types)?.size));
+                ty = a.element;
+            }
+        }
+    }
+    Ok((fixed, dynamic))
+}
+fn indexed_pointer(
+    b: &mut FunctionBuilder<'_>,
+    plan: &crate::indexed::AccessPlan,
+    f: &ir::Function,
+    variables: &[Option<cranelift_frontend::Variable>],
+    slots: &[Option<cl::StackSlot>],
+    offset: cranelift_frontend::Variable,
+) -> cl::Value {
+    let p = plan.root.0;
+    let base = if f.places[p].ty.referent().is_some() {
+        b.use_var(variables[p].unwrap())
+    } else {
+        b.ins().stack_addr(types::I64, slots[p].unwrap(), 0)
+    };
+    let offset = b.use_var(offset);
+    b.ins().iadd(base, offset)
 }

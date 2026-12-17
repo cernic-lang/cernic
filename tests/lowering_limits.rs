@@ -461,6 +461,10 @@ fn cli_required_projection_combinations_and_repetition_effects() {
 }
 #[test]
 fn cli_invalid_projection_components_and_limits() {
+    accepts(
+        "struct S{x:[i32;2]}fn f(a:&S)->i32{let i:i32=0;return a.x[i];}",
+        false,
+    );
     rejects(
         &format!("fn f(a:i32)->i32{{return a{};}}", ".x".repeat(65)),
         "projection path resource limit exceeded (64)",
@@ -488,7 +492,6 @@ fn cli_invalid_projection_components_and_limits() {
             "field access requires a local or parameter owner",
         ),
         ("return a.x[2];", "out of bounds"),
-        ("let i:i32=0;return a.x[i];", "runtime-dependent binding"),
         (
             "let p:P=a.p;return 0;",
             "non-Copy aggregate field extraction",

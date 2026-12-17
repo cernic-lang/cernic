@@ -37,3 +37,8 @@ TYPE-011.59 allowed different provenance enforcement mechanisms without a mandat
 ## Laboratory limitations to remember
 
 The reference-machine candidates still have trusted authority assertions, incomplete lifetime normalization, restricted initialization/prefix models and no native memory operations. Whole-state snapshots and append-only records have scaling costs. Abstract budgets omit some structural comparisons/interval checks and are not host-time/memory bounds. Cleanup can fail under exhausted laboratory event budgets without demonstrating a production cleanup-progress policy. Native padding/inactive-byte readability remains unimplemented (historical criterion 29 partial). See [experiment scope](architecture/experiments.md) before treating a model result as a language guarantee.
+
+The implemented runtime-indexing subset uses conservative containing-array regions after the
+first dynamic step. Future work includes persistent dynamic borrowing, refined disjointness,
+aggregate-subobject replacement and broader temporary projections. These remain distinct from
+the implemented Copy reads and primitive writes; none changes accepted long-term place semantics.
