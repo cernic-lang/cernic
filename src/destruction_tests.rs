@@ -9,6 +9,47 @@ const RESOURCE: &str =
     "struct R { id: i32 } drop R(self) { record(self.id); } fn record(id: i32) -> unit { return; }";
 
 #[test]
+fn integer_conversion_evaluation_order_failures_and_narrow_destructor_payloads() {
+    let helpers = "struct R{a:u8,b:i16,c:u16,d:i8}drop R(self){record(i32.checked(self.a));record(i32.checked(self.b));record(i32.checked(self.c));record(i32.checked(self.d));}fn record(x:i32)->unit{return;}fn value(tag:i32,n:i32)->i32{record(tag);return n;}";
+    let text = format!(
+        "{helpers}fn main()->unit{{let a:u8=u8.checked(value(1,42));let b:u8=u8.wrapping(value(2,298));let c:u8=u8.saturating(value(3,300));let d:u8=u8.checked(i16.checked(value(4,42)));if false&&u8.checked(value(99,300))==0{{record(98);}}let r:R=R{{a:a,b:-32768,c:65535,d:-128}};record(i32.checked(b));record(i32.checked(c));record(i32.checked(d));return;}}"
+    );
+    let (events, out) = native(&text);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [1, 2, 3, 4, 42, 255, 42, 42, -32768, 65535, -128]);
+    for (expr, reason, want) in [
+        (
+            "u8.checked(value(5,300))",
+            "checked integer conversion",
+            vec![5],
+        ),
+        (
+            "u8.wrapping(value(6,2147483647)+value(7,1))",
+            "addition overflow",
+            vec![6, 7],
+        ),
+        (
+            "u8.saturating(value(8,1)/value(9,0))",
+            "division by zero",
+            vec![8, 9],
+        ),
+    ] {
+        let (events, out) = native(&format!(
+            "{helpers}fn main()->unit{{let r:R=R{{a:11,b:12,c:13,d:14}};let x:u8={expr};record(99);return;}}"
+        ));
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        assert_eq!(
+            events, want,
+            "failure aborts without later evaluation or cleanup"
+        );
+    }
+}
+
+#[test]
 fn borrowed_mutation_cleanup_observes_current_payload() {
     trace(
         "fn update(r: &mut R) -> unit { r.id = r.id + 10; return; } fn take(r: R) -> R { return move r; } fn f(flag: bool) -> unit { var r: R = R { id: 1 }; update(&mut r); if flag { drop r; } r = R { id: 2 }; update(&mut r); let q: R = take(move r); return; } fn main() -> unit { f(true); f(false); return; }",

@@ -34,9 +34,9 @@ Typed integer arguments use evaluated value/type identity; direct parameters and
 
 ## Implemented required evaluation (v0.13)
 
-The compiler implements the required subset for `[T; expression]`, `place[expression]` and indexed `from parameter[expression]` paths. These use the existing expression parser, precedence and source spans. A shared evaluator accepts integer/Boolean literals, grouping, unary `-`/`!`, arithmetic `+ - * / %`, equality/comparisons and `&&`/`||`. Runtime binding names, calls, borrowing, dereferencing, movement, aggregate construction/projection and binding-dependent `.len` are ineligible, even in skipped logical operands. Version 0.14 adds the named constants, assertions and non-shift bitwise operations below; v0.15 adds eligible aggregate construction, projections and repetition. Constant functions, conversions/casts, shifts and broader queries remain future capabilities; this implementation boundary does not narrow the accepted contract above.
+The compiler implements the required subset for `[T; expression]`, `place[expression]` and indexed `from parameter[expression]` paths. These use the existing expression parser, precedence and source spans. A shared evaluator accepts integer/Boolean literals, grouping, unary `-`/`!`, arithmetic `+ - * / %`, equality/comparisons and `&&`/`||`. Runtime binding names, calls, borrowing, dereferencing, movement, aggregate construction/projection and binding-dependent `.len` are ineligible, even in skipped logical operands. Version 0.14 adds the named constants, assertions and non-shift bitwise operations below; v0.15 adds eligible aggregate construction, projections and repetition. Version 0.19 adds explicit integer policy conversions. Constant functions, general casts, shifts and broader queries remain future capabilities; this implementation boundary does not narrow the accepted contract above.
 
-All three integer contexts supply **no expected integer type**. Ordinary literal defaulting therefore gives expressions containing only unconstrained integer literals `i32`; no implicit `u64` context or promotion is introduced. Named constants introduced in v0.14 contribute their established declared types. The evaluator represents `i32`, `i64`, `u32`, `u64` and `bool` distinctly; direct typed fixtures cover wider/unsigned values and lossless adaptation, now also expressible through named constants. Operators validate their exact intermediate types before any widening. Checked fixed-width overflow/underflow, zero divisors, signed minimum negation and minimum / -1 fail through source diagnostics. Minimum % -1 is zero; signed division truncates toward zero and remainder follows its sign rule. Negative intermediate values are valid, for example `(2 - 4) + 6`. Final values must be integers, nonnegative and representable internally; array expansion limits and per-step index bounds are then checked. Boolean results are rejected, never converted to integers.
+All three integer contexts supply **no expected integer type**. Ordinary literal defaulting therefore gives expressions containing only unconstrained integer literals `i32`; no implicit `u64` context or promotion is introduced. Named constants introduced in v0.14 contribute their established declared types. The evaluator represents all eight fixed-width integer types and `bool` distinctly; direct typed fixtures cover wider/unsigned values and lossless adaptation, now also expressible through named constants. Operators validate their exact intermediate types before any widening. Checked fixed-width overflow/underflow, zero divisors, signed minimum negation and minimum / -1 fail through source diagnostics. Minimum % -1 is zero; signed division truncates toward zero and remainder follows its sign rule. Negative intermediate values are valid, for example `(2 - 4) + 6`. Final values must be integers, nonnegative and representable internally; array expansion limits and per-step index bounds are then checked. Boolean results are rejected, never converted to integers.
 
 Both logical operands receive eligibility and type checking; only the selected operand executes. Thus `false && (1 / 0 == 0)` evaluates successfully to false (then fails the integer-context requirement), but an unsupported call or invalid operand type remains a static error. Required expressions are checked in unused declarations and unreachable source. Ordinary `let x: i32 = 1 / 0;` remains valid to compile and panics if executed; this milestone adds no optional runtime folding.
 
@@ -271,3 +271,16 @@ Arithmetic failure, invalid projections or resource exhaustion never trigger run
 A genuinely runtime expression such as `index + 1 / 0` instead has ordinary runtime arithmetic
 behavior. Constant subindices nested in that expression remain required. This classification
 does not extend the eligibility of array lengths, repetition counts or any declaration initializer.
+
+## Required integer conversions (v0.19)
+
+The three [integer conversion policies](compatibility.md#implemented-integer-conversions-v019)
+work in constants, defaults, statics, lengths, required indices, repetition counts
+and assertions. Destination syntax supplies no operand context; exact intermediate
+types precede conversion. Required checked failure is a diagnostic and cannot fall
+back to runtime indexing. Dependency discovery, eligibility and typing include every
+operand, including skipped expressions. Only selected operands execute: skipping may
+avoid a range failure, but cannot hide an unknown name, cycle, invalid type or
+unsupported operation. Every conversion node/visit uses existing parsing, expression
+and cumulative evaluation budgets. Final length/index suitability and canonical
+numeric region identity are unchanged.

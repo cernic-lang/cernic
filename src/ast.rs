@@ -94,6 +94,11 @@ pub struct Expr {
 }
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Convert {
+        destination: Name,
+        policy: crate::integer::ConversionPolicy,
+        operand: Box<Expr>,
+    },
     Unit,
     Repeat {
         value: Box<Expr>,
@@ -198,7 +203,8 @@ impl Expr {
     /// Source-tree children, including required indices, for bounded AST handling.
     pub(crate) fn children(&self) -> Vec<&Expr> {
         match &self.kind {
-            ExprKind::Borrow { operand, .. }
+            ExprKind::Convert { operand, .. }
+            | ExprKind::Borrow { operand, .. }
             | ExprKind::Deref(operand)
             | ExprKind::Move(operand)
             | ExprKind::Group(operand)

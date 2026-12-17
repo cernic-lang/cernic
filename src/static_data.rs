@@ -119,10 +119,7 @@ pub(crate) fn validate(
                 );
             } else {
                 let valid = match (value.primitive, expected) {
-                    (Some(Constant::Integer(n)), Type::I32) => i32::try_from(n).is_ok(),
-                    (Some(Constant::Integer(n)), Type::I64) => i64::try_from(n).is_ok(),
-                    (Some(Constant::Integer(n)), Type::U32) => u32::try_from(n).is_ok(),
-                    (Some(Constant::Integer(n)), Type::U64) => u64::try_from(n).is_ok(),
+                    (Some(Constant::Integer(n)), ty) => ty.integer().is_some_and(|i| i.contains(n)),
                     (Some(Constant::Boolean(_)), Type::Bool)
                     | (Some(Constant::Unit), Type::Unit) => true,
                     _ => false,
@@ -159,12 +156,9 @@ pub(crate) fn encode(
         .zip(&layout.offsets)
     {
         let mut encoded: Vec<u8> = match (value.primitive, value.ty) {
-            (Some(Constant::Integer(n)), Type::I32 | Type::U32) => {
-                (n as u32).to_le_bytes().to_vec()
-            }
-            (Some(Constant::Integer(n)), Type::I64 | Type::U64) => {
-                (n as u64).to_le_bytes().to_vec()
-            }
+            (Some(Constant::Integer(n)), ty) if ty.is_integer() => (n as u64).to_le_bytes()
+                [..(ty.integer().expect("integer").bits() / 8) as usize]
+                .to_vec(),
             (Some(Constant::Boolean(b)), Type::Bool) => vec![u8::from(b)],
             (Some(Constant::Unit), Type::Unit) => vec![],
             _ => return Err("invalid static data encoding".into()),

@@ -51,4 +51,35 @@ Infallible exact, fallible exact, wrapping, saturating and rounded conversions a
 
 Parsing and bit reinterpretation are separate from value conversion. Representation operations follow [validity and capability evidence](representation.md#independent-capabilities); equal size is not enough. Foreign ABI compatibility is explicit. Domain wrappers may validate invariants through explicit conversion interfaces.
 
-Retain constraint origins and explicit semantic adaptation information for diagnostics, constant evaluation and lowering. Distinguish identity mismatch, missing approved conversion, ownership transfer, access/lifetime failure, unsupported analysis and ambiguity. This need not mandate a particular IR or one universal Boolean compatibility API. Exact conversion names, advanced solver/callable variance and some interface adaptations remain [open](../open-questions.md).
+Retain constraint origins and explicit semantic adaptation information for diagnostics, constant evaluation and lowering. Distinguish identity mismatch, missing approved conversion, ownership transfer, access/lifetime failure, unsupported analysis and ambiguity. This need not mandate a particular IR or one universal Boolean compatibility API. Broader conversion APIs, advanced solver/callable variance and some interface adaptations remain [open](../open-questions.md).
+
+## Implemented integer conversions (v0.19)
+
+All eight fixed-width integer identities are implemented. Exact identity is checked
+first. The complete strict implicit widening matrix is:
+
+| Source | Destinations |
+|---|---|
+| i8 | i16, i32, i64 |
+| u8 | u16, u32, u64, i16, i32, i64 |
+| i16 | i32, i64 |
+| u16 | u32, u64, i32, i64 |
+| i32 | i64 |
+| u32 | u64, i64 |
+| i64 | None |
+| u64 | None |
+
+This applies at existing value adaptation sites. It never maps existing aggregates
+or changes reference referent identity. Arithmetic/comparison may widen one established
+operand to the other's type; strict bitwise matching remains. No third type is chosen.
+
+The provisional `T.checked(e)` evaluates `e` once with independent operand typing,
+then accepts exactly the mathematical values representable by T. Failure is a required
+expression diagnostic or runtime abort-only panic, not a recoverable fallible API.
+`T.wrapping(e)` reduces modulo 2^N and interprets the resulting N-bit pattern using
+T's signedness. `T.saturating(e)` clamps to T's mathematical minimum/maximum.
+Every ordered integer pair supports all policies, including identity. None suppresses
+operand evaluation failures. Established u8 operands still overflow in
+`u16.checked(a + b)`; `u8.wrapping(300)` is 44; wrapping i8 negative one to u64
+produces u64::MAX. Parsing, bit reinterpretation, recoverable APIs and floating
+conversions remain separate capabilities; the broader policy distinctions remain.

@@ -118,3 +118,16 @@ Element addresses use established field offsets and array strides after full-wid
 validation. Unit and zero-sized elements still undergo logical bounds checks; minimum
 addressable storage and semantic identity remain unchanged. Retained native destinations are
 compiler-internal, never reference values that source code can copy or return.
+
+### Implemented narrow integer storage (v0.19)
+
+On supported x86-64 targets, integer payload sizes and natural alignments are 1, 2,
+4 and 8 bytes for 8, 16, 32 and 64 bits. Signed values use two's complement.
+Owners, projections, arrays and immutable data reuse one layout implementation;
+writes touch only the selected width. For `PacketHeader { kind: u8, flags: u8,
+length: u16, id: u32 }`, offsets are 0, 1, 2 and 4, size 8, alignment 4.
+Static encoding uses target byte order and zero-filled padding, without making
+padding values a language guarantee. Internal narrow arguments/results use explicit
+sign/zero extension. Existing flattened aggregate arguments, hidden aggregate-return
+scratch and native pointer returns are retained, without a public ABI promise.
+Zero-sized backing rules are unchanged.

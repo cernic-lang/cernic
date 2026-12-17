@@ -72,7 +72,7 @@ Executable builds require a parameterless `main` returning `i32` or `unit`. Chec
 
 ## Current capabilities
 
-- **Types and control flow:** fixed-width integers, Booleans, Unit, typed functions, direct calls, branches, loops and short-circuit expressions.
+- **Types and control flow:** 8/16/32/64-bit signed and unsigned integers, explicit checked/wrapping/saturating conversions, Booleans, Unit, typed functions, direct calls, branches, loops and short-circuit expressions.
 - **Ownership and borrowing:** explicit movement, verified structural Copy, shared and exclusive references, field/index-sensitive loans and exact borrowed-return contracts.
 - **Resource management:** custom destructors, deterministic scope cleanup and checked replacement; panic is abort-only.
 - **Aggregates:** nested nominal structs, fixed arrays, explicit field defaults, Copy-based repetition and bounds-checked runtime indexing.
@@ -84,7 +84,7 @@ The [supported syntax](docs/spec/syntax.md#implemented-frontend-subset) and [com
 
 ## Project status
 
-**Current compiler version: v0.18.0.** Cernic is experimental and actively developed. Syntax and compiler interfaces may change.
+**Current compiler version: v0.19.0.** Cernic is experimental and actively developed. Syntax and compiler interfaces may change.
 
 The [roadmap](ROADMAP.md) records priorities, [open questions](docs/open-questions.md) records unresolved design work, and [GitHub releases](https://github.com/cernic-lang/cernic/releases) preserve release history. Cernic's own implementation forbids unsafe Rust; this is not a general proof of language or dependency safety.
 

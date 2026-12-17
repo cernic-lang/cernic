@@ -17,6 +17,7 @@ pub mod constant_values;
 mod destruction_tests;
 pub mod diagnostics;
 pub mod indexed;
+pub mod integer;
 pub mod ir;
 pub mod ir_validation;
 pub mod lexer;

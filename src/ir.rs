@@ -219,6 +219,11 @@ pub enum InstructionKind {
         value: ValueId,
     },
     Widen(ValueId),
+    Convert {
+        value: ValueId,
+        destination: Type,
+        policy: crate::integer::ConversionPolicy,
+    },
     Unary {
         op: UnaryOp,
         value: ValueId,
@@ -451,6 +456,11 @@ impl fmt::Display for Program {
                         InstructionKind::Store { place, value } => {
                             format!("store @{}, %{}", place.0, value.0)
                         }
+                        InstructionKind::Convert {
+                            value,
+                            destination,
+                            policy,
+                        } => format!("{destination}.{policy} %{}", value.0),
                         InstructionKind::Widen(v) => format!("widen %{}", v.0),
                         InstructionKind::Unary { op, value } => {
                             format!("{op:?} %{}", value.0).to_lowercase()

@@ -55,3 +55,22 @@ checking only final array contents would not establish exactly-once execution.
 The executable stack fixtures include 60 recursively nested runtime indices, mixed nominal/array
 paths and ordinary calls. Existing zero-count validation-arm, cleanup-budget and earlier stack
 regressions remain mandatory. These tests are finite evidence, not a universal resource or safety proof.
+
+## Integer conversion evidence
+
+`tests/integer_conversions.rs` checks all 64 ordered integer pairs under three policies
+in required evaluation and native execution against independent mathematical values.
+Native comparisons use full widths before small return statuses. Every i8/u8/i16/u16
+source value is checked against a separate bit-mask oracle across all destinations
+and policies: 3,158,016 helper cases, not additional test functions. Runtime rejection
+requires the intended Cernic diagnostic and established platform panic status.
+
+`tests/integer_ir.rs` mutates operand identities, destination/result types, constants,
+static initializers and widening at the independent boundary. `tests/integer_native.rs`
+checks explicit object bytes, alignment, relocations, narrow writes with adjacent
+sentinels, and aggregate/pointer conventions. A native destructor trace observes
+exactly-once conversion operands, ordering, skipped operands, abort-only failures
+and narrow receiver payloads. Executable nesting fixtures run with actual debug,
+release and MSRV compilers; invalid fixtures require diagnostic rejection/status 1.
+Existing ownership, stack, indexing and cleanup-budget regressions remain required.
+Shared metadata is an engineering choice, not an independent correctness proof.

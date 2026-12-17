@@ -95,3 +95,15 @@ Foreign nullable pointers need trusted interpretation of whether null means abse
 ### Implemented fixed-size array boundary
 
 The implemented array subset uses the exact supported element type and evaluated length for structural identity, including distinct zero-length types. Version 0.13 accepts bounded required primitive expressions for lengths and indices; equivalent evaluated values identify the same shape or region. Arrays compose with forward-declared nominal structs and other arrays; references as elements and recursive by-value dependencies remain rejected, including zero-length dependencies. Complete contextual initializer lists and constant-index primitive access/borrowing are supported. Version 0.15 also supports contextual repetition `[expression; count]`: Copy is required at every count, zero does not execute the initializer, and positive counts execute it exactly once. Partial ownership and tuple/closure Copy implementation remain deferred. Structural arrays now derive Copy as described in the [memory contract](memory.md#implemented-copy-capabilities). The accepted Copy contract remains unchanged; see the current [syntax boundary](syntax.md#fixed-size-array-subset-v011).
+
+## Implemented fixed-width integers (v0.19)
+
+The compiler supports distinct `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64` and
+`u64` types throughout ordinary values, references, aggregates, required evaluation,
+defaults, statics and runtime indexing. Signed N-bit ranges are -2^(N-1) through
+2^(N-1)-1; unsigned ranges are 0 through 2^N-1. All are Copy. Checked arithmetic,
+exact-width complement/bitwise operations, comparison and directly signed minimum
+literals apply at every width. Unconstrained integers still default to i32 without
+promotion. Platform integers, 128-bit integers and floating execution remain deferred.
+The [conversion subset](compatibility.md#implemented-integer-conversions-v019)
+introduces neither Boolean truthiness nor new ownership capabilities.

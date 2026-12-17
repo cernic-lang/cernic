@@ -9,6 +9,10 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Reference { mutable: bool, to: Referent },
+    I8,
+    U8,
+    I16,
+    U16,
     I32,
     I64,
     U32,
@@ -21,6 +25,10 @@ pub enum Type {
 /// A reference cannot itself be a referent in this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Referent {
+    I8,
+    U8,
+    I16,
+    U16,
     I32,
     I64,
     U32,
@@ -33,6 +41,10 @@ pub enum Referent {
 impl Referent {
     pub fn ty(self) -> Type {
         match self {
+            Self::I8 => Type::I8,
+            Self::U8 => Type::U8,
+            Self::I16 => Type::I16,
+            Self::U16 => Type::U16,
             Self::I32 => Type::I32,
             Self::I64 => Type::I64,
             Self::U32 => Type::U32,
@@ -47,6 +59,10 @@ impl Referent {
 impl Type {
     pub fn reference(self, mutable: bool) -> Option<Self> {
         let to = match self {
+            Self::I8 => Referent::I8,
+            Self::U8 => Referent::U8,
+            Self::I16 => Referent::I16,
+            Self::U16 => Referent::U16,
             Self::I32 => Referent::I32,
             Self::I64 => Referent::I64,
             Self::U32 => Referent::U32,
@@ -69,18 +85,22 @@ impl Type {
     pub fn is_aggregate(self) -> bool {
         matches!(self, Self::Struct(_) | Self::Array(_))
     }
+    pub fn integer(self) -> Option<crate::integer::Integer> {
+        crate::integer::Integer::of(self)
+    }
     pub fn is_integer(self) -> bool {
-        matches!(self, Self::I32 | Self::I64 | Self::U32 | Self::U64)
+        self.integer().is_some()
     }
-    fn signed(self) -> bool {
-        matches!(self, Self::I32 | Self::I64)
+    pub fn signed(self) -> bool {
+        self.integer().is_some_and(|n| n.signed())
     }
-    /// Universally lossless conversions for the supported fixed-width integers.
+    /// Identity is exact compatibility; widening requires strict range inclusion.
     pub fn widens_to(self, target: Self) -> bool {
-        matches!(
-            (self, target),
-            (Self::I32, Self::I64) | (Self::U32, Self::U64) | (Self::U32, Self::I64)
-        )
+        self != target
+            && match (self.integer(), target.integer()) {
+                (Some(a), Some(b)) => b.min() <= a.min() && a.max() <= b.max(),
+                _ => false,
+            }
     }
 }
 impl std::fmt::Display for Type {
@@ -95,6 +115,10 @@ impl std::fmt::Display for Type {
             return write!(f, "struct#{id}");
         }
         f.write_str(match self {
+            Self::I8 => "i8",
+            Self::U8 => "u8",
+            Self::I16 => "i16",
+            Self::U16 => "u16",
             Self::I32 => "i32",
             Self::I64 => "i64",
             Self::U32 => "u32",
@@ -334,6 +358,10 @@ fn error(span: Span, message: impl Into<String>) -> Diagnostic {
 }
 pub(crate) fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
     Ok(match name.text.as_str() {
+        "i8" => Type::I8,
+        "u8" => Type::U8,
+        "i16" => Type::I16,
+        "u16" => Type::U16,
         "i32" => Type::I32,
         "i64" => Type::I64,
         "u32" => Type::U32,
@@ -1097,6 +1125,9 @@ impl Checker<'_> {
             ExprKind::Integer(_) => None,
             ExprKind::Boolean(_) => Some(Type::Bool),
             ExprKind::Name(name) => Some(self.name_type(name)?),
+            ExprKind::Convert { destination, .. } => {
+                Some(conversion_type(destination, self.types())?)
+            }
             ExprKind::Call { name, .. } => Some(self.signatures[self.function(name)?].result),
             _ => unreachable!("dispatched expression"),
         })
@@ -1309,6 +1340,7 @@ impl Checker<'_> {
             return Ok(self.record(expr, ty));
         }
         let ty = match &expr.kind {
+            ExprKind::Convert { .. } => self.conversion_expression(expr),
             ExprKind::Call { .. } => self.call_expression(expr),
             ExprKind::Binary {
                 op: BinaryOp::ShortCircuitAnd | BinaryOp::ShortCircuitOr,
@@ -1352,6 +1384,24 @@ impl Checker<'_> {
             return Ok(Some(self.record(expr, value.ty())));
         }
         Ok(None)
+    }
+    fn conversion_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
+        let ExprKind::Convert {
+            destination,
+            operand,
+            ..
+        } = &expr.kind
+        else {
+            unreachable!()
+        };
+        let target = conversion_type(destination, self.types())?;
+        if !self.expression(operand, None)?.is_integer() {
+            return Err(error(
+                operand.span,
+                "integer conversion requires an integer operand",
+            ));
+        }
+        Ok(target)
     }
     fn call_expression(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         Ok(match &expr.kind {
@@ -1781,20 +1831,15 @@ pub(crate) fn literal(
     ty: Type,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    let max = match (ty, negative) {
-        (Type::I32, false) => i32::MAX as u64,
-        (Type::I32, true) => i32::MAX as u64 + 1,
-        (Type::I64, false) => i64::MAX as u64,
-        (Type::I64, true) => i64::MAX as u64 + 1,
-        (Type::U32, false) => u32::MAX as u64,
-        (Type::U64, false) => u64::MAX,
-        _ => {
-            return Err(error(
-                span,
-                format!("integer literal is not valid for {ty}"),
-            ));
-        }
-    };
+    let integer = ty
+        .integer()
+        .filter(|i| !negative || i.signed())
+        .ok_or_else(|| error(span, format!("integer literal is not valid for {ty}")))?;
+    let max = if negative {
+        -integer.min()
+    } else {
+        integer.max()
+    } as u64;
     // Decimal accumulation is checked; arbitrarily long source literals cannot overflow Rust.
     let magnitude = digits.bytes().try_fold(0u64, |n, d| {
         n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
@@ -1869,4 +1914,15 @@ pub(crate) fn established_operands(
     } else {
         merge(a, b, span)
     }
+}
+
+pub(crate) fn conversion_type(name: &Name, types: Types<'_>) -> Result<Type, Diagnostic> {
+    let ty = type_name(name, types)?;
+    if !ty.is_integer() {
+        return Err(error(
+            name.span,
+            "conversion destination must be an integer type",
+        ));
+    }
+    Ok(ty)
 }

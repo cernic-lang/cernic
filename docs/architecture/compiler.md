@@ -32,7 +32,7 @@ Loops retain ordinary jumps and branches and a stack of innermost continuation/e
 
 ## Current native backend
 
-`backend/cranelift.rs` consumes only `ValidatedProgram`, declares all internal function signatures before defining bodies, and lowers instructions/blocks without repeating name resolution or type inference. The five direct Cranelift crates are pinned to compatible 0.137.1 versions; Cargo.lock records transitive versions. I32/I64 carry integer bits while semantic types select signed operations; Boolean payloads are canonical I8 0/1. Unit parameters, values, places and returns have no machine payload, but their source evaluation and calls remain. Nested structs recursively decompose into primitive-leaf SSA variables and flattened internal arguments, omitting unit payloads. Aggregate returns use a hidden pointer to caller-owned scratch storage with one eight-byte slot per recursively expanded primitive/unit component; unit slots are never read or written. This narrowly scoped indirect-return strategy avoids assuming arbitrary native multi-value returns on Windows or Linux. It is an internal implementation choice, not a source layout or public ABI.
+`backend/cranelift.rs` consumes only `ValidatedProgram`, declares all internal function signatures before defining bodies, and lowers instructions/blocks without repeating name resolution or type inference. The five direct Cranelift crates are pinned to compatible 0.137.1 versions; Cargo.lock records transitive versions. I8/I16/I32/I64 carry integer bits while semantic types select signed operations; Boolean payloads are canonical I8 0/1. Unit parameters, values, places and returns have no machine payload, but their source evaluation and calls remain. Nested structs recursively decompose into primitive-leaf SSA variables and flattened internal arguments, omitting unit payloads. Aggregate returns use a hidden pointer to caller-owned scratch storage with one eight-byte slot per recursively expanded primitive/unit component; unit slots are never read or written. This narrowly scoped indirect-return strategy avoids assuming arbitrary native multi-value returns on Windows or Linux. It is an internal implementation choice, not a source layout or public ABI.
 
 Destructor associations retain nominal type and function IDs. `Receiver` places are initialized directly from incoming decomposed fields, with no intermediate owned parameter or automatic receiver cleanup. Destructors use the same internal scalar argument convention as ordinary struct inputs, including calls with no payload for all-unit-field structs. Cleanup calls preserve live SSA values and aggregate return results; the caller-owned return scratch slot is storage, not a second semantic owner. This is an internal implementation choice, not a stable destructor ABI.
 
@@ -42,7 +42,7 @@ Local symbols use function IDs and stay separate from runtime imports and the ge
 
 Cranelift variables represent non-address-taken primitive places and reference descriptors; Cranelift performs internal SSA construction and register allocation. All blocks are created before lowering and sealed after edges are complete, including loop back edges and generated failure blocks. Scope-entry markers reset any associated cleanup flags; subsequent installations define new iteration values. Cranelift verification runs before function definitions and object emission. Verification failures are compiler defects. Host-native ISA detection and calling conventions are used; these choices establish neither cross-compilation nor a public Cernic ABI.
 
-Signed/unsigned add, subtract and multiply use overflow-result instructions followed by explicit failure branches. Negation checks MIN; division and remainder check zero; signed division also checks MIN / -1. Signed remainder substitutes +1 for a -1 divisor before the backend remainder operation, giving zero without invoking hardware/backend division-overflow behavior. Widening sign-extends i32 and zero-extends u32; constants retain their validated bit patterns, including u64::MAX. Backend optimization is disabled for this milestone; ordinary backend legalization does not change required Cernic checks or source evaluation order.
+Signed/unsigned add, subtract and multiply use overflow-result instructions followed by explicit failure branches. Negation checks MIN; division and remainder check zero; signed division also checks MIN / -1. Signed remainder substitutes +1 for a -1 divisor before the backend remainder operation, giving zero without invoking hardware/backend division-overflow behavior. Widening sign-extends signed sources and zero-extends unsigned sources to the validated destination width; constants retain their validated bit patterns, including u64::MAX. Backend optimization is disabled for this milestone; ordinary backend legalization does not change required Cernic checks or source evaluation order.
 
 Failure blocks write static operation/location messages to stderr using `_write` (Windows) or `write` (Linux), then terminate the process using `TerminateProcess` or `abort`. No allocation is required for generated diagnostics. A defensive explicit trap follows the non-returning termination call; required arithmetic failures do not rely on accidental hardware faults. No unwind/cleanup behavior is introduced. Full debug information, stack traces and operand-value diagnostics are deferred.
 
@@ -633,3 +633,42 @@ with exit 1. Each executable reports `cernic 0.18.0`. The 105 local documentatio
 check successfully. Linux smoke syntax passes in WSL, but Linux native execution is unavailable
 locally because WSL has no Rust or C toolchain. Independent v0.18 approval and hosted CI are
 separate release gates; these local results do not claim either has passed.
+
+
+## Integer types and explicit conversions (v0.19)
+
+`integer.rs` centralizes widths, signedness, mathematical ranges and conversion
+policy. Semantic Type/Referent identities and evaluator variants stay distinct for
+all eight integers. Strict range inclusion defines implicit widening, separately
+from exact identity. Required and ordinary typing preserve established operands
+before result adaptation. Dedicated Convert AST nodes carry a typed policy and a
+destination name resolved in type context. Operands receive no destination context.
+
+Lowering evaluates once, then emits `Convert { value, destination, policy }`, separate
+from infallible Widen. Independent validation checks operand availability, integer
+eligibility and exact result/destination identity. Constants/static values use the
+same range metadata while preserving independent shape and ownership validation.
+Integer results carry no loan or owned resource. Existing intermediate saving,
+argument order, cleanup and protected runtime-index access remain unchanged.
+
+Required conversion uses i128 mathematical values, sufficient for every supported
+integer, while arithmetic retains exact-width checked operations. Native conversions
+extend with source signedness to 64 bits, compare applicable bounds with source
+signedness, and check/clamp before reduction. Wrapping preserves sign extension
+of negative narrow sources. At most two range predicates/failure branches are emitted.
+Native 8/16-bit arithmetic extends to 32 bits, executes existing checked arithmetic,
+checks the original semantic range and reduces. This is one bounded helper call.
+Bitwise operations and comparisons retain exact widths. Narrow ABI extensions are
+explicit. Shared owner/static layout uses 1/2/4/8-byte widths. The existing aggregate
+return scratch convention retains eight-byte slots with width-correct accesses.
+
+Small recursive conversion helpers preserve the existing dispatch architecture;
+iterative child discovery includes operands. Parser nesting 64, AST depth 128,
+ordinary/required nodes 512/4096, per-required executed visits 4096 and cumulative
+parsing/evaluation work 262144 remain unchanged, as do aggregate/static/access limits.
+Conversion emission shares the 262144-instruction compilation budget with scope
+entries, validation arms and cleanup preflight. Transfers are not charged twice;
+substitution rules and exclusion of terminators from the instruction metric are
+unchanged. Native expansion is bounded per instruction, not a universal memory,
+object-size or execution-time bound. No stack-size, optimization, toolchain or
+dependency change is introduced.

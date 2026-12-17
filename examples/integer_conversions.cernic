@@ -1,0 +1,17 @@
+fn decode_u16_be(bytes: &[u8; 2]) -> u16 {
+    let high: u16 = bytes[0];
+    let low: u16 = bytes[1];
+    return high * 256 + low;
+}
+
+fn main() -> i32 {
+    let bytes: [u8; 2] = [0, 42];
+    let decoded: u16 = decode_u16_be(&bytes);
+    let checked: u8 = u8.checked(decoded);
+    let wrapped: u8 = u8.wrapping(298);
+    let saturated: u8 = u8.saturating(300);
+    if checked == 42 && wrapped == 42 && saturated == 255 {
+        return i32.checked(checked);
+    }
+    return 0;
+}

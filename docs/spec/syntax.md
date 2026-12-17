@@ -20,7 +20,7 @@ field      = name ":" primitive_type
 function   = "fn" name "(" [parameter ("," parameter)* [","]] ")" "->" type
              ["from" name] "{" statement* "}"
 parameter  = name ":" type
-primitive_type = "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+primitive_type = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "bool" | "unit"
 referent   = primitive_type | struct_name
 type       = referent | "&" ["mut"] referent
 statement  = ("let" | "var") name ":" type ["=" expression] ";"
@@ -35,7 +35,9 @@ if_statement = "if" expression block ["else" (block | if_statement)]
 while_statement = "while" expression block
 loop_statement = "loop" block
 call       = name "(" [expression ("," expression)*] ")"
-primary    = decimal_integer | "true" | "false" | name | call
+conversion = integer_type "." ("checked" | "wrapping" | "saturating") "(" expression ")"
+integer_type = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64"
+primary    = decimal_integer | "true" | "false" | name | call | conversion
            | "(" expression ")"
 ```
 
@@ -55,7 +57,7 @@ The current structural analysis conservatively permits zero iterations for every
 
 A loop-local declaration retains one static binding identity and executes its initializer each time control reaches it. Reentry initializes a fresh scope instance, including immutable bindings; it is not assignment to the preceding iteration's value. Duplicate declarations, shadowing, visibility and assignment mutability follow ordinary lexical-block rules. The [execution contract](execution.md#loops) defines iteration ordering and exits.
 
-Integer literals use established operand evidence and applicable binding, assignment, argument or return context before defaulting to `i32`, as specified by [compatibility](compatibility.md). Directly signed minimum literals such as `-2147483648` are valid; an out-of-range positive literal inside `-(2147483648)` is not the directly signed exception. Negative unsigned contexts are rejected. For the supported types, implicit widening is limited to `i32 → i64`, `u32 → u64` and `u32 → i64`. Mixed integer arithmetic/comparison may use one operand's existing type through those lossless conversions, never a third type or a destination-driven change to an established operation. Narrowing, signed-to-unsigned conversion, and `i64`/`u64` mixtures are rejected. General inference, casts and optional constant folding remain unsupported. Required primitive evaluation in lengths and indices follows the same typing rules; ordinary runtime arithmetic remains native checked execution.
+Integer literals use established operand evidence and applicable binding, assignment, argument or return context before defaulting to `i32`, as specified by [compatibility](compatibility.md). Directly signed minimum literals such as `-2147483648` are valid; an out-of-range positive literal inside `-(2147483648)` is not the directly signed exception. Negative unsigned contexts are rejected. For the eight supported fixed-width integers, implicit widening follows complete range inclusion; see the [implemented matrix](compatibility.md#implemented-integer-conversions-v019). Mixed integer arithmetic/comparison may use one operand's existing type through those lossless conversions, never a third type or a destination-driven change to an established operation. Implicit narrowing, implicit signed-to-unsigned conversion, and mixed `i64`/`u64` arithmetic are rejected. Explicit policy conversions are described below. General inference, general casts and optional constant folding remain unsupported. Required primitive evaluation in lengths and indices follows the same typing rules; ordinary runtime arithmetic remains native checked execution.
 
 Diagnostics retain byte spans and display filename, line, Unicode-scalar column, source text and an underline. Checking stops at the first lexical, syntax or semantic error. To diagnose excessive recursive syntax before stack exhaustion, the current parser bounds combined recursive expression, statement and type nesting at 64, and resulting expression AST depth (including flat left-associated chains) at 128. Ordinary expressions retain a 512-node limit; required expressions permit 4096 nodes with additional [constant work budgets](constants.md#implemented-required-evaluation-v013). These are frontend resource limits, not language semantics.
 
@@ -229,3 +231,22 @@ Runtime persistent borrowing/reborrowing, runtime return-contract paths, partial
 destruction, aggregate-subobject replacement, dynamic array types, slices, general temporary
 projection and pointer operations remain deferred. Required type lengths, repetition counts,
 constants, defaults, statics and return contracts retain their previous eligibility rules.
+
+## Integer conversion subset (v0.19)
+
+The provisional syntax is `IntegerType.checked(expression)`,
+`IntegerType.wrapping(expression)` or `IntegerType.saturating(expression)`, with
+exactly one operand. Conversions are primary expressions; nesting, grouping and
+ordinary operator precedence apply. The destination resolves in type context,
+independently of local value names. The operand receives no destination context.
+`u8.wrapping(300)` therefore converts an `i32` value. An outer expected type cannot
+change the operand's established operation type.
+
+`checked`, `wrapping` and `saturating` remain ordinary identifiers. A local value
+named `u8` and its field `u8.checked` remain valid; the additional parenthesized
+form is dedicated conversion syntax, not method dispatch. New primitive names
+are reserved as nominal type names, like the existing primitive names. Value and
+field namespaces remain separate. Unknown policies, missing/multiple arguments,
+noninteger destinations and noninteger operands reject. No general methods,
+associated functions, Boolean conversions, shifts or new literal spellings are added.
+See [conversion semantics](compatibility.md#implemented-integer-conversions-v019).
