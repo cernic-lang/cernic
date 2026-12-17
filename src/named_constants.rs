@@ -280,7 +280,7 @@ pub(crate) fn evaluate(
     for declaration in &p.structs {
         if matches!(
             declaration.name.text.as_str(),
-            "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+            "i8" | "u8" | "i16" | "u16" | "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
         ) || nominal
             .insert(declaration.name.text.clone(), structs.len())
             .is_some()
@@ -310,7 +310,15 @@ pub(crate) fn evaluate(
                     target.span,
                     if matches!(
                         target.text.as_str(),
-                        "i32" | "i64" | "u32" | "u64" | "bool" | "unit"
+                        "i8" | "u8"
+                            | "i16"
+                            | "u16"
+                            | "i32"
+                            | "i64"
+                            | "u32"
+                            | "u64"
+                            | "bool"
+                            | "unit"
                     ) {
                         "destructor requires a nominal struct type".into()
                     } else {

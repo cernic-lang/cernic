@@ -16,6 +16,12 @@ Initial panic aborts the entire process, including from worker threads or callba
 
 Ordinary checked integer failures, invalid shifts, bounds violations, absent checked extraction and failed ordinary assertions panic at runtime. IEEE float behavior is unchanged. Invalid literals and failed required constant evaluation are compile-time errors; optimizer discovery of an ordinary runtime failure does not change its semantic category. Mandatory checks/failure behavior agree in debug and release; proven redundant checks may be eliminated. Debug-only assertions are deferred.
 
+In the v0.19 subset, `T.checked(value)` is an exact integer conversion with
+abort-only failure, not a recoverable Result/Optional operation. Required failures
+are source diagnostics. Wrapping and saturating conversions do not fail for valid
+integer operands, but retain failures and effects from evaluating those operands.
+See the [implemented conversion policies](compatibility.md#implemented-integer-conversions-v019).
+
 Panic diagnostics should provide category, message and location where available. Minimal reporting must not inherently depend on successful general heap allocation; reporting is best effort, termination is not. Operand details and stack traces are intended. Arbitrary hooks are deferred and cannot resume execution. Destructor panic interrupts a pending return and removes remaining cleanup guarantees; avoid it for routine operational cleanup failure. No general static no-panic proof is required.
 
 ## Failure guarantees and completion

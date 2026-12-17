@@ -10,8 +10,8 @@ pub(crate) struct Layout {
 pub(crate) fn layout(ty: Type, structs: Types<'_>) -> Result<Layout, String> {
     if !ty.is_aggregate() {
         let size = match ty {
-            Type::I32 | Type::U32 => 4u32,
-            Type::I64 | Type::U64 | Type::Reference { .. } => 8,
+            ty if ty.is_integer() => ty.integer().expect("integer").bits() / 8,
+            Type::Reference { .. } => 8,
             Type::Bool => 1,
             _ => 0,
         };

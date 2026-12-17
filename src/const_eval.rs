@@ -38,6 +38,10 @@ impl Budget {
 pub enum ConstValue {
     Unit,
     Aggregate { ty: Type, node: usize },
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
     I32(i32),
     I64(i64),
     U32(u32),
@@ -49,6 +53,10 @@ impl ConstValue {
         match self {
             Self::Unit => Type::Unit,
             Self::Aggregate { ty, .. } => ty,
+            Self::I8(_) => Type::I8,
+            Self::U8(_) => Type::U8,
+            Self::I16(_) => Type::I16,
+            Self::U16(_) => Type::U16,
             Self::I32(_) => Type::I32,
             Self::I64(_) => Type::I64,
             Self::U32(_) => Type::U32,
@@ -68,6 +76,10 @@ impl ConstValue {
     fn integer(n: i128, ty: Type, span: Span) -> Result<Self, Diagnostic> {
         let bad = || error(span, "constant integer is out of range for its type");
         Ok(match ty {
+            Type::I8 => Self::I8(i8::try_from(n).map_err(|_| bad())?),
+            Type::U8 => Self::U8(u8::try_from(n).map_err(|_| bad())?),
+            Type::I16 => Self::I16(i16::try_from(n).map_err(|_| bad())?),
+            Type::U16 => Self::U16(u16::try_from(n).map_err(|_| bad())?),
             Type::I32 => Self::I32(i32::try_from(n).map_err(|_| bad())?),
             Type::I64 => Self::I64(i64::try_from(n).map_err(|_| bad())?),
             Type::U32 => Self::U32(u32::try_from(n).map_err(|_| bad())?),
@@ -77,6 +89,10 @@ impl ConstValue {
     }
     fn magnitude(self, span: Span) -> Result<i128, Diagnostic> {
         Ok(match self {
+            Self::I8(n) => i128::from(n),
+            Self::U8(n) => i128::from(n),
+            Self::I16(n) => i128::from(n),
+            Self::U16(n) => i128::from(n),
             Self::I32(n) => i128::from(n),
             Self::I64(n) => i128::from(n),
             Self::U32(n) => i128::from(n),
@@ -114,7 +130,9 @@ pub(crate) fn validate<'a>(
         budget.charge(e.span)?;
         match &e.kind {
             ExprKind::Integer(_) | ExprKind::Boolean(_) => {}
-            ExprKind::Group(e) | ExprKind::Unary { operand: e, .. } => pending.push((e, depth + 1)),
+            ExprKind::Convert { operand: e, .. }
+            | ExprKind::Group(e)
+            | ExprKind::Unary { operand: e, .. } => pending.push((e, depth + 1)),
             ExprKind::Binary { left, right, .. } => {
                 pending.push((right, depth + 1));
                 pending.push((left, depth + 1));
@@ -399,6 +417,22 @@ impl Evaluator<'_> {
         }
         Ok(value)
     }
+    fn conversion(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
+        let ExprKind::Convert {
+            policy, operand, ..
+        } = &e.kind
+        else {
+            unreachable!()
+        };
+        let value = self.expression(operand)?.magnitude(operand.span)?;
+        let ty = self.types[&e.span];
+        let n = ty
+            .integer()
+            .expect("checked integer destination")
+            .convert(value, *policy)
+            .ok_or_else(|| error(e.span, "checked integer conversion out of range"))?;
+        ConstValue::integer(n, ty, e.span)
+    }
     fn expression(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
         self.step(e.span)?;
         let value = match &e.kind {
@@ -412,6 +446,7 @@ impl Evaluator<'_> {
             ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
                 self.aggregate(e)?
             }
+            ExprKind::Convert { .. } => self.conversion(e)?,
             ExprKind::Field { .. } => self.projection(e)?,
             ExprKind::Boolean(b) => ConstValue::Bool(*b),
             ExprKind::Name(name) => (self.resolve)(name)?,
@@ -450,11 +485,17 @@ impl Evaluator<'_> {
 fn unary(op: UnaryOp, a: ConstValue, span: Span) -> Result<ConstValue, Diagnostic> {
     let bad = || error(span, "constant negation overflow");
     Ok(match (op, a) {
+        (UnaryOp::Complement, ConstValue::I8(a)) => ConstValue::I8(!a),
+        (UnaryOp::Complement, ConstValue::U8(a)) => ConstValue::U8(!a),
+        (UnaryOp::Complement, ConstValue::I16(a)) => ConstValue::I16(!a),
+        (UnaryOp::Complement, ConstValue::U16(a)) => ConstValue::U16(!a),
         (UnaryOp::Complement, ConstValue::I32(a)) => ConstValue::I32(!a),
         (UnaryOp::Complement, ConstValue::I64(a)) => ConstValue::I64(!a),
         (UnaryOp::Complement, ConstValue::U32(a)) => ConstValue::U32(!a),
         (UnaryOp::Complement, ConstValue::U64(a)) => ConstValue::U64(!a),
         (UnaryOp::Not, ConstValue::Bool(a)) => ConstValue::Bool(!a),
+        (UnaryOp::Negate, ConstValue::I8(a)) => ConstValue::I8(a.checked_neg().ok_or_else(bad)?),
+        (UnaryOp::Negate, ConstValue::I16(a)) => ConstValue::I16(a.checked_neg().ok_or_else(bad)?),
         (UnaryOp::Negate, ConstValue::I32(a)) => ConstValue::I32(a.checked_neg().ok_or_else(bad)?),
         (UnaryOp::Negate, ConstValue::I64(a)) => ConstValue::I64(a.checked_neg().ok_or_else(bad)?),
         _ => return Err(error(span, "invalid constant unary operand type")),
@@ -516,6 +557,10 @@ fn binary(
         }};
     }
     Ok(match (a, b) {
+        (ConstValue::I8(a), ConstValue::I8(b)) => integers!(a, b, I8),
+        (ConstValue::U8(a), ConstValue::U8(b)) => integers!(a, b, U8),
+        (ConstValue::I16(a), ConstValue::I16(b)) => integers!(a, b, I16),
+        (ConstValue::U16(a), ConstValue::U16(b)) => integers!(a, b, U16),
         (ConstValue::I32(a), ConstValue::I32(b)) => integers!(a, b, I32),
         (ConstValue::I64(a), ConstValue::I64(b)) => integers!(a, b, I64),
         (ConstValue::U32(a), ConstValue::U32(b)) => integers!(a, b, U32),
@@ -578,6 +623,9 @@ fn type_check_in(
         world: &mut Typing<'_>,
     ) -> Result<Option<Type>, Diagnostic> {
         Ok(match &e.kind {
+            ExprKind::Convert { destination, .. } => {
+                Some(semantic::conversion_type(destination, world.types)?)
+            }
             ExprKind::Unit => Some(Type::Unit),
             ExprKind::Array(_) | ExprKind::Repeat { .. } => None,
             ExprKind::Construct { name, .. } => Some(semantic::type_name(name, world.types)?),
@@ -850,7 +898,7 @@ fn type_check_in(
                 let ty = established(operand, resolve, world)?
                     .or(context.filter(|t| t.is_integer()))
                     .unwrap_or(Type::I32);
-                if !matches!(ty, Type::I32 | Type::I64) {
+                if !ty.signed() {
                     return Err(error(
                         e.span,
                         "arithmetic negation requires a signed integer",
@@ -906,6 +954,30 @@ fn type_check_in(
             _ => unreachable!("dispatched required expression"),
         })
     }
+    fn conversion(
+        e: &Expr,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &mut Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        let ExprKind::Convert {
+            destination,
+            operand,
+            ..
+        } = &e.kind
+        else {
+            unreachable!()
+        };
+        let ty = semantic::conversion_type(destination, world.types)?;
+        if !visit(operand, None, info, resolve, world, selections)?.is_integer() {
+            return Err(error(
+                operand.span,
+                "integer conversion requires an integer operand",
+            ));
+        }
+        Ok(ty)
+    }
     // Keep recursive dispatch separate from per-variant temporaries. Required
     // constructors and arithmetic can compose up to the existing AST boundary.
     fn visit(
@@ -920,6 +992,7 @@ fn type_check_in(
             ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
                 aggregate(e, context, info, resolve, world, selections)
             }
+            ExprKind::Convert { .. } => conversion(e, info, resolve, world, selections),
             ExprKind::Field { .. } => projection(e, info, resolve, world, selections),
             ExprKind::Unary { .. } => {
                 unary_expression(e, context, info, resolve, world, selections)
@@ -1072,7 +1145,16 @@ mod tests {
     #[test]
     fn fixed_width_operations_cover_every_integer_representation() {
         use BinaryOp::*;
-        for ty in [Type::I32, Type::I64, Type::U32, Type::U64] {
+        for ty in [
+            Type::I8,
+            Type::U8,
+            Type::I16,
+            Type::U16,
+            Type::I32,
+            Type::I64,
+            Type::U32,
+            Type::U64,
+        ] {
             let n = |x| ConstValue::integer(x, ty, S).unwrap();
             for (op, expected) in [
                 (Add, 10),
@@ -1107,15 +1189,10 @@ mod tests {
                         .contains("by zero")
                 );
             }
-            let max = match ty {
-                Type::I32 => i128::from(i32::MAX),
-                Type::I64 => i128::from(i64::MAX),
-                Type::U32 => i128::from(u32::MAX),
-                _ => i128::from(u64::MAX),
-            };
+            let max = ty.integer().unwrap().max();
             assert!(binary(Add, n(max), n(1), S).is_err());
             assert!(binary(Multiply, n(max), n(2), S).is_err());
-            if matches!(ty, Type::I32 | Type::I64) {
+            if ty.signed() {
                 let min = -max - 1;
                 assert_eq!(binary(Divide, n(-7), n(3), S).unwrap(), n(-2));
                 assert_eq!(binary(Remainder, n(-7), n(3), S).unwrap(), n(-1));

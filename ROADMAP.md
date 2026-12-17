@@ -39,6 +39,8 @@ This is the single active roadmap. Priorities follow usable implementation capab
 
 **Checked runtime array indexing - implemented in v0.18.0.** Integer index expressions execute once, with full-width bounds checks before access and before assignment RHS evaluation. Copy reads and primitive writes support mixed field/index paths through local owners and authorized references. Dynamic regions conservatively overlap their containing array; exact constant-prefix disjointness remains. Runtime persistent borrows and aggregate-subobject replacement remain deferred.
 
+**Integer types and explicit conversions - implemented in v0.19.0.** All eight fixed-width integers support checked arithmetic, strict bitwise operations, universal lossless widening, and explicit checked-aborting, wrapping and saturating conversions. Required evaluation, runtime indices, aggregates, statics and native storage share exact widths. The [byte decoder example](examples/integer_conversions.cernic) exercises this subset. Platform integers, floating execution, shifts, recoverable conversions and richer literals remain outstanding.
+
 These priorities overlap. A simple native path may precede the full memory model; it must clearly reject unsupported features and enforce the contracts of its supported subset. No need to finish all type research, reflection or advanced borrowing before executing a primitive program.
 
 Use the separately preserved historical binary decoder, generic collection, streaming parser, configuration parser, resource application and callback system as practical use cases, not mandatory stage gates. A small binary inspector or log parser is a useful eventual application.

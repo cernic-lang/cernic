@@ -598,7 +598,33 @@ impl Parser<'_> {
                     text: self.text[token.span.start..token.span.end].into(),
                     span: token.span,
                 };
-                if self.at(Kind::LBrace)
+                if self.at(Kind::Dot)
+                    && self
+                        .tokens
+                        .get(self.pos + 1)
+                        .is_some_and(|t| t.kind == Kind::Ident)
+                    && self
+                        .tokens
+                        .get(self.pos + 2)
+                        .is_some_and(|t| t.kind == Kind::LParen)
+                {
+                    self.take();
+                    let policy_name = self.name()?;
+                    let policy = crate::integer::ConversionPolicy::parse(&policy_name.text)
+                        .ok_or_else(|| Diagnostic::new(Phase::Syntax, policy_name.span,
+                            "expected integer conversion policy checked, wrapping or saturating"))?;
+                    self.expect(Kind::LParen)?;
+                    let operand = Box::new(self.delimited_expression()?);
+                    let end = self.expect(Kind::RParen)?.span;
+                    Expr {
+                        kind: ExprKind::Convert {
+                            destination: name,
+                            policy,
+                            operand,
+                        },
+                        span: token.span.through(end),
+                    }
+                } else if self.at(Kind::LBrace)
                     && (self.empty_constructor()
                         || self
                             .tokens

@@ -655,6 +655,7 @@ impl Builder<'_> {
                     right,
                 } => self.short_circuit(left, right, true, expr.span),
                 ast::ExprKind::Binary { .. } => self.binary_expression(expr, ty),
+                ast::ExprKind::Convert { .. } => self.conversion_expression(expr, ty),
                 ast::ExprKind::Call { .. } => self.call_expression(expr, ty),
                 ast::ExprKind::Array(_) => self.array_expression(expr, ty),
                 ast::ExprKind::Construct { .. } => self.construct_expression(expr, ty),
@@ -663,6 +664,28 @@ impl Builder<'_> {
             }
         }?;
         self.widen_expression(expr, value)
+    }
+    fn conversion_expression(
+        &mut self,
+        expr: &ast::Expr,
+        ty: Type,
+    ) -> Result<Value, LoweringError> {
+        let ast::ExprKind::Convert {
+            operand, policy, ..
+        } = &expr.kind
+        else {
+            unreachable!()
+        };
+        let value = self.expression(operand)?;
+        self.emit(
+            InstructionKind::Convert {
+                value: value.id,
+                destination: ty,
+                policy: *policy,
+            },
+            ty,
+            expr.span,
+        )
     }
     fn widen_expression(&mut self, expr: &ast::Expr, value: Value) -> Result<Value, LoweringError> {
         if let Some(widening) = self.records.widenings.get(&expr.span).cloned() {
@@ -1103,4 +1126,38 @@ fn binary(op: ast::BinaryOp) -> Result<BinaryOp, LoweringError> {
         ast::BinaryOp::GreaterEqual => BinaryOp::Ge,
         _ => return Err(bug("short-circuit operator cannot be an eager instruction")),
     })
+}
+
+#[cfg(test)]
+mod integer_budget_tests {
+    use super::*;
+    #[test]
+    fn conversions_charge_the_shared_instruction_budget_including_validation_arms() {
+        let text = "fn f()->i32{return i32.checked(u8.wrapping(298));}fn take(a:[u8;0])->i32{return 42;}fn g()->i32{return take([u8.saturating(300);0]);}";
+        let checked = crate::semantic::check(crate::parser::parse(text).unwrap()).unwrap();
+        let (program, budget) = lower_raw(&checked).unwrap();
+        let instructions: Vec<_> = program
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .collect();
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|i| matches!(i.kind, InstructionKind::Convert { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(budget.emitted, instructions.len());
+        let mut budget = InstructionBudget {
+            emitted: MAX_GENERATED_INSTRUCTIONS - 1,
+        };
+        budget.charge(Span::new(0, 0)).unwrap();
+        assert!(budget.charge(Span::new(0, 0)).is_err());
+        assert_eq!(budget.emitted, MAX_GENERATED_INSTRUCTIONS);
+        budget.emitted = usize::MAX;
+        assert!(budget.charge(Span::new(0, 0)).is_err());
+        assert_eq!(budget.emitted, usize::MAX);
+    }
 }

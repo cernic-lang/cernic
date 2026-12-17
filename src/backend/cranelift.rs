@@ -17,6 +17,8 @@ use std::collections::HashMap;
 fn machine_type(ty: Type) -> Option<cl::Type> {
     match ty {
         Type::Reference { .. } => Some(types::I64), // Supported native hosts are 64-bit.
+        Type::I8 | Type::U8 => Some(types::I8),
+        Type::I16 | Type::U16 => Some(types::I16),
         Type::I32 | Type::U32 => Some(types::I32),
         Type::I64 | Type::U64 => Some(types::I64),
         Type::Bool => Some(types::I8),
@@ -24,7 +26,19 @@ fn machine_type(ty: Type) -> Option<cl::Type> {
     }
 }
 fn signed(ty: Type) -> bool {
-    matches!(ty, Type::I32 | Type::I64)
+    ty.signed()
+}
+fn abi_parameter(ty: Type) -> Option<AbiParam> {
+    let parameter = AbiParam::new(machine_type(ty)?);
+    Some(if ty.integer().is_some_and(|i| i.bits() < 32) {
+        if ty.signed() {
+            parameter.sext()
+        } else {
+            parameter.uext()
+        }
+    } else {
+        parameter
+    })
 }
 fn components(ty: Type, structs: Types<'_>) -> Vec<Type> {
     if ty.is_aggregate() {
@@ -53,10 +67,9 @@ fn signature(
         parameters
             .iter()
             .flat_map(|t| components(*t, structs))
-            .filter_map(machine_type)
-            .map(AbiParam::new),
+            .filter_map(abi_parameter),
     );
-    sig.returns.extend(machine_type(result).map(AbiParam::new));
+    sig.returns.extend(abi_parameter(result));
     sig
 }
 struct Runtime {
@@ -830,7 +843,7 @@ fn lower_function(
                     let index = index.ok_or("missing index payload")?;
                     // Unsigned comparison also rejects every negative signed value.
                     // Extend the original width first; never narrow before checking.
-                    let wide = if matches!(index_type, Type::I32 | Type::U32) {
+                    let wide = if index_type.integer().is_some_and(|i| i.bits() < 64) {
                         if signed(index_type) {
                             b.ins().sextend(types::I64, index)
                         } else {
@@ -1085,23 +1098,34 @@ fn lower_function(
                 ir::InstructionKind::Widen(value) => {
                     let (from, v) = get(*value)?;
                     let v = v.ok_or("backend implementation error: unit widening")?;
+                    let to = machine_type(instruction.result.expect("validated result").ty)
+                        .expect("integer");
                     Some(if signed(from) {
-                        b.ins().sextend(types::I64, v)
+                        b.ins().sextend(to, v)
                     } else {
-                        b.ins().uextend(types::I64, v)
+                        b.ins().uextend(to, v)
                     })
                 }
+                ir::InstructionKind::Convert {
+                    value,
+                    destination,
+                    policy,
+                } => Some(convert(
+                    &mut b,
+                    module,
+                    runtime,
+                    (get(*value)?.0, *destination, *policy, payload(*value)?),
+                    source,
+                    instruction.span,
+                )?),
                 ir::InstructionKind::Unary { op, value } => {
                     let v = payload(*value)?;
                     Some(match op {
                         ir::UnaryOp::Complement => b.ins().bnot(v),
                         ir::UnaryOp::Not => b.ins().bxor_imm_u(v, 1),
                         ir::UnaryOp::Neg => {
-                            let min = if get(*value)?.0 == Type::I32 {
-                                i32::MIN as i64
-                            } else {
-                                i64::MIN
-                            };
+                            let min =
+                                get(*value)?.0.integer().expect("signed integer").min() as i64;
                             let overflow = b.ins().icmp_imm_s(IntCC::Equal, v, min);
                             panic_if(
                                 &mut b,
@@ -1196,6 +1220,78 @@ fn lower_function(
     Ok(())
 }
 
+// Comparisons use the source's mathematical signedness before any reduction.
+// A signed source is extended even for unsigned destinations (e.g. i8(-1) to u64).
+fn convert(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    runtime: &Runtime,
+    conversion: (Type, Type, crate::integer::ConversionPolicy, cl::Value),
+    source: &Source,
+    span: Span,
+) -> Result<cl::Value, String> {
+    use crate::integer::ConversionPolicy;
+    let (from, to, policy, value) = conversion;
+    let a = from.integer().expect("validated integer source");
+    let d = to.integer().expect("validated integer destination");
+    let mut value = if a.bits() < 64 {
+        if a.signed() {
+            b.ins().sextend(types::I64, value)
+        } else {
+            b.ins().uextend(types::I64, value)
+        }
+    } else {
+        value
+    };
+    if policy != ConversionPolicy::Wrapping {
+        // Both predicates refer to the original value, never a truncated payload.
+        let low = if a.min() < d.min() {
+            Some(
+                b.ins()
+                    .icmp_imm_s(IntCC::SignedLessThan, value, d.min() as i64),
+            )
+        } else {
+            None
+        };
+        let high = if a.max() > d.max() {
+            Some(b.ins().icmp_imm_s(
+                if a.signed() {
+                    IntCC::SignedGreaterThan
+                } else {
+                    IntCC::UnsignedGreaterThan
+                },
+                value,
+                d.max() as i64,
+            ))
+        } else {
+            None
+        };
+        for (condition, bound) in [(low, d.min()), (high, d.max())] {
+            if let Some(condition) = condition {
+                if policy == ConversionPolicy::Checked {
+                    panic_if(
+                        b,
+                        module,
+                        runtime,
+                        condition,
+                        source,
+                        span,
+                        "checked integer conversion out of range",
+                    )?;
+                } else {
+                    let bound = b.ins().iconst(types::I64, bound as i64);
+                    value = b.ins().select(condition, bound, value);
+                }
+            }
+        }
+    }
+    Ok(if d.bits() < 64 {
+        b.ins().ireduce(machine_type(to).expect("integer"), value)
+    } else {
+        value
+    })
+}
+
 fn binary(
     b: &mut FunctionBuilder<'_>,
     module: &mut ObjectModule,
@@ -1207,6 +1303,49 @@ fn binary(
     use ir::BinaryOp::*;
     let (op, ty, a, c) = operands;
     let is_signed = signed(ty);
+    if ty.integer().is_some_and(|i| i.bits() < 32) && matches!(op, Add | Sub | Mul | Div | Rem) {
+        let wide = if is_signed { Type::I32 } else { Type::U32 };
+        let a = if is_signed {
+            b.ins().sextend(types::I32, a)
+        } else {
+            b.ins().uextend(types::I32, a)
+        };
+        let c = if is_signed {
+            b.ins().sextend(types::I32, c)
+        } else {
+            b.ins().uextend(types::I32, c)
+        };
+        let value = binary(b, module, runtime, (op, wide, a, c), source, span)?;
+        let range = ty.integer().expect("integer");
+        let low = b.ins().icmp_imm_s(
+            if is_signed {
+                IntCC::SignedLessThan
+            } else {
+                IntCC::UnsignedLessThan
+            },
+            value,
+            range.min() as i64,
+        );
+        let high = b.ins().icmp_imm_s(
+            if is_signed {
+                IntCC::SignedGreaterThan
+            } else {
+                IntCC::UnsignedGreaterThan
+            },
+            value,
+            range.max() as i64,
+        );
+        let overflow = b.ins().bor(low, high);
+        let message = match op {
+            Add => "addition overflow",
+            Sub => "subtraction overflow/underflow",
+            Mul => "multiplication overflow",
+            Div => "signed division overflow",
+            _ => "remainder overflow",
+        };
+        panic_if(b, module, runtime, overflow, source, span, message)?;
+        return Ok(b.ins().ireduce(machine_type(ty).expect("integer"), value));
+    }
     match op {
         BitAnd => return Ok(b.ins().band(a, c)),
         BitOr => return Ok(b.ins().bor(a, c)),
@@ -1252,11 +1391,7 @@ fn binary(
                 let minimum = b.ins().icmp_imm_s(
                     IntCC::Equal,
                     a,
-                    if ty == Type::I32 {
-                        i32::MIN as i64
-                    } else {
-                        i64::MIN
-                    },
+                    ty.integer().expect("signed integer").min() as i64,
                 );
                 let overflow = b.ins().band(minimum, minus_one);
                 panic_if(

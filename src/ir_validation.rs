@@ -478,10 +478,7 @@ fn validate_function(
                     let ty =
                         result.ok_or_else(|| ValidationError("constant has no result".into()))?;
                     let valid = match (*constant, ty) {
-                        (Constant::Integer(n), Type::I32) => i32::try_from(n).is_ok(),
-                        (Constant::Integer(n), Type::I64) => i64::try_from(n).is_ok(),
-                        (Constant::Integer(n), Type::U32) => u32::try_from(n).is_ok(),
-                        (Constant::Integer(n), Type::U64) => u64::try_from(n).is_ok(),
+                        (Constant::Integer(n), ty) => ty.integer().is_some_and(|i| i.contains(n)),
                         (Constant::Boolean(_), Type::Bool) | (Constant::Unit, Type::Unit) => true,
                         _ => false,
                     };
@@ -551,6 +548,19 @@ fn validate_function(
                     )?;
                     None
                 }
+                InstructionKind::Convert {
+                    value, destination, ..
+                } => {
+                    require(
+                        value_type(*value)?.is_integer(),
+                        "conversion requires an integer operand",
+                    )?;
+                    require(
+                        destination.is_integer(),
+                        "conversion requires an integer destination",
+                    )?;
+                    Some(*destination)
+                }
                 InstructionKind::Widen(v) => {
                     let from = value_type(*v)?;
                     let to = result.ok_or_else(|| ValidationError("widen has no result".into()))?;
@@ -563,7 +573,7 @@ fn validate_function(
                         match op {
                             UnaryOp::Complement => ty.is_integer(),
                             UnaryOp::Not => ty == Type::Bool,
-                            UnaryOp::Neg => matches!(ty, Type::I32 | Type::I64),
+                            UnaryOp::Neg => ty.signed(),
                         },
                         "invalid unary operand type",
                     )?;
