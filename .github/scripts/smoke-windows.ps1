@@ -7,11 +7,11 @@ $compiler = Join-Path $PWD "target/$env:CI_RUST_TARGET/debug/cernic.exe"
 $version = & $compiler --version
 if ($LASTEXITCODE -ne 0) { throw "Version command failed: $LASTEXITCODE" }
 $version
-if ($version -cne 'cernic 0.19.0') { throw "Unexpected compiler version: $version" }
+if ($version -cne 'cernic 0.20.0') { throw "Unexpected compiler version: $version" }
 $output = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $output | Out-Null
 try {
-    foreach ($example in @('hello', 'maximum', 'factorial', 'gcd', 'initialization', 'ownership', 'destruction', 'cleanup', 'borrowing', 'reborrowing', 'borrowed_returns', 'returned_reborrows', 'field_borrowing', 'projected_returns', 'nested_aggregates', 'nested_borrowing', 'fixed_arrays', 'indexed_borrowing', 'structural_copy', 'copy_borrowing', 'constant_arrays', 'constant_projections', 'named_constants', 'aggregate_constants', 'aggregate_defaults', 'immutable_statics', 'runtime_indexing', 'integer_conversions')) {
+    foreach ($example in @('hello', 'maximum', 'factorial', 'gcd', 'initialization', 'ownership', 'destruction', 'cleanup', 'borrowing', 'reborrowing', 'borrowed_returns', 'returned_reborrows', 'field_borrowing', 'projected_returns', 'nested_aggregates', 'nested_borrowing', 'fixed_arrays', 'indexed_borrowing', 'structural_copy', 'copy_borrowing', 'constant_arrays', 'constant_projections', 'named_constants', 'aggregate_constants', 'aggregate_defaults', 'immutable_statics', 'runtime_indexing', 'integer_conversions', 'bitwise_shifts')) {
         $expected = switch ($example) { 'factorial' { 120 } 'gcd' { 21 } default { 42 } }
         $executable = Join-Path $output "$example.exe"
         & $compiler build "examples/$example.cernic" -o $executable

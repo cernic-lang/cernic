@@ -37,13 +37,14 @@ loop_statement = "loop" block
 call       = name "(" [expression ("," expression)*] ")"
 conversion = integer_type "." ("checked" | "wrapping" | "saturating") "(" expression ")"
 integer_type = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64"
-primary    = decimal_integer | "true" | "false" | name | call | conversion
+integer_literal = decimal | hex | binary | octal
+primary    = integer_literal | "true" | "false" | name | call | conversion
            | "(" expression ")"
 ```
 
-Identifiers use ASCII letters/underscore followed by ASCII letters, digits or underscores; keywords are reserved. Decimal integers are one or more digits without suffixes or separators. Files are UTF-8; comments may contain Unicode. ASCII whitespace, `//` comments through end of line, and non-nesting `/* ... */` comments are supported. Unterminated block comments are errors. Broader identifier and literal syntax is deferred.
+Identifiers use ASCII letters/underscore followed by ASCII letters, digits or underscores; keywords are reserved. Integer literals use decimal digits or lowercase `0x`, `0b`, `0o` prefixes, with optional single underscores strictly between radix-valid digits; see the [literal subset](#integer-literals-and-shifts-v020). Files are UTF-8; comments may contain Unicode. ASCII whitespace, `//` comments through end of line, and non-nesting `/* ... */` comments are supported. Unterminated block comments are errors. Broader identifier and literal syntax is deferred.
 
-Expression precedence, highest first: calls/projections/parentheses; unary `- ! ~` (with existing prefix borrowing, dereferencing and movement relationships); `* / %`; `+ -`; `< <= > >=`; `== !=`; bitwise `&`; bitwise `^`; bitwise `|`; logical `&&`; logical `||`. Binary operators associate left; unary operators nest right. Assignment is only a statement. Logical AND and OR remain distinct short-circuit AST operations; both operands must be statically valid. Arithmetic and relational operators require integers; equality accepts compatible integers or Boolean operands; Boolean operations require `bool`. Version 0.15 adds the Unit literal `()`; Unit equality remains unsupported.
+Expression precedence, highest first: calls/projections/parentheses; unary `- ! ~` (with existing prefix borrowing, dereferencing and movement relationships); `* / %`; `+ -`; `<< >>`; `< <= > >=`; `== !=`; bitwise `&`; bitwise `^`; bitwise `|`; logical `&&`; logical `||`. Binary operators associate left; unary operators nest right. Assignment is only a statement. Logical AND and OR remain distinct short-circuit AST operations; both operands must be statically valid. Arithmetic and relational operators require integers; equality accepts compatible integers or Boolean operands; Boolean operations require `bool`. Version 0.15 adds the Unit literal `()`; Unit equality remains unsupported.
 
 Functions require explicit parameter and return annotations and an explicit return on every structurally reachable exit, including unit functions. Omitted return annotations, though defined as Unit by the broader compatibility contract, are not parsed in this subset. There is no trailing-expression return. Calls may refer to later functions or recurse; checking imposes no entry-point requirement.
 
@@ -148,7 +149,7 @@ Provisional module syntax is `const NAME: Type = expression;` and `const_assert(
 
 Constants and functions share the module value namespace; types remain separate. Constants may reference later constants. A single lexical resolution pass supplies identities for ordinary expressions, required lengths/indices and return-contract indices. Parameters inhabit the function scope, including all signature annotations and return contracts (regardless of parameter order). Local binding annotations and initializers resolve before introducing that binding; nested scope exit restores the outer identity. Runtime bindings shadow constants in required contexts and are then rejected as ineligible, never silently bypassed. A constant is a value definition, not a declaration place: assignment, movement, destruction and both forms of direct borrowing are rejected in this subset. Materialized locals have normal initialization, movement, borrowing and cleanup rules. Future shared-borrow materialization and eligible non-Copy constants retain their accepted contracts.
 
-Binary `& | ^` require identical established integer operand types; they reject bool, references and aggregates. Unresolved literals receive ordinary operand/context evidence. For `MASK: u32`, `MASK | 16` executes as `u32` even at a `u64` destination, where the completed result can widen. A `u64` destination cannot make `u32 | u64` valid. Unary `~` requires an integer and preserves its width/type before destination adaptation; `!` remains Boolean negation. Fixed-width bit patterns are preserved without arithmetic overflow checks. Both binary operands execute in written order. Prefix `&value` and `&mut value` remain borrowing, and `&&`/`||` remain short-circuit tokens. Because equality binds more tightly than bitwise AND, write `(flags & MASK) != 0`. Shifts, new literal bases and casts remain deferred.
+Binary `& | ^` require identical established integer operand types; they reject bool, references and aggregates. Unresolved literals receive ordinary operand/context evidence. For `MASK: u32`, `MASK | 16` executes as `u32` even at a `u64` destination, where the completed result can widen. A `u64` destination cannot make `u32 | u64` valid. Unary `~` requires an integer and preserves its width/type before destination adaptation; `!` remains Boolean negation. Fixed-width bit patterns are preserved without arithmetic overflow checks. Both binary operands execute in written order. Prefix `&value` and `&mut value` remain borrowing, and `&&`/`||` remain short-circuit tokens. Because equality binds more tightly than bitwise AND, write `(flags & MASK) != 0`. Shifts and literal bases are described below; general casts remain deferred.
 
 See [constant evaluation](constants.md#named-primitive-constants-and-assertions-v014) for dependency, assertion, typing and budget rules.
 
@@ -248,5 +249,33 @@ form is dedicated conversion syntax, not method dispatch. New primitive names
 are reserved as nominal type names, like the existing primitive names. Value and
 field namespaces remain separate. Unknown policies, missing/multiple arguments,
 noninteger destinations and noninteger operands reject. No general methods,
-associated functions, Boolean conversions, shifts or new literal spellings are added.
+associated functions or Boolean conversions are added by this conversion syntax.
 See [conversion semantics](compatibility.md#implemented-integer-conversions-v019).
+
+## Integer literals and shifts (v0.20)
+
+The provisional literal grammar is:
+
+```text
+decimal = digit ("_"? digit)*
+hex     = "0x" hex-digit ("_"? hex-digit)*
+binary  = "0b" binary-digit ("_"? binary-digit)*
+octal   = "0o" octal-digit ("_"? octal-digit)*
+```
+
+Hex digits accept either case; prefixes are lowercase. Leading decimal zeros remain
+decimal. Separators cannot lead, trail, repeat or follow a prefix. A digit-led ASCII
+alphanumeric/underscore candidate is validated as a whole: missing digits, invalid
+radix digits, uppercase prefixes and suffixes reject. No floating literals or suffixes
+are introduced. Tokens and AST literals retain the original spelling and source span.
+All bases denote unsigned mathematical magnitudes, not raw signed bit patterns.
+Context and existing i32 defaulting apply; `0xFF` does not fit i8. Directly signed
+minima such as `-0x80` in i8 are valid; `-(0x80)` still requires a valid positive i8
+operand. Negative unsigned literals reject. Full-width u64 magnitudes are supported.
+
+`left << count` and `left >> count` associate left, below addition and above relational
+operators. Each operand may be any supported integer type. The result has the exact
+left type; the count is typed independently, defaulting to i32 when unconstrained.
+No common operand type is selected. Applicable context may guide an unresolved left
+operand, but cannot reopen an established left operation. `<<=`, `>>=`, `>>>`, rotations
+and recoverable shift APIs remain unsupported. See [shift semantics](types.md#implemented-shifts-v020).

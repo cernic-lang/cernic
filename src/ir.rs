@@ -94,6 +94,8 @@ pub enum UnaryOp {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
+    ShiftLeft,
+    ShiftRight,
     BitAnd,
     BitOr,
     BitXor,

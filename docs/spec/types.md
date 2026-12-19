@@ -24,7 +24,7 @@ Ordinary integer arithmetic checks overflow/underflow, including negation, absol
 
 For signed integers, minimum value remainder −1 is zero: the remainder is representable even though the corresponding division quotient is not. Minimum value divided by −1 still fails; remainder by zero still fails. Backends must preserve this distinction explicitly.
 
-Bitwise operations retain fixed width. Shift counts must be nonnegative and below the left operand width; invalid counts fail. Unsigned right shift zero-fills, signed right shift sign-extends, and left shift discards bits beyond the width. Explicit checked shifts may be provided. Exact count-type and API spellings remain open.
+Bitwise operations retain fixed width. Shift counts must be nonnegative and below the left operand width; invalid counts fail. Unsigned right shift zero-fills, signed right shift sign-extends, and left shift discards bits beyond the width. Explicit checked shifts may be provided. The current integer count subset is described below; broader checked/recoverable APIs remain open.
 
 `f32/f64` use IEEE binary32/binary64. Basic arithmetic uses declared precision and round-to-nearest, ties-to-even. Preserve signed zero, subnormals, infinities and NaNs; overflow, underflow and division by zero follow IEEE semantics, not mandatory finite checks. Comparisons follow IEEE behavior; explicit total ordering is intended. Do not silently reassociate, contract multiply-add, flush subnormals or assume finiteness when that changes semantics. Explicit fused multiply-add is permitted. Relaxed numerical optimization is optional and deferred. Universal bit-for-bit arithmetic reproducibility is not promised, especially for NaN payloads, transcendental libraries, foreign environments and parallel evaluation. This differs from [bit-preserving representation operations](representation.md#primitive-encodings).
 
@@ -107,3 +107,14 @@ literals apply at every width. Unconstrained integers still default to i32 witho
 promotion. Platform integers, 128-bit integers and floating execution remain deferred.
 The [conversion subset](compatibility.md#implemented-integer-conversions-v019)
 introduces neither Boolean truthiness nor new ownership capabilities.
+
+## Implemented shifts (v0.20)
+
+Both shift operands independently support i8/u8/i16/u16/i32/u32/i64/u64. A count
+must be mathematically nonnegative and strictly less than the left type's bit width.
+The complete count is checked before truncation or machine count masking. Invalid
+counts diagnose in required evaluation and panic at runtime. Left shift retains the
+low N bits, including for signed operands, without arithmetic overflow failure.
+Unsigned right shift fills with zeros; signed right shift extends the sign bit.
+Thus i8(-3) >> 1 is -2, while ordinary division by two is -1. Counts of zero preserve
+the value. These operators introduce no conversion, new numeric type or permission.

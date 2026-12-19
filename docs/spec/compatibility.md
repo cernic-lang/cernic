@@ -83,3 +83,14 @@ operand evaluation failures. Established u8 operands still overflow in
 `u16.checked(a + b)`; `u8.wrapping(300)` is 44; wrapping i8 negative one to u64
 produces u64::MAX. Parsing, bit reinterpretation, recoverable APIs and floating
 conversions remain separate capabilities; the broader policy distinctions remain.
+
+## Implemented shift operand typing (v0.20)
+
+Shift result identity comes exclusively from its left operand. Count typing receives
+no left or destination type evidence, and count types provide no evidence for the
+left. Applicable outer context may guide unresolved left literals/operations; an
+established left type is retained before ordinary result adaptation. For u8 `x = 0x80`,
+`let y: u16 = x << 1;` yields zero after the u8 shift and widening. Explicitly widening
+the left first, `u16.checked(x) << 1`, yields 256. Count operands may differ in both
+width and signedness without implicit common-type conversion. Existing arithmetic,
+strict AND/OR/XOR, conversion and aggregate compatibility rules are unchanged.

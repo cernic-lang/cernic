@@ -704,9 +704,10 @@ impl Builder<'_> {
                 {
                     // Literal sign resolution, not arithmetic constant folding.
                     // u64-sized magnitudes fit i128, including both signed minima.
-                    let magnitude = digits
-                        .parse::<i128>()
-                        .map_err(|_| bug("invalid checked signed literal"))?;
+                    let magnitude = i128::from(
+                        crate::integer::literal_magnitude(digits)
+                            .map_err(|_| bug("invalid checked signed literal"))?,
+                    );
                     self.emit(
                         InstructionKind::Const(Constant::Integer(-magnitude)),
                         ty,
@@ -1045,9 +1046,10 @@ impl Builder<'_> {
                 self.emit(kind, ty, expr.span)?
             }
             ast::ExprKind::Integer(digits) => {
-                let n = digits
-                    .parse::<i128>()
-                    .map_err(|_| bug("invalid checked integer literal"))?;
+                let n = i128::from(
+                    crate::integer::literal_magnitude(digits)
+                        .map_err(|_| bug("invalid checked integer literal"))?,
+                );
                 self.emit(InstructionKind::Const(Constant::Integer(n)), ty, expr.span)?
             }
             ast::ExprKind::Boolean(b) => {
@@ -1110,6 +1112,8 @@ impl Builder<'_> {
 }
 fn binary(op: ast::BinaryOp) -> Result<BinaryOp, LoweringError> {
     Ok(match op {
+        ast::BinaryOp::ShiftLeft => BinaryOp::ShiftLeft,
+        ast::BinaryOp::ShiftRight => BinaryOp::ShiftRight,
         ast::BinaryOp::BitAnd => BinaryOp::BitAnd,
         ast::BinaryOp::BitOr => BinaryOp::BitOr,
         ast::BinaryOp::BitXor => BinaryOp::BitXor,
@@ -1131,6 +1135,32 @@ fn binary(op: ast::BinaryOp) -> Result<BinaryOp, LoweringError> {
 #[cfg(test)]
 mod integer_budget_tests {
     use super::*;
+    #[test]
+    fn shifts_share_instruction_charges_in_executed_and_validation_paths() {
+        let text = "fn f(a:i8,n:u64)->i8{return a<<n;}fn take(a:[i32;0])->i32{return 42;}fn g()->i32{return take([1>>32;0]);}";
+        let checked = crate::semantic::check(crate::parser::parse(text).unwrap()).unwrap();
+        let (program, budget) = lower_raw(&checked).unwrap();
+        let instructions: Vec<_> = program
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .collect();
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|i| matches!(
+                    i.kind,
+                    InstructionKind::Binary {
+                        op: BinaryOp::ShiftLeft | BinaryOp::ShiftRight,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert_eq!(budget.emitted, instructions.len());
+    }
     #[test]
     fn conversions_charge_the_shared_instruction_budget_including_validation_arms() {
         let text = "fn f()->i32{return i32.checked(u8.wrapping(298));}fn take(a:[u8;0])->i32{return 42;}fn g()->i32{return take([u8.saturating(300);0]);}";

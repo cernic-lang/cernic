@@ -108,3 +108,12 @@ indices panic even for zero-payload elements; zero-length arrays have no success
 A checked assignment retains its original destination across RHS calls, control flow and
 index-variable changes. A failed check performs no payload access and does not evaluate the
 remaining destination or RHS. Indexing introduces no cleanup or unwind behavior of its own.
+
+## Implemented shift evaluation (v0.20)
+
+A shift evaluates the left operand once, then the count once, then validates the
+count and performs the operation. The left result is preserved across count-side
+calls and control flow. A left failure prevents count execution; a count-expression
+failure precedes shift validation. Neither a zero left value nor an optimizer-known
+result permits suppressing required operand effects. Existing logical short-circuiting,
+zero-count repetition nonexecution and abort-only panic behavior remain unchanged.
