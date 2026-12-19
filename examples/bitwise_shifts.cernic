@@ -1,0 +1,26 @@
+fn decode_u16_be(bytes: &[u8; 2]) -> u16 {
+    let high: u16 = bytes[0];
+    let low: u16 = bytes[1];
+    return (high << 8) | low;
+}
+
+fn decode_u32_be(bytes: &[u8; 4]) -> u32 {
+    let a: u32 = bytes[0];
+    let b: u32 = bytes[1];
+    let c: u32 = bytes[2];
+    let d: u32 = bytes[3];
+    return (a << 24) | (b << 16) | (c << 8) | d;
+}
+
+fn main() -> i32 {
+    let short: [u8; 2] = [0x12, 0x34];
+    let long: [u8; 4] = [0x89, 0xAB, 0xCD, 0xEF];
+    let a: u16 = decode_u16_be(&short);
+    let b: u32 = decode_u32_be(&long);
+    let mask: u32 = 0b1111_1111;
+    let low: u32 = b & mask;
+    if a == 0x1234 && b == 0x89AB_CDEF && low == 0xEF && 0o52 == 42 {
+        return 42;
+    }
+    return 0;
+}

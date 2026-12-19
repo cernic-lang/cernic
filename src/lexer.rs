@@ -49,6 +49,8 @@ pub enum Kind {
     Eq,
     EqEq,
     Ne,
+    ShiftLeft,
+    ShiftRight,
     Lt,
     Le,
     Gt,
@@ -119,8 +121,19 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
             }
         } else if bytes[i].is_ascii_digit() {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
+            }
+            // A well-spelled excessive magnitude remains a semantic range error.
+            // The decoder still checks the entire spelling after accumulation overflows.
+            if let Err(crate::integer::LiteralError::InvalidSpelling(message)) =
+                crate::integer::literal_magnitude(&text[start..i])
+            {
+                return Err(Diagnostic::new(
+                    Phase::Lexical,
+                    Span::new(start, i),
+                    message,
+                ));
             }
             Kind::Integer
         } else {
@@ -128,6 +141,8 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                 ("->", Kind::Arrow),
                 ("==", Kind::EqEq),
                 ("!=", Kind::Ne),
+                ("<<", Kind::ShiftLeft),
+                (">>", Kind::ShiftRight),
                 ("<=", Kind::Le),
                 (">=", Kind::Ge),
                 ("&&", Kind::AndAnd),

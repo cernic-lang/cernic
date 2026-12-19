@@ -672,3 +672,39 @@ substitution rules and exclusion of terminators from the instruction metric are
 unchanged. Native expansion is bounded per instruction, not a universal memory,
 object-size or execution-time bound. No stack-size, optimization, toolchain or
 dependency change is introduced.
+
+## Bitwise shifts and literal decoding (v0.20)
+
+The lexer retains complete digit-led ASCII numeric candidates and validates them
+with the shared checked u64 magnitude decoder. Lowercase radix prefixes and strict
+separators are handled directly in one scan without a normalized allocation; after
+magnitude overflow, lexical validation still examines the remaining candidate.
+A well-spelled excessive magnitude retains semantic-phase range rejection; malformed
+spelling is a lexical error.
+Semantic checking, required evaluation and lowering reuse this decoder while tokens
+and AST nodes retain source spelling. No source-size or digit-count policy is added.
+
+Ordinary and required shift typing use small dedicated helpers. Established-type
+discovery takes evidence only from the left. Count checking supplies no expected
+type. Existing binary lowering saves the left value before evaluating the count,
+including nested calls/control flow. Typed IR has ShiftLeft/ShiftRight binary variants
+with intrinsically checked semantics; no separate guard token or unchecked variant
+exists. Independent validation requires available integer operands and an exact
+left-typed result, while allowing well-typed operations whose runtime count will fail.
+
+Native lowering extends a count to I64 using its own signedness. An unsigned
+comparison against the left width rejects negative sign-extended counts and all
+oversized positive counts, including u64::MAX. Only after that check is the count
+adapted to the left machine type. Cranelift ishl/sshr/ushr operate at the semantic
+8/16/32/64-bit width; backend legalization may use wider physical registers without
+changing that width. Existing layouts, loads/stores, owner coherence, reference
+returns and argument conventions are unchanged. Required shifts use bounded i128/u64
+operations after explicit count validation, with fixed-width signed interpretation.
+
+All previous resource limits remain. Each shift uses existing AST/evaluation charges
+and raw instruction emission charges, including validation-only arms; cleanup retains
+its shared preflight reservation. Checked destination inspection sees shift instructions
+under the existing per-function work budget. Native check/shift expansion has constant
+size per instruction and adds no compiler IR budget category. Small helpers preserve
+existing recursive-frame discipline; combined projection, call, indexing, grouping and
+lexical fixtures exercise actual compiler executables without increasing stack sizes.

@@ -437,8 +437,9 @@ impl Evaluator<'_> {
         self.step(e.span)?;
         let value = match &e.kind {
             ExprKind::Integer(n) => ConstValue::integer(
-                n.parse()
-                    .map_err(|_| error(e.span, "invalid constant integer literal"))?,
+                i128::from(
+                    crate::integer::literal_magnitude(n).map_err(|m| error(e.span, m.message()))?,
+                ),
                 self.types[&e.span],
                 e.span,
             )?,
@@ -459,9 +460,9 @@ impl Evaluator<'_> {
                 let ExprKind::Integer(n) = &operand.kind else {
                     unreachable!()
                 };
-                let n = n
-                    .parse::<i128>()
-                    .map_err(|_| error(e.span, "invalid constant integer literal"))?;
+                let n = i128::from(
+                    crate::integer::literal_magnitude(n).map_err(|m| error(e.span, m.message()))?,
+                );
                 ConstValue::integer(-n, self.types[&e.span], e.span)?
             }
             ExprKind::Unary { op, operand } => unary(*op, self.expression(operand)?, e.span)?,
@@ -508,6 +509,20 @@ fn binary(
     span: Span,
 ) -> Result<ConstValue, Diagnostic> {
     use BinaryOp::*;
+    if semantic::shift_operation(op) {
+        let count = b.magnitude(span)?;
+        let integer = a
+            .ty()
+            .integer()
+            .ok_or_else(|| error(span, "shift left operand must be an integer"))?;
+        if count < 0 {
+            return Err(error(span, "negative shift count"));
+        }
+        let value = integer
+            .shift(a.magnitude(span)?, count, op == ShiftRight)
+            .ok_or_else(|| error(span, "shift count must be less than the left operand width"))?;
+        return ConstValue::integer(value, a.ty(), span);
+    }
     macro_rules! integers {
         ($a:expr,$b:expr,$kind:ident) => {{
             let (a, b) = ($a, $b);
@@ -661,6 +676,9 @@ fn type_check_in(
             } => Some(Type::Bool),
             ExprKind::Group(e) | ExprKind::Unary { operand: e, .. } => {
                 established(e, resolve, world)?
+            }
+            ExprKind::Binary { op, left, .. } if semantic::shift_operation(*op) => {
+                established(left, resolve, world)?
             }
             ExprKind::Binary { op, left, right } if semantic::integer_operation(*op) => {
                 semantic::established_operands(
@@ -919,6 +937,28 @@ fn type_check_in(
             _ => unreachable!("dispatched required expression"),
         })
     }
+    fn shift_expression(
+        e: &Expr,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &mut Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        let ExprKind::Binary { left, right, .. } = &e.kind else {
+            unreachable!()
+        };
+        let left_context =
+            established(left, resolve, world)?.or(context.filter(|t| t.is_integer()));
+        let ty = visit(left, left_context, info, resolve, world, selections)?;
+        if !ty.is_integer() {
+            return Err(error(left.span, "shift left operand must be an integer"));
+        }
+        if !visit(right, None, info, resolve, world, selections)?.is_integer() {
+            return Err(error(right.span, "shift count must be an integer"));
+        }
+        Ok(ty)
+    }
     fn binary_expression(
         e: &Expr,
         context: Option<Type>,
@@ -993,6 +1033,9 @@ fn type_check_in(
                 aggregate(e, context, info, resolve, world, selections)
             }
             ExprKind::Convert { .. } => conversion(e, info, resolve, world, selections),
+            ExprKind::Binary { op, .. } if semantic::shift_operation(*op) => {
+                shift_expression(e, context, info, resolve, world, selections)
+            }
             ExprKind::Field { .. } => projection(e, info, resolve, world, selections),
             ExprKind::Unary { .. } => {
                 unary_expression(e, context, info, resolve, world, selections)
@@ -1300,6 +1343,31 @@ mod tests {
                 .message
                 .contains("addition overflow")
         );
+    }
+    #[test]
+    fn shifts_charge_both_static_and_executed_nodes() {
+        let e = expr("0x15<<1");
+        let mut budget = Budget { work: MAX_WORK - 6 };
+        assert_eq!(
+            evaluate(&e, None, &mut budget).unwrap(),
+            ConstValue::I32(42)
+        );
+        assert_eq!(budget.work, MAX_WORK);
+        let mut budget = Budget { work: MAX_WORK - 5 };
+        assert!(
+            evaluate(&e, None, &mut budget)
+                .unwrap_err()
+                .message
+                .contains("cumulative")
+        );
+        let mut budget = Budget { work: usize::MAX };
+        assert!(
+            evaluate(&e, None, &mut budget)
+                .unwrap_err()
+                .message
+                .contains("cumulative")
+        );
+        assert_eq!(budget.work, usize::MAX);
     }
     #[test]
     fn cached_references_charge_static_and_selected_execution_work() {

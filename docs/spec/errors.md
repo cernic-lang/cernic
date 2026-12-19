@@ -41,3 +41,12 @@ Release accounts for ownership on every recoverable path. Return a retained owne
 C interoperability is an accepted requirement; detailed FFI design is provisional. Translate foreign statuses, null pointers and error state according to the actual contract, and explicitly translate exported Result values to compatible representations. No undocumented nonlocal control transfer across Cernic frames. Foreign exceptions, longjmp, cancellation and exact ABI mechanisms remain unresolved. Initial panic also terminates a foreign host.
 
 Safe wrappers must account for retention, aliases, allocator/deallocator compatibility, release outcomes and callbacks. The proposed direction is unsafe foreign calls by default, explicit C-compatible layouts and calling conventions, explicit strings and pointer adoption, followed by safe wrappers. That proposal is not a completed FFI specification. C interoperability does not require compiling to C, C syntax or C memory management. Direct C++ support and binding generation remain future possibilities.
+
+## Implemented shift failures (v0.20)
+
+Negative counts and counts at least the left operand width fail before the machine
+shift, including full-width u64 counts. Required evaluation reports the applicable
+count error; native execution reports `shift count out of range` and aborts. Operand
+failures retain written evaluation order. Outgoing bits from a left shift are
+intentionally discarded, not arithmetic overflow. Malformed literal spellings and
+unrepresentable magnitudes are source errors, including in skipped operands.

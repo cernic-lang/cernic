@@ -9,6 +9,49 @@ const RESOURCE: &str =
     "struct R { id: i32 } drop R(self) { record(self.id); } fn record(id: i32) -> unit { return; }";
 
 #[test]
+fn shifts_evaluate_operands_once_in_order_and_preserve_abort_cleanup() {
+    let helpers = "fn record(x:i32)->unit{return;}fn value(t:i32,v:i32)->i32{record(t);return v;}struct R{a:i8,b:u16}drop R(self){let i:u8=0;let a:[i8;1]=[self.a];record(i32.checked(a[i]>>1));record(i32.checked(self.b>>8));}";
+    let (events, out) = native(&format!(
+        "{helpers}fn main()->unit{{let r:R=R{{a:-3,b:0xFF00}};let a:i32=value(1,21)<<value(2,1);let b:i32=value(3,-3)>>value(4,1);let c:i32=value(5,42)<<value(6,0);if false&&(value(99,1)<<value(98,32))==0{{record(97);}}record(a);record(b);record(c);return;}}"
+    ));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [1, 2, 3, 4, 5, 6, 42, -2, 42, -2, 255]);
+    for (expr, want, reason) in [
+        (
+            "(value(1,1)/value(2,0))<<value(3,1)",
+            vec![1, 2],
+            "division by zero",
+        ),
+        (
+            "value(4,1)>>(value(5,1)/value(6,0))",
+            vec![4, 5, 6],
+            "division by zero",
+        ),
+        (
+            "value(7,1)<<value(8,32)",
+            vec![7, 8],
+            "shift count out of range",
+        ),
+    ] {
+        let (events, out) = native(&format!(
+            "{helpers}fn main()->unit{{let r:R=R{{a:-3,b:0xFF00}};let x:i32={expr};record(99);return;}}"
+        ));
+        #[cfg(windows)]
+        assert_eq!(out.status.code(), Some(0xE043434Eu32 as i32), "{out:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(out.status.signal(), Some(6), "{out:?}");
+        }
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+        assert_eq!(events, want);
+    }
+}
+
+#[test]
 fn integer_conversion_evaluation_order_failures_and_narrow_destructor_payloads() {
     let helpers = "struct R{a:u8,b:i16,c:u16,d:i8}drop R(self){record(i32.checked(self.a));record(i32.checked(self.b));record(i32.checked(self.c));record(i32.checked(self.d));}fn record(x:i32)->unit{return;}fn value(tag:i32,n:i32)->i32{record(tag);return n;}";
     let text = format!(
