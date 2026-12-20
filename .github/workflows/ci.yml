@@ -52,14 +52,24 @@ jobs:
       - name: Prepare Linux toolchain and native linker
         if: runner.os == 'Linux'
         run: bash .github/scripts/prepare-linux.sh
+      - name: Initial Linux resource diagnostics
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: python3 .github/scripts/linux-ci-diagnostics.py initial
       - name: Production formatting
         run: cargo fmt --all -- --check
+      # Wrap only Primary Linux; Windows retains each original Cargo command.
       - name: Production debug tests (including native execution)
-        run: cargo test --locked --all-targets
+        run: ${{ runner.os == 'Linux' && 'python3 .github/scripts/linux-ci-diagnostics.py debug -- cargo test --locked --all-targets' || 'cargo test --locked --all-targets' }}
       - name: Production Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: ${{ runner.os == 'Linux' && 'python3 .github/scripts/linux-ci-diagnostics.py clippy -- cargo clippy --locked --all-targets -- -D warnings' || 'cargo clippy --locked --all-targets -- -D warnings' }}
       - name: Production release tests (including native execution)
-        run: cargo test --locked --release --all-targets
+        run: ${{ runner.os == 'Linux' && 'python3 .github/scripts/linux-ci-diagnostics.py release -- cargo test --locked --release --all-targets' || 'cargo test --locked --release --all-targets' }}
+      - name: Final Linux resource diagnostics
+        # Best effort: an abrupt runner shutdown may prevent this step entirely.
+        if: always() && runner.os == 'Linux'
+        continue-on-error: true
+        run: python3 .github/scripts/linux-ci-diagnostics.py final
       - name: Windows standalone native smoke tests
         if: runner.os == 'Windows'
         run: ./.github/scripts/smoke-windows.ps1
