@@ -5,6 +5,8 @@ use crate::{
     source::Span,
 };
 use std::collections::HashMap;
+#[path = "matching.rs"]
+mod matching;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -25,6 +27,8 @@ pub enum Type {
     Enum(usize),
     /// Private captured variant observation; never a source type or owned enum.
     EnumObservation(usize),
+    /// Private, immediately dispatched match capture; never a source value.
+    EnumSelection(usize, bool),
     Struct(usize),
     Array(usize),
 }
@@ -68,7 +72,7 @@ impl Type {
     pub fn reference(self, mutable: bool) -> Option<Self> {
         let to = match self {
             Self::Enum(n) => Referent::Enum(n),
-            Self::EnumObservation(_) => return None,
+            Self::EnumObservation(_) | Self::EnumSelection(..) => return None,
             Self::I8 => Referent::I8,
             Self::U8 => Referent::U8,
             Self::I16 => Referent::I16,
@@ -130,6 +134,9 @@ impl std::fmt::Display for Type {
         if let Self::EnumObservation(id) = self {
             return write!(f, "enum-observation#{id}");
         }
+        if let Self::EnumSelection(id, consuming) = self {
+            return write!(f, "enum-selection#{id}/{consuming}");
+        }
         f.write_str(match self {
             Self::I8 => "i8",
             Self::U8 => "u8",
@@ -141,7 +148,11 @@ impl std::fmt::Display for Type {
             Self::U64 => "u64",
             Self::Bool => "bool",
             Self::Unit => "unit",
-            Self::Struct(_) | Self::Array(_) | Self::Enum(_) | Self::EnumObservation(_) => {
+            Self::Struct(_)
+            | Self::Array(_)
+            | Self::Enum(_)
+            | Self::EnumObservation(_)
+            | Self::EnumSelection(..) => {
                 unreachable!()
             }
             Self::Reference { .. } => unreachable!(),
@@ -293,6 +304,8 @@ pub struct Scope {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
+    Declaration(Span),
+    Pattern(Span),
     Static(crate::static_data::StaticId),
     StaticField(crate::static_data::StaticId, Box<ProjectionPath>),
     Constant(usize),
@@ -332,6 +345,8 @@ pub struct ConstructionPlan {
 }
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSemantics {
+    pub matches: HashMap<Span, crate::enums::MatchPlan>,
+    pub variants: HashMap<Span, (crate::enums::VariantId, Vec<usize>)>,
     pub inspections: std::collections::HashSet<Span>,
     pub indexed: HashMap<Span, crate::indexed::AccessPlan>,
     pub materializations: Vec<(Span, crate::const_eval::ConstValue)>,
@@ -346,8 +361,8 @@ pub struct FunctionSemantics {
 }
 #[derive(Debug, Clone)]
 pub struct StructType {
-    /// Nominal table entries distinguish products from closed fieldless sums.
-    pub variants: Option<Vec<String>>,
+    /// Nominal table entries distinguish products from closed sums.
+    pub variants: Option<Vec<crate::enums::VariantType>>,
     /// Declaration opt-in, not proof of Copy eligibility.
     pub copy: bool,
     pub destructor: Option<usize>,
@@ -634,6 +649,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
     .map_err(|(id, message)| error(syntax.structs[id].name.span, message))?;
     let mut functions = Vec::new();
     let mut materialization_work = 0;
+    let mut match_work = 0;
     for (function, signature) in syntax.functions.iter().zip(&signatures) {
         let mut checker = Checker {
             statics: &statics,
@@ -641,6 +657,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             defaults: &defaults,
             shapes: &shapes,
             materialization_work: &mut materialization_work,
+            match_work: &mut match_work,
             annotations: &annotations,
             constants: &constants,
             capabilities: &capabilities,
@@ -717,6 +734,7 @@ struct Checker<'a> {
     arena: &'a crate::constant_values::ValueArena,
     shapes: &'a [crate::aggregate::Shape],
     materialization_work: &'a mut usize,
+    match_work: &'a mut usize,
     annotations: &'a HashMap<Span, Type>,
     constants: &'a HashMap<Span, usize>,
     capabilities: &'a crate::aggregate::Capabilities,
@@ -848,6 +866,7 @@ impl Checker<'_> {
     }
     fn statement(&mut self, statement: &Statement, result_type: Type) -> Result<Flow, Diagnostic> {
         match &statement.kind {
+            StatementKind::Match(m) => self.match_statement(m, result_type),
             StatementKind::Block(block) => self.block(block, result_type),
             StatementKind::While { condition, body } => {
                 self.expected(condition, Type::Bool, "while condition requires bool")?;
@@ -1029,6 +1048,12 @@ impl Checker<'_> {
     }
     fn local(&self, name: &Name) -> Result<usize, Diagnostic> {
         match self.resolutions.get(&name.span) {
+            Some(Resolution::Declaration(span) | Resolution::Pattern(span)) => self
+                .info
+                .locals
+                .iter()
+                .position(|l| l.declaration == *span)
+                .ok_or_else(|| error(name.span, "binding is unavailable in this context")),
             Some(Resolution::Local(id)) => Ok(*id),
             Some(Resolution::Static(_)) => Err(error(
                 name.span,
@@ -1047,13 +1072,15 @@ impl Checker<'_> {
     fn function(&self, name: &Name) -> Result<usize, Diagnostic> {
         match self.resolutions.get(&name.span) {
             Some(Resolution::Function(id)) => Ok(*id),
-            Some(Resolution::Local(_)) => Err(error(
-                name.span,
-                format!(
-                    "'{}' is a local binding, not a callable function",
-                    name.text
-                ),
-            )),
+            Some(Resolution::Local(_) | Resolution::Declaration(_) | Resolution::Pattern(_)) => {
+                Err(error(
+                    name.span,
+                    format!(
+                        "'{}' is a local binding, not a callable function",
+                        name.text
+                    ),
+                ))
+            }
             Some(Resolution::Constant(_)) => Err(error(
                 name.span,
                 "named constant is not a callable function",
@@ -1099,8 +1126,9 @@ impl Checker<'_> {
     }
     /// Discover operand types without retaining large place/projection temporaries
     /// in recursive frames or assigning default types prematurely.
-    fn established(&self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
+    fn established(&mut self, expr: &Expr) -> Result<Option<Type>, Diagnostic> {
         match &expr.kind {
+            ExprKind::Match(m) => self.established_match(m),
             ExprKind::Group(inner) => self.established(inner),
             ExprKind::Unary {
                 op: UnaryOp::Not, ..
@@ -1128,7 +1156,10 @@ impl Checker<'_> {
             return Ok(Some(ty));
         }
         Ok(match &expr.kind {
-            ExprKind::Variant { nominal, variant } => Some(Type::Enum(
+            ExprKind::Match(_) => None,
+            ExprKind::Variant {
+                nominal, variant, ..
+            } => Some(Type::Enum(
                 crate::enums::resolve(nominal, variant, self.types())?.nominal,
             )),
             ExprKind::Unit => Some(Type::Unit),
@@ -1392,6 +1423,7 @@ impl Checker<'_> {
                 right,
             } => self.logical_expression(left, right),
             ExprKind::Binary { .. } => self.binary_expression(expr, context),
+            ExprKind::Match(m) => self.match_value(m, context),
             ExprKind::Unary { .. } => self.unary_expression(expr, context),
             ExprKind::Variant { .. }
             | ExprKind::Integer(_)
@@ -1563,6 +1595,9 @@ impl Checker<'_> {
                     expr.span,
                 )?;
                 if matches!(operand_ty, Type::Enum(_)) {
+                    if self.types().has_payload(operand_ty) {
+                        return Err(error(expr.span, "payload enum equality is unsupported"));
+                    }
                     self.info.inspections.insert(ungroup(left).span);
                     self.info.inspections.insert(ungroup(right).span);
                 }
@@ -1585,11 +1620,26 @@ impl Checker<'_> {
         context: Option<Type>,
     ) -> Result<Type, Diagnostic> {
         Ok(match &expr.kind {
-            ExprKind::Variant { nominal, variant } => {
+            ExprKind::Variant {
+                nominal,
+                variant,
+                payload,
+            } => {
                 let v = crate::enums::resolve(nominal, variant, self.types())?;
-                self.info
-                    .materializations
-                    .push((expr.span, crate::const_eval::ConstValue::Enum(v)));
+                let declaration = v.declaration(self.types()).unwrap().clone();
+                let arguments = crate::enums::arguments(&declaration, payload, expr.span)?;
+                let order = arguments.iter().map(|(i, _)| *i).collect();
+                for (i, value) in arguments {
+                    let expected = declaration.fields[i].1;
+                    let actual = self.expression(value, Some(expected))?;
+                    self.adapt(
+                        value.span,
+                        actual,
+                        expected,
+                        "incompatible enum payload initializer",
+                    )?;
+                }
+                self.info.variants.insert(expr.span, (v, order));
                 Type::Enum(v.nominal)
             }
             ExprKind::Unit => Type::Unit,

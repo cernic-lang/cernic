@@ -21,6 +21,27 @@ fn require(ok: bool, message: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate(program: &Program) -> Result<(), ValidationError> {
+    let selection_edges =
+        program
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .try_fold(0usize, |n, b| {
+                let n = b.instructions.iter().try_fold(n, |n, i| {
+                    n.checked_add(match &i.kind {
+                        InstructionKind::EnumBind { bindings, .. } => bindings.len(),
+                        _ => 0,
+                    })
+                })?;
+                n.checked_add(match b.terminator.as_ref().map(|t| &t.kind) {
+                    Some(TerminatorKind::EnumSwitch { targets, .. }) => targets.len(),
+                    _ => 0,
+                })
+            });
+    require(
+        selection_edges.is_some_and(|n| n <= crate::enum_resources::MAX_WORK),
+        "match selection metadata resource limit exceeded (262144)",
+    )?;
     let count = program
         .functions
         .iter()
@@ -97,6 +118,8 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
         validate_function(program, function, &capabilities)
             .map_err(|e| ValidationError(format!("function #{id} ({}): {e}", function.name)))?;
     }
+    crate::enum_resources::validate(program, &shapes, &capabilities)
+        .map_err(|(_, e)| ValidationError(e))?;
     Ok(())
 }
 fn validate_function(
@@ -201,7 +224,25 @@ fn validate_function(
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
-                InstructionKind::EnumObserve(source) => {
+                InstructionKind::EnumConstruct { variant, fields } => {
+                    let declaration = variant.declaration(program.types()).ok_or_else(|| {
+                        ValidationError("invalid enum variant construction".into())
+                    })?;
+                    require(
+                        fields.len() == declaration.fields.len(),
+                        "incorrect enum payload arity",
+                    )?;
+                    for (value, (_, ty)) in fields.iter().zip(&declaration.fields) {
+                        require(
+                            value_type(*value)? == *ty,
+                            "enum payload initializer type mismatch",
+                        )?;
+                    }
+                    Some(Type::Enum(variant.nominal))
+                }
+                InstructionKind::EnumBind { .. } => None,
+                InstructionKind::EnumObserve(source)
+                | InstructionKind::EnumSelect { source, .. } => {
                     use crate::enums::ObservationSource as S;
                     let selected = match **source {
                         S::Value(v) => value_type(v)?,
@@ -238,7 +279,23 @@ fn validate_function(
                         program.types().valid(selected),
                         "invalid enum observation identity",
                     )?;
-                    Some(Type::EnumObservation(n))
+                    if let InstructionKind::EnumSelect { consuming, .. } = instruction.kind {
+                        require(
+                            !consuming || matches!(**source, S::Value(_)),
+                            "consuming selection requires transferred value",
+                        )?;
+                        require(
+                            consuming || !matches!(**source, S::Value(_)),
+                            "fresh enum value requires consuming selection",
+                        )?;
+                        Some(Type::EnumSelection(n, consuming))
+                    } else {
+                        require(
+                            !program.types().has_payload(selected),
+                            "payload enum equality observation is unsupported",
+                        )?;
+                        Some(Type::EnumObservation(n))
+                    }
                 }
                 InstructionKind::BeginIndexed(id)
                 | InstructionKind::ReadIndexed(id)
@@ -535,7 +592,9 @@ fn validate_function(
                         result.ok_or_else(|| ValidationError("constant has no result".into()))?;
                     let valid = match (*constant, ty) {
                         (Constant::Enum(v), Type::Enum(n)) => {
-                            v.nominal == n && v.valid(program.types())
+                            v.nominal == n
+                                && v.declaration(program.types())
+                                    .is_some_and(|d| d.fields.is_empty())
                         }
                         (Constant::Integer(n), ty) => ty.integer().is_some_and(|i| i.contains(n)),
                         (Constant::Boolean(_), Type::Bool) | (Constant::Unit, Type::Unit) => true,
@@ -713,7 +772,8 @@ fn validate_function(
                 "instruction result type/presence mismatch",
             )?;
             let operands: Vec<ValueId> = match &instruction.kind {
-                InstructionKind::EnumObserve(source) => match **source {
+                InstructionKind::EnumObserve(source)
+                | InstructionKind::EnumSelect { source, .. } => match **source {
                     crate::enums::ObservationSource::Value(v) => vec![v],
                     _ => vec![],
                 },
@@ -721,7 +781,8 @@ fn validate_function(
                 | InstructionKind::Initialize { value, .. }
                 | InstructionKind::Replace { value, .. } => vec![*value],
                 InstructionKind::Call { arguments, .. } => arguments.clone(),
-                InstructionKind::Construct { fields, .. } => fields.clone(),
+                InstructionKind::Construct { fields, .. }
+                | InstructionKind::EnumConstruct { fields, .. } => fields.clone(),
                 InstructionKind::Array { elements, .. } => elements.clone(),
                 _ => vec![],
             };
@@ -747,6 +808,10 @@ fn validate_function(
             })
         };
         match term.kind {
+            TerminatorKind::EnumSwitch { selection, .. } => require(
+                matches!(value_type(selection)?, Type::EnumSelection(..)),
+                "switch requires enum selection",
+            )?,
             TerminatorKind::Return(value) => {
                 let ty = if let Some(v) = value {
                     value_type(v)?
@@ -788,6 +853,7 @@ fn validate_function(
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
+    crate::match_ir::validate(f, program.types(), capabilities).map_err(ValidationError)?;
     crate::indexed::validate(f, program.types()).map_err(ValidationError)?;
     let facts = crate::binding_analysis::analyze(f, Some(capabilities))
         .map_err(|d| ValidationError(d.message))?;

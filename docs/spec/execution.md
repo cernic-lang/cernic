@@ -132,3 +132,15 @@ checks selection before loading and before evaluating the RHS. Bounds failure is
 existing abort-only panic, with no promised remaining cleanup. Enum leaves require no
 runtime destructor, but movement/drop still changes occupancy and enum-containing
 aggregates retain the cleanup order of their other components.
+
+## Implemented basic match execution (v0.22)
+
+Evaluate the scrutinee once, capture its selected variant, establish all selected
+bindings, then execute exactly one arm. Read-only bindings capture before the arm
+can replace or destroy the source. Consuming decomposition transfers every payload
+component without copying a non-Copy owner or leaving a former-enum cleanup.
+Bindings establish declaration order regardless of named-pattern spelling order.
+An owned expression result transfers to enclosing storage before arm cleanup;
+return/break/continue preserve ordinary cleanup obligations. Failed scrutinee
+execution prevents selection; an arm panic aborts without later cleanup or result
+delivery. No implicit Clone, partial transfer or persistent payload borrowing occurs.

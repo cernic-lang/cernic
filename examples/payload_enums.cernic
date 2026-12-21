@@ -1,0 +1,19 @@
+enum Message {
+    Empty,
+    Data(i32),
+    Named { value: i32 },
+}
+
+static MESSAGE: Message = Message::Data(42);
+
+fn decode(message: &Message) -> i32 {
+    return match *message {
+        Message::Empty => 0,
+        Message::Data(value) => value,
+        Message::Named { value } => value,
+    };
+}
+
+fn main() -> i32 {
+    return decode(&MESSAGE);
+}

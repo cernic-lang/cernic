@@ -101,6 +101,12 @@ pub(crate) struct Types<'a> {
     pub arrays: &'a [ArrayType],
 }
 impl Types<'_> {
+    pub fn has_payload(self, ty: Type) -> bool {
+        matches!(ty, Type::Enum(n) if self.structs[n].variants.as_ref().is_some_and(|vs| vs.iter().any(|v| !v.fields.is_empty())))
+    }
+    pub fn is_compound(self, ty: Type) -> bool {
+        ty.is_aggregate() || self.has_payload(ty)
+    }
     pub fn index(self, ty: Type) -> Option<usize> {
         match ty {
             Type::Struct(n) | Type::Enum(n) => Some(n),
@@ -123,7 +129,7 @@ impl Types<'_> {
         match ty.referent().unwrap_or(ty) {
             Type::Struct(n) => self.structs.get(n).is_some_and(|s| s.variants.is_none()),
             Type::Enum(n) => self.structs.get(n).is_some_and(|s| s.variants.is_some()),
-            Type::EnumObservation(_) => false,
+            Type::EnumObservation(_) | Type::EnumSelection(..) => false,
             Type::Array(n) => n < self.arrays.len(),
             _ => true,
         }
@@ -188,7 +194,14 @@ pub(crate) fn validate_graph(types: Types<'_>) -> Result<Vec<Shape>, (usize, Str
                 subobjects: 1,
             });
         };
-        if matches!(ty, Type::Enum(_)) {
+        if let Type::Enum(n) = ty
+            && types.structs[n]
+                .variants
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|v| v.fields.is_empty())
+        {
             let shape = Shape {
                 depth: 0,
                 components: 1,
@@ -211,6 +224,45 @@ pub(crate) fn validate_graph(types: Types<'_>) -> Result<Vec<Shape>, (usize, Str
             ));
         }
         state[id] = 1;
+        if let Type::Enum(n) = ty {
+            let mut shape = Shape {
+                depth: 1,
+                components: 1,
+                subobjects: 1,
+            };
+            for variant in types.structs[n].variants.as_ref().unwrap() {
+                let mut components = 1usize;
+                for (_, child) in &variant.fields {
+                    let child = visit(*child, types, state, shapes, depth + 1)?;
+                    shape.depth = shape.depth.max(child.depth + 1);
+                    components = components
+                        .checked_add(child.components)
+                        .filter(|n| *n <= MAX_COMPONENTS)
+                        .ok_or((
+                            id,
+                            "aggregate component resource limit exceeded (1024)".into(),
+                        ))?;
+                    shape.subobjects = shape
+                        .subobjects
+                        .checked_add(child.subobjects)
+                        .filter(|n| *n <= MAX_SUBOBJECTS)
+                        .ok_or((
+                            id,
+                            "enum alternative expansion resource limit exceeded (4096)".into(),
+                        ))?;
+                }
+                shape.components = shape.components.max(components);
+            }
+            if shape.depth > MAX_DEPTH {
+                return Err((
+                    id,
+                    "aggregate dependency depth resource limit exceeded (64)".into(),
+                ));
+            }
+            state[id] = 2;
+            shapes[id] = shape;
+            return Ok(shape);
+        }
         let mut shape = Shape {
             depth: 1,
             components: 0,
@@ -314,7 +366,7 @@ impl Capabilities {
                 needs_drop: false,
                 materialize: false,
             },
-            Type::EnumObservation(_) => TypeCapabilities {
+            Type::EnumObservation(_) | Type::EnumSelection(..) => TypeCapabilities {
                 copy: true,
                 needs_drop: false,
                 materialize: false,
@@ -333,6 +385,19 @@ impl Capabilities {
         let mut path = Vec::new();
         loop {
             match ty {
+                Type::Enum(id) => {
+                    let s = &types.structs[id];
+                    let (variant, name, child) = s
+                        .variants
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|v| v.fields.iter().map(move |(name, ty)| (&v.name, name, *ty)))
+                        .find(|(_, _, child)| !self.get(*child).materialize)
+                        .expect("ineligible enum payload");
+                    path.push(format!("payload '{}::{variant}.{name}'", s.name));
+                    ty = child;
+                }
                 Type::Struct(id) => {
                     let s = &types.structs[id];
                     if s.destructor.is_some() {
@@ -380,11 +445,28 @@ impl Capabilities {
                 return Ok(caps);
             }
             let caps = match ty {
-                Type::Enum(n) => TypeCapabilities {
-                    copy: types.structs[n].copy,
-                    needs_drop: false,
-                    materialize: true,
-                },
+                Type::Enum(n) => {
+                    let s = &types.structs[n];
+                    let mut caps = TypeCapabilities {
+                        copy: s.copy,
+                        needs_drop: false,
+                        materialize: true,
+                    };
+                    for variant in s.variants.as_ref().unwrap() {
+                        for (_, ty) in &variant.fields {
+                            let child = visit(*ty, types, memo)?;
+                            if s.copy && !child.copy {
+                                return Err((
+                                    n,
+                                    "Copy enum has a non-Copy payload component".into(),
+                                ));
+                            }
+                            caps.needs_drop |= child.needs_drop;
+                            caps.materialize &= child.materialize;
+                        }
+                    }
+                    caps
+                }
                 Type::Array(n) => {
                     let a = types.arrays[n];
                     let child = visit(a.element, types, memo)?;

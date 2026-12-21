@@ -783,3 +783,126 @@ so those construction locals no longer accumulate along nested index paths. Pars
 AST, projection and expression limits, compiler profiles and host stack size are
 unchanged. Existing executable boundaries and the new enum-plus-deep-index/group
 fixture exercise this correction; the evidence is finite, not a universal proof.
+
+## Payload enums and basic matching (v0.22)
+
+Variant declarations carry a fieldless/positional/named kind and exact component
+types; constructions retain source-order operands with declaration-order destinations.
+Mixed dependency formation includes every alternative, including zero-length edges.
+Copy, destruction and materialization capabilities derive across all alternatives.
+Value arena nodes contain only active children; flat static preorder validation
+requires exactly those children with exact types and independently validates tags.
+
+Lexical value uses now retain declaration spans until semantic local IDs are known.
+This permits arm bindings to be established in declaration order without relying on
+source-order numeric local allocation. Required matching uses scoped type-only
+resolvers during checking and actual immutable values during selected evaluation.
+No type-only placeholder is installed in the value arena. All arms contribute
+conservative prerequisites. Required arm-local numeric contexts retain exact types
+and check evaluated bounds/counts without runtime fallback.
+
+`EnumConstruct` consumes complete typed payload operands. `EnumSelect` captures a
+place/reference/indexed source or transferred value and produces a private selection
+identity. It must be the final instruction before `EnumSwitch`. Every distinct
+switch target has only this predecessor, enters a fresh arm scope, declares its
+bindings, then performs one atomic `EnumBind` before any body operation. Validation
+checks exact nominal/variant identity, source mode, complete consuming coverage,
+Copy permission for inspection, declaration order, unique fresh destinations and
+all edges, including unreachable predecessors. Selection identities cannot be
+stored, called, returned, forged, reused or separated from immediate binding.
+The fixed protocol is deliberately narrower than general dominance/refinement
+analysis; it prevents stale evidence without adding runtime lifetime metadata.
+
+Binding analysis initializes the selected destinations atomically. Existing loan
+analysis authorizes selection through the established read adapter. Captured source
+pointers remain valid through the constrained prelude; consuming captures own their
+complete transferred backing. No payload references escape. Arm result spills live
+in the enclosing scope and transfer before arm cleanup. Ordinary cleanup elaboration
+and its shared instruction reservation are retained. The backend emits tag-dispatched
+active-only recursive destruction instead of flattening mutually exclusive fields.
+
+The shared layout uses a u32 tag and naturally aligned payload union. Payload enums
+travel as opaque u32 storage words; construction zeroes full backing, and active
+payload operations use typed child layouts only after selection. Nested products
+and arrays contain these opaque components. Existing hidden scratch returns use an
+eight-byte slot per transport component; reference returns remain native pointers.
+Static objects encode only active typed children into zeroed full backing. Fieldless
+enum representation and ABI remain unchanged.
+
+### Payload and match resource accounting
+
+Existing limits remain unchanged. Additional practical bounds are 16384 declared
+payload fields per compilation, 16384 bindings per written pattern, 262144 cumulative
+parsed pattern names, and 262144 runtime selection metadata units (variants, arms and
+bindings) per compilation. Required
+match metadata work is charged to cumulative required work. The type graph counts
+all alternatives' subobjects (4096 per type, 65536 cumulatively); the 1024 component
+bound counts the tag plus the largest active alternative. Zero-length edges still
+participate in depth/cycle/capability validation. Maximum nesting remains 64.
+The parser permits at most 4097 arms (4096 variants plus a final wildcard). Field
+metadata uses the existing cumulative variant scale; work counters use the existing
+262144-unit compiler budget scale. Parsed names count written field/binding names;
+explicit named renaming writes two names. These are implementation bounds, not new
+language restrictions on the eventual matching design.
+
+Native payload transport has a 4096-component per-type and combined-signature cap.
+This allows wider opaque storage than the 1024 logical active components while
+bounding private argument/scratch expansion; existing shape limits can dominate it.
+A separate 262144-unit preflight bounds enum-related transport, dispatch and cleanup
+expansion over a compilation. It charges payload-containing place storage, result
+transport, installs/replacements, selected bindings and switch edges; explicit
+termination and every possible destructible payload-containing owner at scope exit
+or root return reserve recursive subobjects plus alternative dispatch work. Vacant
+or moved owners are conservatively reserved. Transferred cleanup instructions do
+not charge again; other instructions retain their existing 262144 shared raw/cleanup
+budget and terminators remain outside that instruction metric. Enum switch edges
+have their own selection/expansion charge. Type preflight traversal is separately
+bounded at 262144 visits/alternative entries. Checked counters precede native
+transport buffers, captures, switch tables and destruction CFG expansion. Static
+bytes, active initializer nodes, cached declared results and materializations retain
+existing independent budgets. These limits do not bound all compiler time or memory.
+
+The first v0.22 broad debug run caught a deep ordinary-call parser stack regression.
+Primary dispatch, call parsing and heavyweight named construction/conversion parsing
+now have separate frames; no nesting limit, host stack or build profile changed.
+Existing 60-index/62-call fixtures and combined enum/default/match/call executables
+exercise the correction. Layout/capability/lowering paths remain recursively bounded
+by existing type/expression limits; finite tests are not a universal stack proof.
+
+Established match-result types propagate into enclosing expressions, including
+full-width integer comparisons. Inference caches selection plans so it does not
+allocate bindings twice. A development regression initially defaulted these operands
+to i32; ordinary and required full-width tests now retain the established arm type.
+
+### Pending assignments across nested RHS scopes
+
+Destination protection retains its establishment scope as well as the exact
+owner/descriptor, borrowed mode and projected region. A match arm may exit while
+an enclosing assignment remains pending: the protected owner and descriptor must
+remain valid, and protection is neither cleared nor reestablished at that exit.
+The existing occupancy and loan analyses still reject owner/descriptor invalidation,
+retained-ancestor violations and overlapping exclusive operations. Checked indexed
+writes retain their original bounds evidence, captured address and conservative
+region; their access-plan validation is unchanged.
+
+The ordinary may-alternative fixed point includes establishment scope. None still
+means an unprotected incoming path. A matching write must have definite identical
+region/mode/scope on every incoming path and occur in the establishment scope.
+Exiting that scope, ending the full expression or returning with an outstanding
+protection rejects. An owner/descriptor scope exit also rejects independently.
+This permits child RHS cleanup before replacement while rejecting an inner
+reservation that attempts to escape to an outer continuation. Completed loop
+assignments discharge before fresh establishment; no cancellation or general
+predicate correlation is introduced. Non-completing paths, including existing
+zero-count validation sinks, do not invent an installation or cancellation.
+
+Scope-qualified protection analysis has a separate 262144-unit per-function work
+allowance using the existing checked-destination scale; the indexed-access allowance
+and all existing limits are unchanged. It charges active alternative establishment during fixed-point propagation,
+state copies, CFG propagation and scope/expression-boundary inspection before
+copying or growing the corresponding metadata. Checked failed charges leave the
+counter unchanged. Existing occupancy vectors and unprotected entries retain their
+previous representation. The final validation walk also remains bounded by the
+existing generated-instruction limit. This bounds added alternative-processing work, not
+all CFG processing, compiler time or memory. The correction adds no recursive
+traversal, IR operation, native metadata or change to the match selection protocol.

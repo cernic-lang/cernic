@@ -147,3 +147,22 @@ returns retain the existing scratch convention and references return pointers. S
 tags are encoded explicitly in target byte order with deterministic implementation
 padding and read-only data definitions. Addressable owners use coherent storage;
 comparison snapshots use the same width without becoming owned enum values.
+
+## Implemented payload enum representation (v0.22)
+
+Payload-bearing enums use the same private u32 declaration-order tag as fieldless
+enums, followed by a naturally aligned union sized for the largest alternative.
+Each alternative lays out its components in declaration order with complete child
+extent and trailing padding. Checked offsets, strides and layout limits share the
+ordinary native layout implementation. Unit components have no typed machine load;
+the tag supplies addressable storage even for all-unit payload alternatives.
+
+The internal transfer representation is initialized opaque u32 words over the
+complete tagged union, including compiler-initialized padding and inactive bytes.
+Construction and static encoding zero this backing before writing the tag and
+active children. Whole transfers never reinterpret inactive bytes as typed payloads.
+Selected payload access and destruction load only the validated active alternative.
+Owned payload enum returns use existing caller-owned scratch; shared/exclusive
+reference results remain pointer returns. Fieldless-only enum ABI remains unchanged.
+These are private compiler choices, not byte readability, public tag values, stable
+ABI, representation annotations, niche optimization or physical identity promises.

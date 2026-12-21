@@ -138,3 +138,91 @@ returned 42. Linux smoke syntax passed, but local WSL lacks Rust/Cargo and `cc`,
 Linux native execution and hosted v0.21 CI are not claimed. The parser stack regression
 and discarded enum-result correction are recorded in the compiler notes and retained
 regressions; release approval still requires independent review and hosted verification.
+
+## Payload enum and match evidence
+
+`tests/payload_enums.rs` covers positional/named construction, written evaluation
+order, type-wide capabilities, whole-owner operations, static references and both
+match modes. Required matches exercise conservative dependencies in unselected arms,
+selective arithmetic failures, nested lexical bindings, bound indices/counts and
+canonical numeric return paths. Native fixtures retain non-Copy owner independence
+and capture Copy bindings before arm-body replacement. Zero-count repetition keeps
+match consumption nonexecuting while retaining static initialization checks.
+
+`tests/payload_ir.rs` includes a hand-built capture/dispatch/consuming-binding CFG
+with a valid counterpart and malformed selection identities, fabrication, duplicate
+binding, unavailable construction operands and a stale loop edge. Additional mutated
+source-generated IR exercises strict prelude adjacency, wrong variants, unreachable
+predecessors, unauthorized consuming sources, incomplete decomposition, duplicate
+destinations, initialization and active static initializer structure. Rejections go
+through both the independent validator and `ValidatedProgram::new`; a panic is not a
+successful rejection. Independently authored type metadata accepts exactly 16384
+payload fields and rejects 16385, isolating this cap from source formation budgets.
+
+`tests/payload_native.rs` specifies tagged-union bytes independently of the layout
+helper, including mixed-width fields, nested unions, array strides and outer padding.
+Object inspection checks private static symbols, alignment, read-only designation
+and relocations. Full-width predicates execute through static references before
+returning small process statuses. Separate fixtures cover Unit, empty arrays,
+nested enum transport and enum-containing aggregate arguments/results.
+
+Native destructor traces distinguish active dispatch, complete transfer, named
+binding declaration order, outgoing result survival, readonly ignored payloads,
+zero-sized destruction obligations, index/call execution counts and abort-only
+construction/replacement failure. These inspect ordered events, not only return codes.
+
+Actual CLI regressions combine 24 nominal layers, defaults/statics, required/runtime
+matching and 12 nested calls. Required matches reach 63 nested levels; a function
+body consumes another parser level, so runtime matches reach 62. The next level
+receives the existing nesting diagnostic and status 1. The 62-call and existing
+60-index regressions remain unchanged. Selection metadata accepts 63 matches over
+4096 variants and rejects 64; all-alternative cleanup expansion has accepted and
+rejected source counterparts. An internal checked-counter test verifies exact
+capacity, overflow and unchanged state after rejected charges. Some new transport
+caps are dominated by existing type-component/subobject limits.
+
+The standalone smoke inventory adds `payload_enums` and totals 31 examples. Finite
+tests do not establish universal stack safety, ownership soundness or total compiler
+time/memory bounds. Hosted verification and independent approval remain separate gates.
+
+Local Windows verification for v0.22 passed production formatting, strict Clippy
+and all 546 tests under Rust 1.99.1 debug/release and Rust 1.97.0 debug. The 42 new
+test functions comprise 24 source/CLI, ten independent IR, three native representation,
+four cleanup traces and one internal accounting test. The raw-IR suite includes 21
+explicit malformed cases, checked at both validation entry points. The unchanged
+laboratory passed formatting, strict Clippy and 170 tests per profile.
+All 31 standalone Windows native smoke examples passed, including `payload_enums`
+with exit status 42; the CLI reports `cernic 0.22.0`.
+
+Additional external executable probes combine 64 nested payload enum types, cached
+constants, immutable static encoding and by-value match forwarding. Development
+debug, release and MSRV debug each pass `check`, `ir` and native execution (42);
+65 layers reject with the existing depth diagnostic and status 1. These supplement
+the persistent combined-nesting fixtures. The exact README example and payload
+example pass all four inspection commands and return 42. Local WSL has Bash but no
+Rust/Cargo or `cc`; LF-normalized Linux smoke syntax passes, while Linux native and
+hosted v0.22 execution remain unverified locally.
+
+
+### Match-valued assignment regression coverage
+
+The independent review exposed an incorrect rejection when match-arm cleanup
+crossed an enclosing assignment's destination protection. Focused regressions now
+exercise local, primitive field, borrowed and indexed destinations, whole Copy and
+non-Copy replacements, conditional occupancy, nested matches and loop reentry.
+The runtime-index fixture changes the index during RHS evaluation and verifies the
+original captured destination. Rejection counterparts check protected movement,
+exclusive calls, descriptor invalidation, dynamic-region conflicts and deferred
+enum-subobject/reference replacement with specific diagnostics.
+
+`tests/match_assignment_ir.rs` independently constructs protection CFGs without
+source lowering. Both validation entry points check child exits, establishment
+scope escape, premature/mismatched/duplicate writes, owner/descriptor invalidation,
+joins, balanced and stale loop obligations, function abandonment and structurally
+malformed unreachable instructions. Native traces separately establish RHS result
+construction, selected-arm cleanup, old-value cleanup, installation observation and
+final destruction, plus aborts during RHS evaluation, arm cleanup and old cleanup.
+An internal counter test checks exact capacity and arithmetic overflow. CLI tests
+reach the existing 62-level runtime match boundary in an assignment RHS, reject the
+next level and preserve zero-count initializer nonexecution. These are finite
+regressions, not a proof of soundness or universal stack safety.

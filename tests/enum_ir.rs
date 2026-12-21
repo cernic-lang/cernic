@@ -423,7 +423,7 @@ fn enum_static_initializers_require_exact_valid_variants() {
 fn malformed_enum_declarations_and_variant_resource_bounds() {
     for variants in [vec![], vec!["A".into(), "A".into()], vec![String::new()]] {
         let mut p = base();
-        p.structs[0].variants = Some(variants);
+        p.structs[0].variants = Some(variants.into_iter().map(Into::into).collect());
         rejects(&p, "enum variant");
     }
     let mut p = base();
@@ -433,7 +433,7 @@ fn malformed_enum_declarations_and_variant_resource_bounds() {
     p.structs[0].fields.push(("x".into(), Type::I32));
     rejects(&p, "payload");
     let mut p = base();
-    p.structs[0].variants = Some((0..4096).map(|i| format!("V{i}")).collect());
+    p.structs[0].variants = Some((0..4096).map(|i| format!("V{i}").into()).collect());
     validate(&p).unwrap();
     p.structs[0]
         .variants
@@ -445,7 +445,7 @@ fn malformed_enum_declarations_and_variant_resource_bounds() {
     p.structs = (0..4)
         .map(|i| StructType {
             name: format!("E{i}"),
-            variants: Some((0..4096).map(|i| format!("V{i}")).collect()),
+            variants: Some((0..4096).map(|i| format!("V{i}").into()).collect()),
             ..nominal("unused")
         })
         .collect();

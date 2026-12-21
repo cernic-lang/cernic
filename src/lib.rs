@@ -16,6 +16,7 @@ pub mod constant_values;
 ))]
 mod destruction_tests;
 pub mod diagnostics;
+mod enum_resources;
 pub mod enums;
 pub mod indexed;
 pub mod integer;
@@ -24,6 +25,7 @@ pub mod ir_validation;
 pub mod lexer;
 mod loan_analysis;
 pub mod lowering;
+mod match_ir;
 mod name_resolution;
 mod named_constants;
 mod native_layout;
@@ -36,6 +38,16 @@ pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagno
     let checked = semantic::check(parser::parse(&source.text)?)?;
     let (raw, mut budget) =
         lowering::lower_raw(&checked).map_err(lowering::LoweringError::diagnostic)?;
+    let shapes = aggregate::validate_graph(raw.types()).map_err(|(_, message)| {
+        diagnostics::Diagnostic::new(
+            diagnostics::Phase::Semantic,
+            source::Span::new(0, 0),
+            message,
+        )
+    })?;
+    enum_resources::validate(&raw, &shapes, &checked.capabilities).map_err(|(span, message)| {
+        diagnostics::Diagnostic::new(diagnostics::Phase::Semantic, span, message)
+    })?;
     for function in &raw.functions {
         indexed::validate(function, raw.types()).map_err(|message| {
             diagnostics::Diagnostic::new(diagnostics::Phase::Semantic, function.span, message)

@@ -289,13 +289,49 @@ syntax. At least one unique variant is required. `enum` is contextual only in mo
 declaration position (and after the contextual Copy modifier); existing identifier
 uses, including an enum named `enum`, remain valid. `E::A` requires a nominal enum
 name and a variant declared by that enum. Qualification is explicit, has two
-components and does not admit constructor parentheses or shorthand/imports.
+components; fieldless variants do not admit constructor parentheses or shorthand/imports.
 
 Variant constructions are values, not places: directly borrowing, assigning,
 explicitly moving or destroying them is unsupported. Named constants retain their
 existing value/place separation. Enums participate in ordinary type annotations,
 struct fields, arrays, constants, defaults and immutable statics. Only `==` and `!=`
 are supported enum operators; their [inspection semantics](memory.md#implemented-enum-inspection)
-are independent of Copy. Payloads, numeric discriminants, generics, local enums,
-custom enum destructors, matching and representation annotations are not parsed or
-accepted. These are implementation boundaries, not permanent prohibitions.
+are independent of Copy for entirely fieldless enum types. Numeric discriminants, generics, local enums,
+custom enum destructors and representation annotations are not parsed or accepted.
+The following payload/match subset extends this declaration grammar. These are implementation boundaries, not permanent prohibitions.
+
+## Payload enums and basic matching (v0.22)
+
+Provisional declarations permit mixed alternatives: `enum E { Empty, Data(i32),
+Named { value: i32 } }`. Payload lists must be nonempty; positional components are
+ordered and named fields unique. Payload defaults, reference components, recursive
+by-value types (including zero-length containment), generics and custom enum
+destructors remain unsupported. Construct with `E::Data(42)` or
+`E::Named { value: 42 }`, supplying every component exactly once. Named initializers
+execute in written order with existing contextual typing and lossless widening.
+
+Statements have block arms: `match e { E::Empty => {}, E::Data(n) => { use(n); },
+E::Named { value: n } => { use(n); }, }`. Expressions have expression arms:
+`match e { E::Empty => 0, E::Data(n) => n, E::Named { value } => value }`.
+Commas separate arms; a trailing comma is permitted. Qualification is mandatory.
+Named bindings use `field: binding` or shorthand `field`. Ignored immediate
+components use `_` or `field: _`; all named components must be mentioned.
+Bindings are immutable and arm-scoped. Guards, nested/or/range/literal/rest
+patterns, mutable bindings and reference bindings remain deferred.
+`match` is contextual before a scrutinee/arm list; ordinary identifier and call
+uses remain available where unambiguous.
+
+Every match covers every variant; read-only matches may use a final whole wildcard
+`_`. Duplicate variants and arms after a wildcard are errors. Existing places,
+including checked runtime-indexed places and dereferenced descriptors, are inspected
+read-only. Bindings copy eligible immediate components; ignored components are not
+extracted. Fresh ordinary values (including constant materializations) are consumed.
+Explicit whole-local/parameter consumption uses `match move local`. Consuming
+matches require explicit coverage and a binding for every component: no wildcards,
+ignored owning components, subobject consumption or persistent payload borrowing.
+
+Expression arms produce a compatible owned result, using contextual literal typing
+and existing lossless widening to an established/contextual type. No new common
+numeric type is invented. Reference-valued results are deferred. Block arms retain
+ordinary return/break/continue and cleanup. Required matches support expression arms,
+Copy bindings and selective execution, not consuming matches or arbitrary statements.

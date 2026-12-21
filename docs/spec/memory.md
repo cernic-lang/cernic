@@ -211,3 +211,27 @@ require Copy. Shared/exclusive enum borrowing, projected reborrows, exact return
 contracts and shared static origins reuse existing authorization. Whole local enum
 replacement is supported; replacement of enum subobjects or through references,
 persistent runtime-indexed borrowing and partial ownership remain deferred.
+
+## Implemented payload matching and cleanup (v0.22)
+
+Payload enum Copy eligibility requires explicit nominal opt-in and Copy eligibility
+of every alternative. Materialization is independently type-wide and excludes
+custom destruction transitively, even through zero-length arrays. No active variant
+can weaken those requirements. The authoritative structural Copy contract above is
+unchanged. Whole enum owners use ordinary initialization, movement, borrowing,
+replacement and cleanup; subobject/reference replacement remains deferred.
+
+Read-only matching requires an initialized source and existing loan/descriptor
+permission at capture. It copies every selected Copy binding before entering the
+arm body, retaining no payload reference or source loan afterward. Non-Copy payloads
+may be ignored but not extracted. Consuming matching transfers the complete value
+once and initializes every immediate payload binding in declaration order, including
+named patterns written in a different order. The former enum has no remaining
+cleanup obligation. Each binding is then an ordinary arm owner; moves, nested scopes,
+return/break/continue and reverse declaration-order cleanup apply normally.
+
+Unconsumed enum destruction dispatches only on its active variant and recursively
+destroys payload components in reverse declaration order. No inactive field is read
+as a typed value. Panic remains abort-only. No per-payload occupancy or partial-owner
+state, general payload borrowing or ignored-owning-payload cleanup interleaving is
+implemented. That interleaving question remains open.

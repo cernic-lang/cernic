@@ -22,7 +22,7 @@ fn machine_type(ty: Type) -> Option<cl::Type> {
         Type::I32 | Type::U32 | Type::Enum(_) | Type::EnumObservation(_) => Some(types::I32),
         Type::I64 | Type::U64 => Some(types::I64),
         Type::Bool => Some(types::I8),
-        Type::Unit | Type::Struct(_) | Type::Array(_) => None,
+        Type::Unit | Type::Struct(_) | Type::Array(_) | Type::EnumSelection(..) => None,
     }
 }
 fn signed(ty: Type) -> bool {
@@ -41,6 +41,15 @@ fn abi_parameter(ty: Type) -> Option<AbiParam> {
     })
 }
 fn components(ty: Type, structs: Types<'_>) -> Vec<Type> {
+    if structs.has_payload(ty) {
+        return vec![
+            Type::U32;
+            layout(ty, structs)
+                .expect("validated enum layout")
+                .offsets
+                .len()
+        ];
+    }
     if ty.is_aggregate() {
         structs
             .children(ty)
@@ -52,6 +61,50 @@ fn components(ty: Type, structs: Types<'_>) -> Vec<Type> {
     }
 }
 
+fn pack_enum(
+    b: &mut FunctionBuilder<'_>,
+    variant: crate::enums::VariantId,
+    values: &[Vec<Option<cl::Value>>],
+    types: Types<'_>,
+) -> Result<Vec<Option<cl::Value>>, String> {
+    let (representation, offsets) = crate::native_layout::enum_layout(variant.nominal, types)?;
+    let slot = b.create_sized_stack_slot(cl::StackSlotData::new(
+        cl::StackSlotKind::ExplicitSlot,
+        representation.size,
+        representation.align_shift,
+    ));
+    let zero = b.ins().iconst(cl::types::I32, 0);
+    for offset in &representation.offsets {
+        b.ins().stack_store(cl::types::I64, zero, slot, *offset);
+    }
+    let tag = b.ins().iconst(cl::types::I32, variant.index as i64);
+    b.ins().stack_store(cl::types::I64, tag, slot, 0);
+    for (index, ((_, ty), values)) in variant
+        .declaration(types)
+        .unwrap()
+        .fields
+        .iter()
+        .zip(values)
+        .enumerate()
+    {
+        let child = layout(*ty, types)?;
+        for (value, offset) in values.iter().zip(&child.offsets) {
+            if let Some(value) = value {
+                b.ins().stack_store(
+                    cl::types::I64,
+                    *value,
+                    slot,
+                    offsets[variant.index][index] + *offset,
+                );
+            }
+        }
+    }
+    Ok(representation
+        .offsets
+        .iter()
+        .map(|o| Some(b.ins().stack_load(cl::types::I64, cl::types::I32, slot, *o)))
+        .collect())
+}
 fn signature(
     module: &ObjectModule,
     parameters: &[Type],
@@ -59,7 +112,7 @@ fn signature(
     structs: Types<'_>,
 ) -> Signature {
     let mut sig = module.make_signature();
-    if result.is_aggregate() {
+    if structs.is_compound(result) {
         sig.params
             .push(AbiParam::new(module.target_config().pointer_type()));
     }
@@ -69,7 +122,9 @@ fn signature(
             .flat_map(|t| components(*t, structs))
             .filter_map(abi_parameter),
     );
-    sig.returns.extend(abi_parameter(result));
+    if !structs.is_compound(result) {
+        sig.returns.extend(abi_parameter(result));
+    }
     sig
 }
 struct Runtime {
@@ -353,39 +408,115 @@ fn read_fields(
 
 // A conditional effect refers to exactly one place's cleanup state. No raw
 // flag identity or arbitrary flag mutation is exposed by the IR.
-fn destruction_sequence(
-    ty: Type,
-    structs: Types<'_>,
-    ids: &[FuncId],
-) -> Vec<(FuncId, std::ops::Range<usize>)> {
-    fn visit(
-        ty: Type,
-        base: usize,
-        structs: Types<'_>,
-        ids: &[FuncId],
-        out: &mut Vec<(FuncId, std::ops::Range<usize>)>,
-    ) {
-        if let Type::Struct(s) = ty
-            && let Some(d) = structs.structs[s].destructor
-        {
-            out.push((ids[d], base..base + components(ty, structs).len()));
-        }
-        let mut end = base + components(ty, structs).len();
-        for child in structs.children(ty).into_iter().rev() {
-            end -= components(child, structs).len();
-            if child.is_aggregate() {
-                visit(child, end, structs, ids, out);
-            }
+struct DropContext<'a> {
+    types: Types<'a>,
+    ids: &'a [FuncId],
+    capabilities: &'a crate::aggregate::Capabilities,
+}
+fn enum_slot(
+    b: &mut FunctionBuilder<'_>,
+    representation: &Layout,
+    fields: &[Option<cl::Value>],
+) -> cl::StackSlot {
+    let slot = b.create_sized_stack_slot(cl::StackSlotData::new(
+        cl::StackSlotKind::ExplicitSlot,
+        representation.size,
+        representation.align_shift,
+    ));
+    for (value, offset) in fields.iter().zip(&representation.offsets) {
+        if let Some(value) = value {
+            b.ins().stack_store(types::I64, *value, slot, *offset);
         }
     }
-    let mut out = Vec::new();
-    visit(ty, 0, structs, ids, &mut out);
-    out
+    slot
+}
+fn enum_child(
+    b: &mut FunctionBuilder<'_>,
+    slot: cl::StackSlot,
+    offset: i32,
+    ty: Type,
+    types: Types<'_>,
+) -> Vec<Option<cl::Value>> {
+    let child = layout(ty, types).expect("validated payload layout");
+    components(ty, types)
+        .into_iter()
+        .zip(child.offsets)
+        .map(|(ty, relative)| {
+            machine_type(ty).map(|ty| {
+                b.ins()
+                    .stack_load(cl::types::I64, ty, slot, offset + relative)
+            })
+        })
+        .collect()
+}
+fn destroy_value(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    context: &DropContext<'_>,
+    ty: Type,
+    fields: &[Option<cl::Value>],
+) {
+    if !context.capabilities.get(ty).needs_drop {
+        return;
+    }
+    let types = context.types;
+    if let Type::Enum(n) = ty {
+        let (representation, offsets) =
+            crate::native_layout::enum_layout(n, types).expect("validated enum layout");
+        let slot = enum_slot(b, &representation, fields);
+        let tag = fields[0].expect("enum tag");
+        let continuation = b.create_block();
+        for (variant, declaration) in types.structs[n]
+            .variants
+            .as_ref()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            if !declaration
+                .fields
+                .iter()
+                .any(|(_, ty)| context.capabilities.get(*ty).needs_drop)
+            {
+                continue;
+            }
+            let selected = b.create_block();
+            let next = b.create_block();
+            let condition = b.ins().icmp_imm_u(IntCC::Equal, tag, variant as i64);
+            b.ins().brif(condition, selected, &[], next, &[]);
+            b.switch_to_block(selected);
+            for (index, (_, child)) in declaration.fields.iter().enumerate().rev() {
+                if context.capabilities.get(*child).needs_drop {
+                    let values = enum_child(b, slot, offsets[variant][index], *child, types);
+                    destroy_value(b, module, context, *child, &values);
+                }
+            }
+            b.ins().jump(continuation, &[]);
+            b.switch_to_block(next);
+        }
+        b.ins().jump(continuation, &[]);
+        b.switch_to_block(continuation);
+        return;
+    }
+    if let Type::Struct(n) = ty
+        && let Some(destructor) = types.structs[n].destructor
+    {
+        let args = fields.iter().flatten().copied().collect::<Vec<_>>();
+        let callee = module.declare_func_in_func(context.ids[destructor], b.func);
+        b.ins().call(callee, &args);
+    }
+    let mut end = fields.len();
+    for child in types.children(ty).into_iter().rev() {
+        let start = end - components(child, types).len();
+        destroy_value(b, module, context, child, &fields[start..end]);
+        end = start;
+    }
 }
 fn destroy_place(
     b: &mut FunctionBuilder<'_>,
     module: &mut ObjectModule,
-    sequence: &[(FuncId, std::ops::Range<usize>)],
+    context: &DropContext<'_>,
+    ty: Type,
     fields: impl FnOnce(&mut FunctionBuilder<'_>) -> Vec<Option<cl::Value>>,
     flag: Option<cranelift_frontend::Variable>,
 ) {
@@ -398,11 +529,7 @@ fn destroy_place(
         next
     });
     let fields = fields(b);
-    for (destructor, range) in sequence {
-        let args: Vec<_> = fields[range.clone()].iter().flatten().copied().collect();
-        let callee = module.declare_func_in_func(*destructor, b.func);
-        b.ins().call(callee, &args);
-    }
+    destroy_value(b, module, context, ty, &fields);
     if let Some(next) = continuation {
         b.ins().jump(next, &[]);
         b.switch_to_block(next);
@@ -434,7 +561,7 @@ fn lower_function(
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut frontend);
     let blocks: Vec<_> = f.blocks.iter().map(|_| b.create_block()).collect();
     b.append_block_params_for_function_params(blocks[f.entry.0]);
-    let mut machine_index = usize::from(f.result.is_aggregate());
+    let mut machine_index = usize::from(structs.is_compound(f.result));
     let parameters: Vec<_> = f
         .parameters
         .iter()
@@ -456,7 +583,7 @@ fn lower_function(
         .places
         .iter()
         .map(|p| {
-            if p.ty.is_aggregate() {
+            if structs.is_compound(p.ty) {
                 components(p.ty, structs)
                     .into_iter()
                     .map(|t| machine_type(t).map(|t| b.declare_var(t)))
@@ -475,12 +602,24 @@ fn lower_function(
         .all()
         .map(|ty| layout(ty, structs))
         .collect::<Result<Vec<_>, _>>()?;
-    let destruction_sequences: Vec<_> = structs
-        .all()
-        .map(|ty| destruction_sequence(ty, structs, ids))
-        .collect();
+    let drop_context = DropContext {
+        types: structs,
+        ids,
+        capabilities: &capabilities,
+    };
     let mut slots = vec![None; f.places.len()];
     for original in f.blocks.iter().flat_map(|b| &b.instructions) {
+        if let ir::InstructionKind::EnumSelect { source, .. } = &original.kind
+            && let crate::enums::ObservationSource::Place { place, .. } = **source
+            && slots[place.0].is_none()
+        {
+            let layout = &layouts[place.0];
+            slots[place.0] = Some(b.create_sized_stack_slot(cl::StackSlotData::new(
+                cl::StackSlotKind::ExplicitSlot,
+                layout.size.max(1),
+                layout.align_shift,
+            )));
+        }
         let normalized = crate::enums::read_instruction(original);
         let instruction = &*normalized;
         if let ir::InstructionKind::Borrow { place, .. } = instruction.kind
@@ -521,6 +660,22 @@ fn lower_function(
         .map(|p| indexed_layout(p, f, structs, &struct_layouts))
         .collect::<Result<Vec<_>, _>>()?;
     let mut flags = vec![None; f.places.len()];
+    let selections: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| {
+            if let Some(ir::Value {
+                id,
+                ty: Type::EnumSelection(n, _),
+            }) = i.result
+            {
+                Some((id, (n, b.declare_var(types::I64))))
+            } else {
+                None
+            }
+        })
+        .collect();
     for original in f.blocks.iter().flat_map(|b| &b.instructions) {
         let normalized = crate::enums::read_instruction(original);
         let instruction = &*normalized;
@@ -552,6 +707,96 @@ fn lower_function(
         let mut values: HashMap<ir::ValueId, (Type, Option<cl::Value>)> = HashMap::new();
         let mut aggregates: HashMap<ir::ValueId, Vec<Option<cl::Value>>> = HashMap::new();
         for original in &f.blocks[index].instructions {
+            if let ir::InstructionKind::EnumSelect { source, .. } = &original.kind {
+                use crate::enums::ObservationSource as S;
+                let result = original.result.unwrap();
+                let (n, var) = selections[&result.id];
+                let ptr = match **source {
+                    S::Value(v) => {
+                        let fields = aggregates
+                            .get(&v)
+                            .cloned()
+                            .unwrap_or_else(|| vec![values[&v].1]);
+                        let representation = layout(Type::Enum(n), structs)?;
+                        let slot = enum_slot(&mut b, &representation, &fields);
+                        b.ins().stack_addr(types::I64, slot, 0)
+                    }
+                    S::Place { place, field } => {
+                        let offset =
+                            projection(f.places[place.0].ty, field, structs, &struct_layouts).0;
+                        b.ins()
+                            .stack_addr(types::I64, slots[place.0].unwrap(), offset)
+                    }
+                    S::Reference { reference, field } => {
+                        let pointer = b.use_var(variables[reference.0].unwrap());
+                        let offset = projection(
+                            f.places[reference.0].ty.referent().unwrap(),
+                            field,
+                            structs,
+                            &struct_layouts,
+                        )
+                        .0;
+                        b.ins().iadd_imm_s(pointer, i64::from(offset))
+                    }
+                    S::Indexed(id) => indexed_pointer(
+                        &mut b,
+                        &f.accesses[id.0],
+                        f,
+                        &variables,
+                        &slots,
+                        access_offsets[id.0],
+                    ),
+                };
+                b.def_var(var, ptr);
+                continue;
+            }
+            if let ir::InstructionKind::EnumBind {
+                selection,
+                variant,
+                bindings,
+            } = &original.kind
+            {
+                let (n, var) = selections[selection];
+                let pointer = b.use_var(var);
+                if let Some(variant) = variant {
+                    let (_, offsets) = crate::native_layout::enum_layout(n, structs)?;
+                    for (component, binding) in bindings.iter().enumerate() {
+                        if let Some(p) = binding {
+                            let ty = f.places[p.0].ty;
+                            for (j, t) in components(ty, structs).into_iter().enumerate() {
+                                if let Some(t) = machine_type(t) {
+                                    let value = b.ins().load(
+                                        t,
+                                        cl::MemFlagsData::new(),
+                                        pointer,
+                                        offsets[*variant][component] + layouts[p.0].offsets[j],
+                                    );
+                                    if let Some(slot) = slots[p.0] {
+                                        b.ins().stack_store(
+                                            types::I64,
+                                            value,
+                                            slot,
+                                            layouts[p.0].offsets[j],
+                                        );
+                                    } else {
+                                        let var = if structs.is_compound(ty) {
+                                            aggregate_variables[p.0][j]
+                                        } else {
+                                            variables[p.0]
+                                        };
+                                        b.def_var(var.unwrap(), value);
+                                    }
+                                }
+                            }
+                            if let Some(flag) = flags[p.0] {
+                                let live = b.ins().iconst(types::I8, 1);
+                                b.def_var(flag, live);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let normalized = crate::enums::read_instruction(original);
             let instruction = &*normalized;
             if let ir::InstructionKind::Receiver(p) = instruction.kind {
@@ -585,13 +830,13 @@ fn lower_function(
                 _ => None,
             };
             if let Some((p, conditional)) = destruction
-                && let Some(s) = structs.index(f.places[p.0].ty)
                 && capabilities.get(f.places[p.0].ty).needs_drop
             {
                 destroy_place(
                     &mut b,
                     module,
-                    &destruction_sequences[s],
+                    &drop_context,
+                    f.places[p.0].ty,
                     |b| {
                         read_fields(
                             b,
@@ -642,9 +887,24 @@ fn lower_function(
             let aggregate_type = instruction
                 .result
                 .map(|v| v.ty)
-                .filter(|t| t.is_aggregate());
+                .filter(|t| structs.is_compound(*t));
             if let Some(ty) = aggregate_type {
                 let fields = match &instruction.kind {
+                    ir::InstructionKind::Const(ir::Constant::Enum(variant)) => {
+                        pack_enum(&mut b, *variant, &[], structs)?
+                    }
+                    ir::InstructionKind::EnumConstruct { variant, fields } => {
+                        let inputs = fields
+                            .iter()
+                            .map(|v| {
+                                aggregates
+                                    .get(v)
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![values[v].1])
+                            })
+                            .collect::<Vec<_>>();
+                        pack_enum(&mut b, *variant, &inputs, structs)?
+                    }
                     ir::InstructionKind::ReadIndexed(id) => {
                         let ptr = indexed_pointer(
                             &mut b,
@@ -832,6 +1092,12 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                ir::InstructionKind::EnumSelect { .. } | ir::InstructionKind::EnumBind { .. } => {
+                    unreachable!("handled match protocol")
+                }
+                ir::InstructionKind::EnumConstruct { variant, .. } => {
+                    Some(b.ins().iconst(types::I32, variant.index as i64))
+                }
                 ir::InstructionKind::BeginIndexed(id) => {
                     let offset = b
                         .ins()
@@ -1210,6 +1476,20 @@ fn lower_function(
             .as_ref()
             .ok_or("backend implementation error: missing terminator")?;
         match term.kind {
+            ir::TerminatorKind::EnumSwitch {
+                selection,
+                ref targets,
+            } => {
+                let pointer = b.use_var(selections[&selection].1);
+                let tag = b
+                    .ins()
+                    .load(types::I32, cl::MemFlagsData::new(), pointer, 0);
+                let mut switch = cranelift_frontend::Switch::new();
+                for (variant, target) in targets.iter().enumerate() {
+                    switch.set_entry(variant as u128, blocks[target.0]);
+                }
+                switch.emit(&mut b, tag, blocks[targets[0].0]);
+            }
             ir::TerminatorKind::Return(value) => {
                 if let Some(fields) = value.and_then(|v| aggregates.get(&v)) {
                     let pointer = b.block_params(blocks[f.entry.0])[0];

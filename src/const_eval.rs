@@ -36,9 +36,16 @@ impl Budget {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstValue {
+    EnumPayload {
+        variant: crate::enums::VariantId,
+        node: usize,
+    },
     Enum(crate::enums::VariantId),
     Unit,
-    Aggregate { ty: Type, node: usize },
+    Aggregate {
+        ty: Type,
+        node: usize,
+    },
     I8(i8),
     U8(u8),
     I16(i16),
@@ -52,6 +59,7 @@ pub enum ConstValue {
 impl ConstValue {
     pub fn ty(self) -> Type {
         match self {
+            Self::EnumPayload { variant, .. } => Type::Enum(variant.nominal),
             Self::Enum(v) => Type::Enum(v.nominal),
             Self::Unit => Type::Unit,
             Self::Aggregate { ty, .. } => ty,
@@ -68,6 +76,7 @@ impl ConstValue {
     }
     pub(crate) fn ir_constant(self) -> crate::ir::Constant {
         match self {
+            Self::EnumPayload { variant, .. } => crate::ir::Constant::Enum(variant),
             Self::Enum(v) => crate::ir::Constant::Enum(v),
             Self::Unit => crate::ir::Constant::Unit,
             Self::Aggregate { .. } => unreachable!("aggregate materialization uses construction"),
@@ -100,7 +109,11 @@ impl ConstValue {
             Self::I64(n) => i128::from(n),
             Self::U32(n) => i128::from(n),
             Self::U64(n) => i128::from(n),
-            Self::Enum(_) | Self::Bool(_) | Self::Unit | Self::Aggregate { .. } => {
+            Self::EnumPayload { .. }
+            | Self::Enum(_)
+            | Self::Bool(_)
+            | Self::Unit
+            | Self::Aggregate { .. } => {
                 return Err(error(
                     span,
                     "required length/index must have an integer result",
@@ -132,7 +145,11 @@ pub(crate) fn validate<'a>(
             .ok_or_else(|| error(e.span, "constant expression node limit exceeded (4096)"))?;
         budget.charge(e.span)?;
         match &e.kind {
-            ExprKind::Variant { .. } | ExprKind::Integer(_) | ExprKind::Boolean(_) => {}
+            ExprKind::Match(_) => pending.extend(e.children().into_iter().map(|e| (e, depth + 1))),
+            ExprKind::Variant { .. } => {
+                pending.extend(e.children().into_iter().map(|e| (e, depth + 1)))
+            }
+            ExprKind::Integer(_) | ExprKind::Boolean(_) => {}
             ExprKind::Convert { operand: e, .. }
             | ExprKind::Group(e)
             | ExprKind::Unary { operand: e, .. } => pending.push((e, depth + 1)),
@@ -238,6 +255,7 @@ pub(crate) fn evaluate_in(
     // Check the whole tree before preparing nested required index/count contexts.
     // Postorder preparation avoids recursive evaluator reentry for nested indices.
     validate(expr, budget)?;
+    let bound = pattern_uses(expr);
     let mut integers = HashMap::new();
     let mut pending = vec![(expr, false)];
     while let Some((e, done)) = pending.pop() {
@@ -255,12 +273,59 @@ pub(crate) fn evaluate_in(
             _ => None,
         };
         if let Some(required) = required {
-            validate(required, budget)?;
+            let names = validate(required, budget)?;
+            if names.iter().any(|n| bound.contains(&n.span)) {
+                continue;
+            }
             let value = evaluate_prepared(required, None, budget, resolve, world, &integers)?;
             integers.insert(required.span, integer_result(value, required.span)?);
         }
     }
     evaluate_prepared(expr, context, budget, resolve, world, &integers)
+}
+/// Binding identities local to this required tree, including lexical shadowing.
+fn pattern_uses(expr: &Expr) -> std::collections::HashSet<Span> {
+    enum Task<'a> {
+        Expr(&'a Expr),
+        Arm(&'a crate::ast::MatchArm),
+        Pop,
+    }
+    let mut pending = vec![Task::Expr(expr)];
+    let mut scopes: Vec<Vec<&crate::ast::Name>> = Vec::new();
+    let mut found = std::collections::HashSet::new();
+    while let Some(task) = pending.pop() {
+        match task {
+            Task::Pop => {
+                scopes.pop();
+            }
+            Task::Arm(arm) => {
+                scopes.push(arm.pattern.names());
+                pending.push(Task::Pop);
+                if let crate::ast::MatchBody::Expression(e) = &arm.body {
+                    pending.push(Task::Expr(e));
+                }
+            }
+            Task::Expr(e) => match &e.kind {
+                ExprKind::Match(m) => {
+                    for arm in m.arms.iter().rev() {
+                        pending.push(Task::Arm(arm));
+                    }
+                    pending.push(Task::Expr(&m.scrutinee));
+                }
+                ExprKind::Name(n) => {
+                    if scopes
+                        .iter()
+                        .rev()
+                        .any(|s| s.iter().any(|b| b.text == n.text && b.text != "_"))
+                    {
+                        found.insert(n.span);
+                    }
+                }
+                _ => pending.extend(e.children().into_iter().rev().map(Task::Expr)),
+            },
+        }
+    }
+    found
 }
 fn evaluate_prepared(
     expr: &Expr,
@@ -282,6 +347,9 @@ fn evaluate_prepared(
     let types = info.expressions.iter().map(|e| (e.span, e.ty)).collect();
     let widenings = info.widenings.iter().map(|w| (w.span, w.to)).collect();
     Evaluator {
+        matches: info.matches,
+        bindings: Vec::new(),
+        variants: info.variants,
         constructions: info.constructions,
         resolve,
         types,
@@ -314,6 +382,9 @@ pub(crate) fn required_integer_with(
     usize::try_from(n).map_err(|_| error(expr.span, "required length/index is unrepresentable"))
 }
 struct Evaluator<'a> {
+    matches: HashMap<Span, crate::enums::MatchPlan>,
+    bindings: Vec<HashMap<String, ConstValue>>,
+    variants: HashMap<Span, (crate::enums::VariantId, Vec<usize>)>,
     constructions: HashMap<Span, semantic::ConstructionPlan>,
     selections: HashMap<Span, usize>,
     arena: &'a mut ValueArena,
@@ -355,6 +426,48 @@ fn projection_prefix(mut base: &Expr) -> Result<(&Expr, Vec<&Expr>), Diagnostic>
     Ok((base, nodes))
 }
 impl Evaluator<'_> {
+    fn match_value(&mut self, m: &crate::ast::Match) -> Result<ConstValue, Diagnostic> {
+        let scrutinee = self.expression(&m.scrutinee)?;
+        let (ConstValue::Enum(variant) | ConstValue::EnumPayload { variant, .. }) = scrutinee
+        else {
+            return Err(error(m.span, "required match enum identity"));
+        };
+        let plan = &self.matches[&m.span];
+        let selected = plan.cases[variant.index];
+        let arm = &m.arms[selected];
+        let names = arm.pattern.names();
+        let children = self.arena.children(scrutinee);
+        let mut bindings = HashMap::new();
+        for (component, binding) in plan.arms[selected].bindings.iter().enumerate() {
+            if let Some(binding) = binding {
+                bindings.insert(names[*binding].text.clone(), children[component]);
+            }
+        }
+        self.bindings.push(bindings);
+        let crate::ast::MatchBody::Expression(expr) = &arm.body else {
+            return Err(error(arm.span, "required match needs expression arms"));
+        };
+        let value = self.expression(expr);
+        self.bindings.pop();
+        value
+    }
+    fn variant(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
+        let (variant, order) = self.variants[&e.span].clone();
+        if order.is_empty() {
+            return Ok(ConstValue::Enum(variant));
+        }
+        let mut children = vec![ConstValue::Unit; order.len()];
+        for (index, expr) in order.into_iter().zip(e.children()) {
+            children[index] = self.expression(expr)?;
+        }
+        let ConstValue::Aggregate { node, .. } =
+            self.arena
+                .insert(Type::Enum(variant.nominal), children, e.span)?
+        else {
+            unreachable!()
+        };
+        Ok(ConstValue::EnumPayload { variant, node })
+    }
     fn step(&mut self, span: Span) -> Result<(), Diagnostic> {
         self.steps = self
             .steps
@@ -388,8 +501,20 @@ impl Evaluator<'_> {
                 }
                 self.arena.insert(self.types[&e.span], children, e.span)?
             }
-            ExprKind::Repeat { value, .. } => {
+            ExprKind::Repeat {
+                value,
+                count: count_expr,
+            } => {
                 let count = self.selections[&e.span];
+                if self.types.contains_key(&count_expr.span) {
+                    let actual = integer_result(self.expression(count_expr)?, count_expr.span)?;
+                    if actual != count {
+                        return Err(error(
+                            count_expr.span,
+                            "array repetition count does not match declared length",
+                        ));
+                    }
+                }
                 let children = if count == 0 {
                     Vec::new()
                 } else {
@@ -410,7 +535,18 @@ impl Evaluator<'_> {
         let mut value = self.expression(base)?;
         for (index, node) in nodes.into_iter().enumerate().rev() {
             if let ExprKind::Field { field, .. } = &node.kind {
-                value = self.arena.children(value)[self.selections[&field.span]];
+                let selected = if let Some(index) = self.selections.get(&field.span) {
+                    *index
+                } else if let ProjectionKind::Index(index) = &field.kind {
+                    integer_result(self.expression(index)?, index.span)?
+                } else {
+                    return Err(error(field.span, "missing constant field identity"));
+                };
+                value = *self
+                    .arena
+                    .children(value)
+                    .get(selected)
+                    .ok_or_else(|| error(field.span, "constant array index out of bounds"))?;
             }
             if index != 0
                 && let Some(to) = self.widenings.get(&node.span)
@@ -446,15 +582,8 @@ impl Evaluator<'_> {
                 self.types[&e.span],
                 e.span,
             )?,
-            ExprKind::Variant { .. } => {
-                let Type::Enum(nominal) = self.types[&e.span] else {
-                    unreachable!("checked enum")
-                };
-                ConstValue::Enum(crate::enums::VariantId {
-                    nominal,
-                    index: self.selections[&e.span],
-                })
-            }
+            ExprKind::Match(m) => self.match_value(m)?,
+            ExprKind::Variant { .. } => self.variant(e)?,
             ExprKind::Unit => ConstValue::Unit,
             ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
                 self.aggregate(e)?
@@ -462,7 +591,16 @@ impl Evaluator<'_> {
             ExprKind::Convert { .. } => self.conversion(e)?,
             ExprKind::Field { .. } => self.projection(e)?,
             ExprKind::Boolean(b) => ConstValue::Bool(*b),
-            ExprKind::Name(name) => (self.resolve)(name)?,
+            ExprKind::Name(name) => match self
+                .bindings
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(&name.text))
+                .copied()
+            {
+                Some(value) => value,
+                None => (self.resolve)(name)?,
+            },
             ExprKind::Group(inner) => self.expression(inner)?,
             ExprKind::Unary {
                 op: UnaryOp::Negate,
@@ -659,10 +797,13 @@ fn type_check_in(
         world: &mut Typing<'_>,
     ) -> Result<Option<Type>, Diagnostic> {
         Ok(match &e.kind {
+            ExprKind::Match(m) => established_match(m, resolve, world)?,
             ExprKind::Convert { destination, .. } => {
                 Some(semantic::conversion_type(destination, world.types)?)
             }
-            ExprKind::Variant { nominal, variant } => Some(Type::Enum(
+            ExprKind::Variant {
+                nominal, variant, ..
+            } => Some(Type::Enum(
                 crate::enums::resolve(nominal, variant, world.types)?.nominal,
             )),
             ExprKind::Unit => Some(Type::Unit),
@@ -679,6 +820,18 @@ fn type_check_in(
                                 "constant projection requires an established aggregate type",
                             )
                         })?;
+                        if let ProjectionKind::Index(index) = &field.kind
+                            && !world.integers.contains_key(&index.span)
+                        {
+                            let Type::Array(id) = owner_ty else {
+                                return Err(error(
+                                    field.span,
+                                    "index projection requires an array",
+                                ));
+                            };
+                            ty = Some(world.types.arrays[id].element);
+                            continue;
+                        }
                         ty = Some(
                             semantic::resolve_projection(
                                 owner_ty,
@@ -715,6 +868,60 @@ fn type_check_in(
             ExprKind::Binary { .. } => Some(Type::Bool),
             _ => unreachable!("validated eligibility"),
         })
+    }
+    fn established_match(
+        m: &crate::ast::Match,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &mut Typing<'_>,
+    ) -> Result<Option<Type>, Diagnostic> {
+        let Some(Type::Enum(n)) = established(&m.scrutinee, resolve, world)? else {
+            return Err(error(m.span, "match requires an enum scrutinee"));
+        };
+        for _ in 0..world.types.structs[n].variants.as_ref().unwrap().len() + m.arms.len() {
+            world.budget.charge(m.span)?;
+        }
+        let (patterns, _) = crate::enums::patterns(m, n, world.types, false)?;
+        let mut known = Vec::new();
+        for (arm, pattern) in m.arms.iter().zip(patterns) {
+            let mut scope = HashMap::new();
+            for (component, name) in pattern.names.into_iter().enumerate() {
+                world.budget.charge(arm.span)?;
+                if let Some(name) = name {
+                    let ty = world.types.structs[n].variants.as_ref().unwrap()
+                        [pattern.variant.unwrap()]
+                    .fields[component]
+                        .1;
+                    scope.insert(
+                        name.text,
+                        ConstValue::Aggregate {
+                            ty,
+                            node: usize::MAX,
+                        },
+                    );
+                }
+            }
+            let local = |name: &crate::ast::Name| {
+                scope
+                    .get(&name.text)
+                    .copied()
+                    .map(Ok)
+                    .unwrap_or_else(|| resolve(name))
+            };
+            let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                return Err(error(arm.span, "required match needs expression arms"));
+            };
+            if let Some(ty) = established(e, &local, world)? {
+                known.push(ty);
+            }
+        }
+        let result = known
+            .iter()
+            .copied()
+            .find(|to| known.iter().all(|from| from == to || from.widens_to(*to)));
+        if result.is_none() && !known.is_empty() {
+            return Err(error(m.span, "incompatible match result types"));
+        }
+        Ok(result)
     }
     fn adapt(
         e: &Expr,
@@ -829,7 +1036,17 @@ fn type_check_in(
                         }
                     }
                     ExprKind::Repeat { value, count } => {
-                        let count = world.integers[&count.span];
+                        let count = if let Some(count) = world.integers.get(&count.span) {
+                            *count
+                        } else {
+                            if !visit(count, None, info, resolve, world, selections)?.is_integer() {
+                                return Err(error(
+                                    count.span,
+                                    "required repetition count must be an integer",
+                                ));
+                            }
+                            array.length
+                        };
                         if count != array.length {
                             return Err(error(
                                 e.span,
@@ -865,6 +1082,30 @@ fn type_check_in(
         let mut ty = visit(base, None, info, resolve, world, selections)?;
         for (index, node) in nodes.into_iter().enumerate().rev() {
             if let ExprKind::Field { field, .. } = &node.kind {
+                if let ProjectionKind::Index(index) = &field.kind
+                    && !world.integers.contains_key(&index.span)
+                {
+                    let Type::Array(id) = ty else {
+                        return Err(error(field.span, "index projection requires an array"));
+                    };
+                    if world.types.arrays[id].length == 0 {
+                        return Err(error(field.span, "constant array index out of bounds"));
+                    }
+                    if !visit(index, None, info, resolve, world, selections)?.is_integer() {
+                        return Err(error(
+                            index.span,
+                            "required index must have an integer result",
+                        ));
+                    }
+                    ty = world.types.arrays[id].element;
+                    if index.span != node.span {
+                        info.expressions.push(semantic::ExpressionType {
+                            span: node.span,
+                            ty,
+                        });
+                    }
+                    continue;
+                }
                 let (step, next) =
                     semantic::resolve_projection(ty, field, world.types, world.integers)?;
                 let (crate::aggregate::ProjectionStep::Field(selected)
@@ -895,8 +1136,27 @@ fn type_check_in(
                 semantic::literal(n, false, ty, e.span)?;
                 ty
             }
-            ExprKind::Variant { nominal, variant } => {
+            ExprKind::Variant {
+                nominal,
+                variant,
+                payload,
+            } => {
                 let v = crate::enums::resolve(nominal, variant, world.types)?;
+                if let Some(message) = world
+                    .caps
+                    .materialization_error(Type::Enum(v.nominal), world.types)
+                {
+                    return Err(error(e.span, message));
+                }
+                let declaration = v.declaration(world.types).unwrap().clone();
+                let arguments = crate::enums::arguments(&declaration, payload, e.span)?;
+                let order = arguments.iter().map(|(i, _)| *i).collect();
+                for (i, expr) in arguments {
+                    let expected = declaration.fields[i].1;
+                    let actual = visit(expr, Some(expected), info, resolve, world, selections)?;
+                    adapt(expr, actual, expected, info)?;
+                }
+                info.variants.insert(e.span, (v, order));
                 selections.insert(e.span, v.index);
                 Type::Enum(v.nominal)
             }
@@ -1010,6 +1270,9 @@ fn type_check_in(
                         e.span,
                     )?
                 };
+                if world.types.has_payload(operand) {
+                    return Err(error(e.span, "payload enum equality is unsupported"));
+                }
                 let a = visit(left, Some(operand), info, resolve, world, selections)?;
                 let b = visit(right, Some(operand), info, resolve, world, selections)?;
                 adapt(left, a, operand, info)?;
@@ -1049,6 +1312,121 @@ fn type_check_in(
     }
     // Keep recursive dispatch separate from per-variant temporaries. Required
     // constructors and arithmetic can compose up to the existing AST boundary.
+    fn match_value(
+        m: &crate::ast::Match,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &mut Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        let Type::Enum(nominal) = visit(&m.scrutinee, None, info, resolve, world, selections)?
+        else {
+            return Err(error(m.span, "match requires an enum scrutinee"));
+        };
+        for _ in 0..world.types.structs[nominal]
+            .variants
+            .as_ref()
+            .unwrap()
+            .len()
+            + m.arms.len()
+        {
+            world.budget.charge(m.span)?;
+        }
+        for arm in &m.arms {
+            for _ in 0..arm.pattern.binding_count() {
+                world.budget.charge(arm.span)?;
+            }
+        }
+        let (patterns, cases) = crate::enums::patterns(m, nominal, world.types, false)?;
+        let mut scopes = Vec::new();
+        let mut arms = Vec::new();
+        for (arm, pattern) in m.arms.iter().zip(patterns) {
+            let written = arm.pattern.names();
+            let mut scope = HashMap::new();
+            let mut bindings = Vec::new();
+            for (component, name) in pattern.names.into_iter().enumerate() {
+                if let Some(name) = name {
+                    let ty = world.types.structs[nominal].variants.as_ref().unwrap()
+                        [pattern.variant.unwrap()]
+                    .fields[component]
+                        .1;
+                    if !world.caps.get(ty).copy {
+                        return Err(error(
+                            name.span,
+                            "read-only matching cannot extract a non-Copy payload",
+                        ));
+                    }
+                    // Type-only resolver; the sentinel arena node is never evaluated.
+                    scope.insert(
+                        name.text.clone(),
+                        ConstValue::Aggregate {
+                            ty,
+                            node: usize::MAX,
+                        },
+                    );
+                    bindings.push(written.iter().position(|n| n.span == name.span));
+                } else {
+                    bindings.push(None);
+                }
+            }
+            scopes.push(scope);
+            arms.push(crate::enums::ArmPlan {
+                variant: pattern.variant,
+                bindings,
+                scope: 0,
+            });
+        }
+        let mut known = Vec::new();
+        for (arm, scope) in m.arms.iter().zip(&scopes) {
+            let local = |n: &crate::ast::Name| {
+                scope
+                    .get(&n.text)
+                    .copied()
+                    .map(Ok)
+                    .unwrap_or_else(|| resolve(n))
+            };
+            let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                return Err(error(arm.span, "required match needs expression arms"));
+            };
+            if let Some(ty) = established(e, &local, world)? {
+                known.push(ty);
+            }
+        }
+        let mut result = context.or_else(|| {
+            known
+                .iter()
+                .copied()
+                .find(|to| known.iter().all(|from| from == to || from.widens_to(*to)))
+        });
+        if result.is_none() && !known.is_empty() {
+            return Err(error(m.span, "incompatible match result types"));
+        }
+        for (arm, scope) in m.arms.iter().zip(&scopes) {
+            let local = |n: &crate::ast::Name| {
+                scope
+                    .get(&n.text)
+                    .copied()
+                    .map(Ok)
+                    .unwrap_or_else(|| resolve(n))
+            };
+            let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                unreachable!()
+            };
+            let actual = visit(e, result, info, &local, world, selections)?;
+            adapt(e, actual, *result.get_or_insert(actual), info)?;
+        }
+        info.matches.insert(
+            m.span,
+            crate::enums::MatchPlan {
+                nominal,
+                consuming: false,
+                cases,
+                arms,
+            },
+        );
+        Ok(result.unwrap_or(Type::Unit))
+    }
     fn visit(
         e: &Expr,
         context: Option<Type>,
@@ -1058,6 +1436,7 @@ fn type_check_in(
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
         let ty = match &e.kind {
+            ExprKind::Match(m) => match_value(m, context, info, resolve, world, selections),
             ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
                 aggregate(e, context, info, resolve, world, selections)
             }
@@ -1331,6 +1710,9 @@ mod tests {
             let types = HashMap::from([(e.span, to), (left.span, from), (right.span, to)]);
             let mut budget = Budget::default();
             let mut evaluator = Evaluator {
+                matches: HashMap::new(),
+                bindings: Vec::new(),
+                variants: HashMap::new(),
                 constructions: HashMap::new(),
                 resolve: &unresolved,
                 arena: &mut ValueArena::default(),
@@ -1356,6 +1738,9 @@ mod tests {
         types.insert(right.span, Type::I64);
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            matches: HashMap::new(),
+            bindings: Vec::new(),
+            variants: HashMap::new(),
             constructions: HashMap::new(),
             resolve: &unresolved,
             arena: &mut ValueArena::default(),
@@ -1489,6 +1874,9 @@ mod tests {
         assert!(budget.charge(S).is_err());
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            matches: HashMap::new(),
+            bindings: Vec::new(),
+            variants: HashMap::new(),
             constructions: HashMap::new(),
             resolve: &unresolved,
             arena: &mut ValueArena::default(),

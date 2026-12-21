@@ -2,6 +2,7 @@ use crate::{
     ast::*,
     diagnostics::{Diagnostic, Phase},
     lexer::{self, Kind, Token},
+    source::Span,
 };
 
 /// Parse source without performing name resolution or type checking.
@@ -20,6 +21,7 @@ pub fn parse(text: &str) -> Result<Program, Diagnostic> {
         required_constants: Vec::new(),
         constant_depth: 0,
         required_nodes: 0,
+        pattern_bindings: 0,
         condition: false,
     }
     .program()
@@ -38,6 +40,7 @@ struct Parser<'a> {
     required_constants: Vec<std::sync::Arc<Expr>>,
     constant_depth: usize,
     required_nodes: usize,
+    pattern_bindings: usize,
     condition: bool,
 }
 impl Parser<'_> {
@@ -89,6 +92,16 @@ impl Parser<'_> {
             text: self.text[token.span.start..token.span.end].into(),
             span: token.span,
         })
+    }
+    fn pattern_name(&mut self) -> Result<Name, Diagnostic> {
+        self.pattern_bindings = self
+            .pattern_bindings
+            .checked_add(1)
+            .filter(|n| *n <= crate::enum_resources::MAX_WORK)
+            .ok_or_else(|| {
+                self.error("cumulative pattern metadata resource limit exceeded (262144)")
+            })?;
+        self.name()
     }
     fn required_expression(&mut self) -> Result<std::sync::Arc<Expr>, Diagnostic> {
         if self.constant_depth != 0 {
@@ -204,6 +217,7 @@ impl Parser<'_> {
         let mut functions = Vec::new();
         let mut structs = Vec::new();
         let mut variant_count = 0usize;
+        let mut payload_count = 0usize;
         while !self.at(Kind::Eof) {
             // Contextual only at module declaration position; existing identifiers survive.
             if self.at(Kind::Ident)
@@ -292,7 +306,52 @@ impl Parser<'_> {
                     if !names.insert(variant.text.clone()) {
                         return Err(self.error("duplicate enum variant"));
                     }
-                    variants.push(variant);
+                    let (kind, end) = if self.eat(Kind::LParen) {
+                        (crate::enums::PayloadKind::Positional, Some(Kind::RParen))
+                    } else if self.eat(Kind::LBrace) {
+                        (crate::enums::PayloadKind::Named, Some(Kind::RBrace))
+                    } else {
+                        (crate::enums::PayloadKind::Fieldless, None)
+                    };
+                    let mut fields = Vec::new();
+                    if let Some(end) = end {
+                        while !self.at(end) {
+                            if payload_count >= crate::enums::MAX_PAYLOAD_FIELDS {
+                                return Err(self.error(
+                                    "enum payload declaration resource limit exceeded (16384)",
+                                ));
+                            }
+                            payload_count += 1;
+                            let name = if kind == crate::enums::PayloadKind::Named {
+                                let name = self.name()?;
+                                self.expect(Kind::Colon)?;
+                                name
+                            } else {
+                                Name {
+                                    text: fields.len().to_string(),
+                                    span: self.current().span,
+                                }
+                            };
+                            let ty = self.type_annotation()?;
+                            fields.push(FieldDeclaration {
+                                name,
+                                ty,
+                                default: None,
+                            });
+                            if !self.eat(Kind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(end)?;
+                        if fields.is_empty() {
+                            return Err(self.error("empty enum payload is unsupported"));
+                        }
+                    }
+                    variants.push(VariantDeclaration {
+                        name: variant,
+                        kind,
+                        fields,
+                    });
                     variant_count = next_count;
                     if !self.eat(Kind::Comma) {
                         break;
@@ -462,6 +521,13 @@ impl Parser<'_> {
     }
     fn statement_inner(&mut self) -> Result<Statement, Diagnostic> {
         let start = self.current().span;
+        if self.match_ahead() {
+            let m = self.match_expression(true)?;
+            return Ok(Statement {
+                span: m.span,
+                kind: StatementKind::Match(Box::new(m)),
+            });
+        }
         if self.at(Kind::LBrace) {
             let block = self.block()?;
             return Ok(Statement {
@@ -614,7 +680,126 @@ impl Parser<'_> {
     }
     // Prefix construction frames must end before recursively parsing index operands.
     fn primary_expression(&mut self) -> Result<Expr, Diagnostic> {
+        if self.match_ahead() {
+            return self.match_primary();
+        }
         let token = self.take();
+        if token.kind == Kind::Ident {
+            self.identifier_expression(token)
+        } else {
+            self.simple_primary(token)
+        }
+    }
+    fn match_primary(&mut self) -> Result<Expr, Diagnostic> {
+        let m = self.match_expression(false)?;
+        Ok(Expr {
+            span: m.span,
+            kind: ExprKind::Match(Box::new(m)),
+        })
+    }
+    fn identifier_expression(&mut self, token: Token) -> Result<Expr, Diagnostic> {
+        let name = Name {
+            text: self.text[token.span.start..token.span.end].into(),
+            span: token.span,
+        };
+
+        if self.eat(Kind::LParen) {
+            return self.call_primary(token, name);
+        }
+        self.named_primary(token, name)
+    }
+    fn call_primary(&mut self, token: Token, name: Name) -> Result<Expr, Diagnostic> {
+        Ok({
+            let mut arguments = Vec::new();
+            if !self.at(Kind::RParen) {
+                loop {
+                    arguments.push(self.delimited_expression()?);
+                    if !self.eat(Kind::Comma) {
+                        break;
+                    }
+                }
+            }
+            let end = self.expect(Kind::RParen)?.span;
+            Expr {
+                kind: ExprKind::Call { name, arguments },
+                span: token.span.through(end),
+            }
+        })
+    }
+    fn named_primary(&mut self, token: Token, name: Name) -> Result<Expr, Diagnostic> {
+        Ok({
+            if self.at(Kind::Colon) {
+                self.take();
+                self.expect(Kind::Colon)?;
+                let variant = self.name()?;
+                let (payload, end) = self.variant_arguments(variant.span)?;
+                Expr {
+                    span: token.span.through(end),
+                    kind: ExprKind::Variant {
+                        nominal: name,
+                        variant,
+                        payload: Box::new(payload),
+                    },
+                }
+            } else if self.at(Kind::Dot)
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == Kind::Ident)
+                && self
+                    .tokens
+                    .get(self.pos + 2)
+                    .is_some_and(|t| t.kind == Kind::LParen)
+            {
+                self.take();
+                let policy_name = self.name()?;
+                let policy = crate::integer::ConversionPolicy::parse(&policy_name.text)
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            Phase::Syntax,
+                            policy_name.span,
+                            "expected integer conversion policy checked, wrapping or saturating",
+                        )
+                    })?;
+                self.expect(Kind::LParen)?;
+                let operand = Box::new(self.delimited_expression()?);
+                let end = self.expect(Kind::RParen)?.span;
+                Expr {
+                    kind: ExprKind::Convert {
+                        destination: name,
+                        policy,
+                        operand,
+                    },
+                    span: token.span.through(end),
+                }
+            } else if self.at(Kind::LBrace)
+                && (self.empty_constructor() || self.field_initializer_ahead())
+            {
+                self.take();
+                let mut fields = Vec::new();
+                while !self.at(Kind::RBrace) {
+                    let field = self.name()?;
+                    self.expect(Kind::Colon)?;
+                    let value = self.delimited_expression()?;
+                    fields.push((field, value));
+                    if !self.eat(Kind::Comma) {
+                        break;
+                    }
+                }
+                let end = self.expect(Kind::RBrace)?.span;
+                Expr {
+                    span: token.span.through(end),
+                    kind: ExprKind::Construct { name, fields },
+                }
+            } else {
+                Expr {
+                    kind: ExprKind::Name(name),
+                    span: token.span,
+                }
+            }
+        })
+    }
+    fn simple_primary(&mut self, token: Token) -> Result<Expr, Diagnostic> {
         Ok(match token.kind {
             Kind::Amp | Kind::Star => {
                 let mutable = token.kind == Kind::Amp && self.eat(Kind::Mut);
@@ -640,93 +825,7 @@ impl Parser<'_> {
                 kind: ExprKind::Boolean(token.kind == Kind::True),
                 span: token.span,
             },
-            Kind::Ident => {
-                let name = Name {
-                    text: self.text[token.span.start..token.span.end].into(),
-                    span: token.span,
-                };
-                if self.at(Kind::Colon) {
-                    self.take();
-                    self.expect(Kind::Colon)?;
-                    let variant = self.name()?;
-                    Expr {
-                        span: token.span.through(variant.span),
-                        kind: ExprKind::Variant {
-                            nominal: name,
-                            variant,
-                        },
-                    }
-                } else if self.at(Kind::Dot)
-                    && self
-                        .tokens
-                        .get(self.pos + 1)
-                        .is_some_and(|t| t.kind == Kind::Ident)
-                    && self
-                        .tokens
-                        .get(self.pos + 2)
-                        .is_some_and(|t| t.kind == Kind::LParen)
-                {
-                    self.take();
-                    let policy_name = self.name()?;
-                    let policy = crate::integer::ConversionPolicy::parse(&policy_name.text)
-                        .ok_or_else(|| Diagnostic::new(Phase::Syntax, policy_name.span,
-                            "expected integer conversion policy checked, wrapping or saturating"))?;
-                    self.expect(Kind::LParen)?;
-                    let operand = Box::new(self.delimited_expression()?);
-                    let end = self.expect(Kind::RParen)?.span;
-                    Expr {
-                        kind: ExprKind::Convert {
-                            destination: name,
-                            policy,
-                            operand,
-                        },
-                        span: token.span.through(end),
-                    }
-                } else if self.at(Kind::LBrace)
-                    && (self.empty_constructor()
-                        || self
-                            .tokens
-                            .get(self.pos + 2)
-                            .is_some_and(|t| t.kind == Kind::Colon))
-                {
-                    self.take();
-                    let mut fields = Vec::new();
-                    while !self.at(Kind::RBrace) {
-                        let field = self.name()?;
-                        self.expect(Kind::Colon)?;
-                        let value = self.delimited_expression()?;
-                        fields.push((field, value));
-                        if !self.eat(Kind::Comma) {
-                            break;
-                        }
-                    }
-                    let end = self.expect(Kind::RBrace)?.span;
-                    Expr {
-                        span: token.span.through(end),
-                        kind: ExprKind::Construct { name, fields },
-                    }
-                } else if self.eat(Kind::LParen) {
-                    let mut arguments = Vec::new();
-                    if !self.at(Kind::RParen) {
-                        loop {
-                            arguments.push(self.delimited_expression()?);
-                            if !self.eat(Kind::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                    let end = self.expect(Kind::RParen)?.span;
-                    Expr {
-                        kind: ExprKind::Call { name, arguments },
-                        span: token.span.through(end),
-                    }
-                } else {
-                    Expr {
-                        kind: ExprKind::Name(name),
-                        span: token.span,
-                    }
-                }
-            }
+            Kind::Ident => return self.identifier_expression(token),
             Kind::LBracket => {
                 let mut elements = Vec::new();
                 let mut repeat = None;
@@ -799,6 +898,186 @@ impl Parser<'_> {
                 ));
             }
         })
+    }
+    fn match_ahead(&self) -> bool {
+        if self.current().kind != Kind::Ident
+            || &self.text[self.current().span.start..self.current().span.end] != "match"
+        {
+            return false;
+        }
+        if self
+            .tokens
+            .get(self.pos + 1)
+            .is_none_or(|t| t.kind != Kind::LParen)
+        {
+            return self.tokens.get(self.pos + 1).is_some_and(|t| {
+                matches!(t.kind, Kind::Ident | Kind::Move | Kind::Star | Kind::Amp)
+            });
+        }
+        let mut depth = 0usize;
+        for (i, t) in self.tokens.iter().enumerate().skip(self.pos + 1) {
+            if t.kind == Kind::LParen {
+                depth += 1;
+            }
+            if t.kind == Kind::RParen {
+                depth -= 1;
+                if depth == 0 {
+                    return self.match_arm_ahead(i + 1);
+                }
+            }
+        }
+        false
+    }
+    fn match_arm_ahead(&self, brace: usize) -> bool {
+        if self
+            .tokens
+            .get(brace)
+            .is_none_or(|t| t.kind != Kind::LBrace)
+        {
+            return false;
+        }
+        self.tokens
+            .get(brace + 1)
+            .is_some_and(|t| t.kind == Kind::Ident)
+            && (self
+                .tokens
+                .get(brace + 2)
+                .is_some_and(|t| t.kind == Kind::Colon)
+                || self
+                    .tokens
+                    .get(brace + 2)
+                    .is_some_and(|t| t.kind == Kind::Eq))
+    }
+    fn match_expression(&mut self, statement: bool) -> Result<Match, Diagnostic> {
+        let start = self.take().span;
+        let scrutinee = self.condition_expression()?;
+        self.expect(Kind::LBrace)?;
+        let mut arms = Vec::new();
+        while !self.at(Kind::RBrace) {
+            if arms.len() > crate::enums::MAX_VARIANTS {
+                return Err(self.error("match arm resource limit exceeded (4097)"));
+            }
+            let name = self.name()?;
+            let arm_start = name.span;
+            let pattern = if name.text == "_" {
+                Pattern::Wildcard(name.span)
+            } else {
+                self.expect(Kind::Colon)?;
+                self.expect(Kind::Colon)?;
+                let variant = self.name()?;
+                let bindings = if self.eat(Kind::LParen) {
+                    let mut names = Vec::new();
+                    while !self.at(Kind::RParen) {
+                        if names.len() == crate::enums::MAX_PAYLOAD_FIELDS {
+                            return Err(
+                                self.error("pattern binding resource limit exceeded (16384)")
+                            );
+                        }
+                        names.push(self.pattern_name()?);
+                        if !self.eat(Kind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(Kind::RParen)?;
+                    PatternBindings::Positional(names)
+                } else if self.eat(Kind::LBrace) {
+                    let mut names = Vec::new();
+                    while !self.at(Kind::RBrace) {
+                        if names.len() == crate::enums::MAX_PAYLOAD_FIELDS {
+                            return Err(
+                                self.error("pattern binding resource limit exceeded (16384)")
+                            );
+                        }
+                        let field = self.pattern_name()?;
+                        let binding = if self.eat(Kind::Colon) {
+                            self.pattern_name()?
+                        } else {
+                            field.clone()
+                        };
+                        names.push((field, binding));
+                        if !self.eat(Kind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(Kind::RBrace)?;
+                    PatternBindings::Named(names)
+                } else {
+                    PatternBindings::Fieldless
+                };
+                Pattern::Variant {
+                    nominal: name,
+                    variant,
+                    bindings,
+                }
+            };
+            self.expect(Kind::Eq)?;
+            self.expect(Kind::Gt)?;
+            let (body, end) = if statement {
+                let b = self.block()?;
+                let end = b.span;
+                (MatchBody::Block(b), end)
+            } else {
+                let e = self.delimited_expression()?;
+                let end = e.span;
+                (MatchBody::Expression(e), end)
+            };
+            arms.push(MatchArm {
+                pattern,
+                body,
+                span: arm_start.through(end),
+            });
+            if !self.eat(Kind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(Kind::RBrace)?.span;
+        Ok(Match {
+            scrutinee,
+            arms,
+            span: start.through(end),
+        })
+    }
+    fn variant_arguments(&mut self, span: Span) -> Result<(VariantArguments, Span), Diagnostic> {
+        if self.eat(Kind::LParen) {
+            let mut values = Vec::new();
+            while !self.at(Kind::RParen) {
+                values.push(self.delimited_expression()?);
+                if !self.eat(Kind::Comma) {
+                    break;
+                }
+            }
+            let end = self.expect(Kind::RParen)?.span;
+            Ok((VariantArguments::Positional(values), end))
+        } else if self.at(Kind::LBrace) && (!self.condition || self.field_initializer_ahead()) {
+            self.take();
+            let mut values = Vec::new();
+            while !self.at(Kind::RBrace) {
+                let name = self.name()?;
+                self.expect(Kind::Colon)?;
+                let value = self.delimited_expression()?;
+                values.push((name, value));
+                if !self.eat(Kind::Comma) {
+                    break;
+                }
+            }
+            let end = self.expect(Kind::RBrace)?.span;
+            Ok((VariantArguments::Named(values), end))
+        } else {
+            Ok((VariantArguments::Fieldless, span))
+        }
+    }
+    fn field_initializer_ahead(&self) -> bool {
+        self.tokens
+            .get(self.pos + 1)
+            .is_some_and(|t| t.kind == Kind::Ident)
+            && self
+                .tokens
+                .get(self.pos + 2)
+                .is_some_and(|t| t.kind == Kind::Colon)
+            && self
+                .tokens
+                .get(self.pos + 3)
+                .is_none_or(|t| t.kind != Kind::Colon)
     }
     fn expression_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
         let mut left = self.primary_expression()?;
