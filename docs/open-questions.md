@@ -13,6 +13,8 @@ These are unresolved contracts or implementation risks, not a second roadmap. Ad
 
 ## Types, representation and constants
 
+- Fieldless nominal enums are implemented with explicit Copy and read-only equality inspection. Payload/match grammar, exhaustiveness, numeric mappings, generics, Optional/Result, enum-subobject/reference replacement and public representation controls remain deferred; private four-byte tags do not settle those contracts.
+
 - Never's complete layout-query/aggregate behavior and Copy treatment remain deferred. In particular, a direct Never field together with a recursive by-value sibling in an omitted sum alternative is unresolved. Do not silently choose layout-cycle suppression or a general inhabitedness solver.
 - Unit versus the empty tuple at source level is not settled by the lab's separate canonical tags. Dedicated distinct-type syntax and empty-user-enum syntax remain open.
 - Exact portable target-width sets for implicit platform-integer coercions, supported target ABIs, pointer-related object limits, explicit alignment/packing/representation controls, target export formats and cross-version compatibility remain open. Synthetic profiles are not platform ABI definitions.

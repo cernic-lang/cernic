@@ -1,0 +1,29 @@
+copy enum MessageKind {
+    Data,
+    Control,
+    Error,
+}
+
+copy struct MessageHeader {
+    kind: MessageKind,
+    length: u32,
+}
+
+const DEFAULT_KIND: MessageKind = MessageKind::Data;
+
+static DEFAULT_HEADER: MessageHeader = MessageHeader {
+    kind: DEFAULT_KIND,
+    length: 42,
+};
+
+fn default_header() -> &MessageHeader from DEFAULT_HEADER {
+    return &DEFAULT_HEADER;
+}
+
+fn main() -> i32 {
+    let header: &MessageHeader = default_header();
+    if header.kind == MessageKind::Data {
+        return i32.checked(header.length);
+    }
+    return 1;
+}

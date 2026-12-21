@@ -76,6 +76,7 @@ pub(crate) fn authorization(f: &Function) -> Function {
     let mut out = f.clone();
     for b in &mut out.blocks {
         for i in &mut b.instructions {
+            *i = crate::enums::read_instruction(i).into_owned();
             let (id, write, protect) = match i.kind {
                 InstructionKind::BeginIndexed(id) | InstructionKind::ReadIndexed(id) => {
                     (id, None, false)
@@ -151,7 +152,9 @@ pub(crate) fn validate(f: &Function, types: Types<'_>) -> Result<(), String> {
     while let Some(bid) = pending.pop_front() {
         let mut state = inputs[bid].clone().unwrap();
         let b = &f.blocks[bid];
-        for i in &b.instructions {
+        for original in &b.instructions {
+            let normalized = crate::enums::read_instruction(original);
+            let i = &*normalized;
             match i.kind {
                 InstructionKind::BeginIndexed(id) => {
                     if id.0 >= shapes.len() {

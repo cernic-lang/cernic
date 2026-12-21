@@ -131,3 +131,19 @@ padding values a language guarantee. Internal narrow arguments/results use expli
 sign/zero extension. Existing flattened aggregate arguments, hidden aggregate-return
 scratch and native pointer returns are retained, without a public ABI promise.
 Zero-sized backing rules are unchanged.
+
+## Implemented fieldless enum representation (v0.21)
+
+Every fieldless enum leaf, including a single-variant enum, uses a private unsigned
+32-bit declaration-order tag beginning at zero. Its native extent and natural
+alignment are four bytes; it counts as one represented component. These choices do
+not grant arbitrary 32-bit patterns validity, integer conversion, public tag access,
+a stable layout or a public ABI. Semantic identity is the declaration plus variant,
+not the tag alone. No zero-sized or niche enum optimization is implemented.
+
+Owner storage, aggregate layout, array strides, internal scalar arguments/results
+and static encoding use the same checked native layout. Enum-containing aggregate
+returns retain the existing scratch convention and references return pointers. Static
+tags are encoded explicitly in target byte order with deterministic implementation
+padding and read-only data definitions. Addressable owners use coherent storage;
+comparison snapshots use the same width without becoming owned enum values.

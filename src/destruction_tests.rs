@@ -817,3 +817,26 @@ fn runtime_index_receiver_inspection_preserves_abort_only_cleanup() {
     assert!(output.status.success());
     assert_eq!(events, [42]);
 }
+
+#[test]
+fn enum_inspection_preserves_receiver_cleanup_and_comparison_order() {
+    let (events, out) = native(
+        "enum E{A,B}struct R{e:E,id:i32}drop R(self){if self.e==E::B{record(self.id);}}struct S{first:R,second:R,e:E}fn record(n:i32)->unit{return;}fn make(n:i32)->E{record(n);return E::B;}fn take(e:E)->E{drop e;record(3);return E::B;}fn main()->unit{let s:S=S{first:R{e:E::B,id:4},second:R{e:E::B,id:5},e:E::A};if make(1)==make(2){record(42);}let e:E=E::A;if e!=take(move e){record(43);}return;}",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [1, 2, 42, 3, 43, 5, 4]);
+}
+
+#[test]
+fn enum_runtime_inspection_bounds_failure_precedes_rhs_and_cleanup() {
+    for length in [0, 1] {
+        let initializer = if length == 0 { "[]" } else { "[E::A]" };
+        let text = format!(
+            "enum E{{A}}struct R{{n:i32}}drop R(self){{record(self.n);}}fn record(n:i32)->unit{{return;}}fn rhs()->E{{record(2);return E::A;}}fn index()->i32{{record(1);return {length};}}fn main()->unit{{let r:R=R{{n:9}};let a:[E;{length}]={initializer};let b:bool=a[index()]==rhs();return;}}"
+        );
+        let (events, out) = native(&text);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("array index out of bounds"));
+        assert_eq!(events, [1]);
+    }
+}

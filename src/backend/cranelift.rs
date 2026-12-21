@@ -19,7 +19,7 @@ fn machine_type(ty: Type) -> Option<cl::Type> {
         Type::Reference { .. } => Some(types::I64), // Supported native hosts are 64-bit.
         Type::I8 | Type::U8 => Some(types::I8),
         Type::I16 | Type::U16 => Some(types::I16),
-        Type::I32 | Type::U32 => Some(types::I32),
+        Type::I32 | Type::U32 | Type::Enum(_) | Type::EnumObservation(_) => Some(types::I32),
         Type::I64 | Type::U64 => Some(types::I64),
         Type::Bool => Some(types::I8),
         Type::Unit | Type::Struct(_) | Type::Array(_) => None,
@@ -480,7 +480,9 @@ fn lower_function(
         .map(|ty| destruction_sequence(ty, structs, ids))
         .collect();
     let mut slots = vec![None; f.places.len()];
-    for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
+    for original in f.blocks.iter().flat_map(|b| &b.instructions) {
+        let normalized = crate::enums::read_instruction(original);
+        let instruction = &*normalized;
         if let ir::InstructionKind::Borrow { place, .. } = instruction.kind
             && slots[place.0].is_none()
         {
@@ -519,7 +521,9 @@ fn lower_function(
         .map(|p| indexed_layout(p, f, structs, &struct_layouts))
         .collect::<Result<Vec<_>, _>>()?;
     let mut flags = vec![None; f.places.len()];
-    for instruction in f.blocks.iter().flat_map(|b| &b.instructions) {
+    for original in f.blocks.iter().flat_map(|b| &b.instructions) {
+        let normalized = crate::enums::read_instruction(original);
+        let instruction = &*normalized;
         let place = match instruction.kind {
             ir::InstructionKind::CleanupIf(p)
             | ir::InstructionKind::Replace {
@@ -547,7 +551,9 @@ fn lower_function(
         }
         let mut values: HashMap<ir::ValueId, (Type, Option<cl::Value>)> = HashMap::new();
         let mut aggregates: HashMap<ir::ValueId, Vec<Option<cl::Value>>> = HashMap::new();
-        for instruction in &f.blocks[index].instructions {
+        for original in &f.blocks[index].instructions {
+            let normalized = crate::enums::read_instruction(original);
+            let instruction = &*normalized;
             if let ir::InstructionKind::Receiver(p) = instruction.kind {
                 let mut parameter = parameters[0];
                 for (component, var) in aggregate_variables[p.0].iter().enumerate() {
@@ -1045,6 +1051,7 @@ fn lower_function(
                 ir::InstructionKind::Parameter(i) => machine_type(f.parameters[*i])
                     .map(|_| b.block_params(blocks[f.entry.0])[parameters[*i]]),
                 ir::InstructionKind::Const(constant) => match constant {
+                    ir::Constant::Enum(v) => Some(b.ins().iconst(types::I32, v.index as i64)),
                     ir::Constant::Unit => None,
                     ir::Constant::Boolean(v) => Some(b.ins().iconst(types::I8, i64::from(*v))),
                     ir::Constant::Integer(n) => {
@@ -1094,6 +1101,12 @@ fn lower_function(
                         }
                     }
                     None
+                }
+                ir::InstructionKind::EnumObserve(source) => {
+                    let crate::enums::ObservationSource::Value(value) = **source else {
+                        unreachable!("normalized read")
+                    };
+                    Some(payload(value)?)
                 }
                 ir::InstructionKind::Widen(value) => {
                     let (from, v) = get(*value)?;

@@ -16,6 +16,7 @@ pub mod constant_values;
 ))]
 mod destruction_tests;
 pub mod diagnostics;
+pub mod enums;
 pub mod indexed;
 pub mod integer;
 pub mod ir;

@@ -303,3 +303,22 @@ index keeps ordinary checked runtime behavior. Shift nodes use existing parsing,
 static-visit, executed-visit and cumulative evaluation charges. Literal decoding is
 linear in the written token with checked u64 magnitude storage; no normalized digit
 buffer, arbitrary-precision allocation or separate digit-count cap is introduced.
+
+## Required enum values (v0.21)
+
+Qualified variants, exact enum equality/inequality and eligible enum-containing
+constructions/projections are supported in required evaluation. Stored enum values
+retain exact nominal and variant identities. Fieldless enums are materializable
+independently of Copy; repeated constant/default materialization creates fresh owners.
+Defaults remain explicit and are checked even when unused. Repetition requires Copy
+at every count, including zero. Enums themselves cannot be lengths, indices or counts.
+
+Enum declarations join existing bounded nominal prerequisites; skipped expressions
+still resolve variants, validate types and contribute conservative dependencies.
+Cached enum values use existing stored-value, construction and declared-result
+charges. A selected comparison evaluates its operands in order and returns bool;
+short-circuiting does not conceal an unknown variant or incompatible type.
+
+Eligible enum statics retain persistent storage identity and exact shared-origin
+contracts. Direct static reads and exclusive borrowing remain unsupported. Neither
+constant materialization nor static storage grants Copy or invents a default variant.

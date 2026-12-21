@@ -203,6 +203,7 @@ impl Parser<'_> {
         let mut assertions = Vec::new();
         let mut functions = Vec::new();
         let mut structs = Vec::new();
+        let mut variant_count = 0usize;
         while !self.at(Kind::Eof) {
             // Contextual only at module declaration position; existing identifiers survive.
             if self.at(Kind::Ident)
@@ -260,14 +261,54 @@ impl Parser<'_> {
 
             let copy = self.at(Kind::Ident)
                 && &self.text[self.current().span.start..self.current().span.end] == "copy"
-                && self
-                    .tokens
-                    .get(self.pos + 1)
-                    .is_some_and(|t| t.kind == Kind::Struct);
+                && self.tokens.get(self.pos + 1).is_some_and(|t| {
+                    t.kind == Kind::Struct
+                        || (t.kind == Kind::Ident && &self.text[t.span.start..t.span.end] == "enum")
+                });
             if copy {
                 self.take();
             }
-            if self.eat(Kind::Struct) {
+            if self.at(Kind::Ident)
+                && &self.text[self.current().span.start..self.current().span.end] == "enum"
+            {
+                self.take();
+                if structs.len() >= crate::aggregate::MAX_SUBOBJECTS {
+                    return Err(self.error("nominal declaration resource limit exceeded (4096)"));
+                }
+                let name = self.name()?;
+                self.expect(Kind::LBrace)?;
+                let mut variants = Vec::new();
+                let mut names = std::collections::HashSet::new();
+                while !self.at(Kind::RBrace) {
+                    if variants.len() >= crate::enums::MAX_VARIANTS
+                        || variant_count >= crate::enums::MAX_TOTAL_VARIANTS
+                    {
+                        return Err(self.error("enum variant declaration resource limit exceeded"));
+                    }
+                    let next_count = variant_count.checked_add(1).ok_or_else(|| {
+                        self.error("enum variant declaration accounting overflow")
+                    })?;
+                    let variant = self.name()?;
+                    if !names.insert(variant.text.clone()) {
+                        return Err(self.error("duplicate enum variant"));
+                    }
+                    variants.push(variant);
+                    variant_count = next_count;
+                    if !self.eat(Kind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Kind::RBrace)?;
+                if variants.is_empty() {
+                    return Err(self.error("empty enums are unsupported"));
+                }
+                structs.push(Struct {
+                    variants: Some(variants),
+                    copy,
+                    name,
+                    fields: Vec::new(),
+                });
+            } else if self.eat(Kind::Struct) {
                 let name = self.name()?;
                 self.expect(Kind::LBrace)?;
                 let mut fields = Vec::new();
@@ -288,7 +329,12 @@ impl Parser<'_> {
                     }
                 }
                 self.expect(Kind::RBrace)?;
-                structs.push(Struct { copy, name, fields });
+                structs.push(Struct {
+                    variants: None,
+                    copy,
+                    name,
+                    fields,
+                });
             } else if self.at(Kind::Drop) {
                 let start = self.take().span;
                 let target = self.name()?;
@@ -566,9 +612,10 @@ impl Parser<'_> {
         self.depth -= 1;
         result
     }
-    fn expression_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
+    // Prefix construction frames must end before recursively parsing index operands.
+    fn primary_expression(&mut self) -> Result<Expr, Diagnostic> {
         let token = self.take();
-        let mut left = match token.kind {
+        Ok(match token.kind {
             Kind::Amp | Kind::Star => {
                 let mutable = token.kind == Kind::Amp && self.eat(Kind::Mut);
                 let operand = self.expression(10)?;
@@ -598,7 +645,18 @@ impl Parser<'_> {
                     text: self.text[token.span.start..token.span.end].into(),
                     span: token.span,
                 };
-                if self.at(Kind::Dot)
+                if self.at(Kind::Colon) {
+                    self.take();
+                    self.expect(Kind::Colon)?;
+                    let variant = self.name()?;
+                    Expr {
+                        span: token.span.through(variant.span),
+                        kind: ExprKind::Variant {
+                            nominal: name,
+                            variant,
+                        },
+                    }
+                } else if self.at(Kind::Dot)
                     && self
                         .tokens
                         .get(self.pos + 1)
@@ -740,7 +798,10 @@ impl Parser<'_> {
                     format!("expected expression, found {:?}", token.kind),
                 ));
             }
-        };
+        })
+    }
+    fn expression_inner(&mut self, min: u8) -> Result<Expr, Diagnostic> {
+        let mut left = self.primary_expression()?;
         self.ast_depth(&left)?;
         let mut chain = 0;
         while self.at(Kind::Dot) || self.at(Kind::LBracket) {

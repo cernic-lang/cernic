@@ -82,6 +82,7 @@ pub struct Instruction {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Constant {
+    Enum(crate::enums::VariantId),
     Integer(i128),
     Boolean(bool),
     Unit,
@@ -113,6 +114,8 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    /// Captures one variant without constructing a second semantic enum owner.
+    EnumObserve(Box<crate::enums::ObservationSource>),
     BeginIndexed(crate::indexed::AccessId),
     CheckIndex {
         access: crate::indexed::AccessId,
@@ -299,10 +302,20 @@ impl fmt::Display for Program {
         for (id, structure) in self.structs.iter().enumerate() {
             writeln!(
                 f,
-                "{}struct #{id} {} {{",
+                "{}{} #{id} {} {{",
                 if structure.copy { "copy " } else { "" },
+                if structure.variants.is_some() {
+                    "enum"
+                } else {
+                    "struct"
+                },
                 structure.name
             )?;
+            if let Some(variants) = &structure.variants {
+                for (variant, name) in variants.iter().enumerate() {
+                    writeln!(f, "    variant #{variant} {name}")?;
+                }
+            }
             if let Some(destructor) = structure.destructor {
                 writeln!(f, "    destructor fn #{destructor}")?;
             }
@@ -355,6 +368,7 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::EnumObserve(source) => format!("enum_observe {source:?}"),
                         InstructionKind::BeginIndexed(id) => {
                             format!("begin_indexed #{} {:?}", id.0, function.accesses[id.0])
                         }
@@ -450,6 +464,7 @@ impl fmt::Display for Program {
                         InstructionKind::EnterScope(scope) => format!("enter_scope {scope}"),
                         InstructionKind::Parameter(i) => format!("param {i}"),
                         InstructionKind::Const(c) => match c {
+                            Constant::Enum(v) => format!("enum #{}::{}", v.nominal, v.index),
                             Constant::Integer(n) => format!("const {n}"),
                             Constant::Boolean(b) => format!("const {b}"),
                             Constant::Unit => "const unit".into(),

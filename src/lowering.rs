@@ -433,7 +433,7 @@ impl Builder<'_> {
             }
             ast::StatementKind::Call(expr) => {
                 let value = self.expression(expr)?;
-                if value.ty.is_aggregate() {
+                if value.ty.is_aggregate() || matches!(value.ty, Type::Enum(_)) {
                     let place = self.save(value, expr.span)?;
                     self.effect(InstructionKind::Destroy(place), expr.span)?;
                 }
@@ -747,17 +747,74 @@ impl Builder<'_> {
     fn binary_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
         Ok(match &expr.kind {
             ast::ExprKind::Binary { op, left, right } => {
-                let left_value = self.expression(left)?;
+                let enum_comparison = matches!(self.records.ty(left.span)?, Type::Enum(_));
+                let left_value = if enum_comparison {
+                    self.enum_observation(left)?
+                } else {
+                    self.expression(left)?
+                };
                 // Save before the next operand: it may introduce blocks. This
                 // also preserves the pre-RHS value if a future call mutates data.
                 let saved = self.save(left_value, left.span)?;
-                let right_value = self.expression(right)?;
+                let right_value = if enum_comparison {
+                    self.enum_observation(right)?
+                } else {
+                    self.expression(right)?
+                };
                 let left_value = self.load(saved, left.span)?;
                 self.emit_binary(binary(*op)?, left_value.id, right_value.id, ty, expr.span)?
             }
 
             _ => unreachable!("dispatched expression"),
         })
+    }
+    fn enum_observation(&mut self, expression: &ast::Expr) -> Result<Value, LoweringError> {
+        use crate::enums::ObservationSource as S;
+        let expr = crate::semantic::ungroup(expression);
+        let Type::Enum(nominal) = self.records.ty(expr.span)? else {
+            return Err(bug("enum observation type"));
+        };
+        let source = if self.records.materializations.contains_key(&expr.span) {
+            S::Value(self.expression(expr)?.id)
+        } else {
+            match &expr.kind {
+                ast::ExprKind::Name(name) => S::Place {
+                    place: self.records.place(name.span)?,
+                    field: ProjectionPath::EMPTY,
+                },
+                ast::ExprKind::Deref(reference) => S::Reference {
+                    reference: self.records.place(reference.span)?,
+                    field: ProjectionPath::EMPTY,
+                },
+                ast::ExprKind::Field { .. } if self.records.indexed.contains_key(&expr.span) => {
+                    S::Indexed(self.indexed_access(expr)?)
+                }
+                ast::ExprKind::Field { owner, field } => {
+                    let place = self.records.place(owner.span)?;
+                    let Some(Resolution::Field(_, field)) = self.records.uses.get(&field.span)
+                    else {
+                        return Err(bug("enum projection"));
+                    };
+                    if self.function.places[place.0].ty.referent().is_some() {
+                        S::Reference {
+                            reference: place,
+                            field: **field,
+                        }
+                    } else {
+                        S::Place {
+                            place,
+                            field: **field,
+                        }
+                    }
+                }
+                _ => S::Value(self.expression(expr)?.id),
+            }
+        };
+        self.emit(
+            InstructionKind::EnumObserve(Box::new(source)),
+            Type::EnumObservation(nominal),
+            expr.span,
+        )
     }
     fn repetition(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
         Ok(match &expr.kind {
@@ -1135,6 +1192,36 @@ fn binary(op: ast::BinaryOp) -> Result<BinaryOp, LoweringError> {
 #[cfg(test)]
 mod integer_budget_tests {
     use super::*;
+    #[test]
+    fn enum_observations_and_constructions_share_raw_and_cleanup_instruction_charges() {
+        let text = "enum E{A}fn f()->bool{let e:E=E::A;return e==E::A;}fn g()->unit{let z:[bool;0]=[E::A==E::A;0];return;}";
+        let checked = crate::semantic::check(crate::parser::parse(text).unwrap()).unwrap();
+        let (program, budget) = lower_raw(&checked).unwrap();
+        let instructions: Vec<_> = program
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .collect();
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|i| matches!(i.kind, InstructionKind::EnumObserve(_)))
+                .count(),
+            4
+        );
+        assert_eq!(budget.emitted, instructions.len());
+        let p = lower(&checked).unwrap();
+        assert!(
+            p.program()
+                .functions
+                .iter()
+                .flat_map(|f| &f.blocks)
+                .map(|b| b.instructions.len())
+                .sum::<usize>()
+                <= MAX_GENERATED_INSTRUCTIONS
+        );
+    }
     #[test]
     fn shifts_share_instruction_charges_in_executed_and_validation_paths() {
         let text = "fn f(a:i8,n:u64)->i8{return a<<n;}fn take(a:[i32;0])->i32{return 42;}fn g()->i32{return take([1>>32;0]);}";

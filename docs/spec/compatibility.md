@@ -94,3 +94,12 @@ established left type is retained before ordinary result adaptation. For u8 `x =
 the left first, `u16.checked(x) << 1`, yields 256. Count operands may differ in both
 width and signedness without implicit common-type conversion. Existing arithmetic,
 strict AND/OR/XOR, conversion and aggregate compatibility rules are unchanged.
+
+## Implemented enum compatibility
+
+Fieldless enum compatibility requires the same nominal declaration. Variant name,
+ordinal, machine width and initializer equality provide no adaptation. Equality and
+inequality accept two values of that exact enum and return bool, independently of
+Copy; all integer operations/conversion policies and ordering reject enums. A private
+comparison observation cannot be converted back to an enum or a source integer.
+Existing aggregate and reference compatibility preserves exact enum identities.

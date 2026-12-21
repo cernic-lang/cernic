@@ -708,3 +708,78 @@ under the existing per-function work budget. Native check/shift expansion has co
 size per instruction and adds no compiler IR budget category. Small helpers preserve
 existing recursive-frame discipline; combined projection, call, indexing, grouping and
 lexical fixtures exercise actual compiler executables without increasing stack sizes.
+
+## Fieldless nominal enums (v0.21)
+
+The existing nominal table now distinguishes products (`variants: None`) from
+fieldless sums (`variants: Some`). The historical AST `Struct` and semantic
+`StructType` names remain internal table names; `Type::Enum` and `Referent::Enum`
+are distinct from struct and primitive types. Table positions identify declarations;
+`VariantId { nominal, index }` identifies construction and required values. Contextual
+parsing preserves value identifiers. Mixed prerequisite discovery resolves forward
+nominal references, including skipped variant expressions, without putting variants
+in the value namespace. Copy is explicit; materialization and trivial destruction
+remain independently derived. Existing arrays/structs recurse over these capabilities.
+
+`EnumObserve` captures a private `Type::EnumObservation(nominal)`. It selects an enum
+from a whole/projected place, reference descriptor, checked indexed access, or fresh
+SSA enum value. Place/reference inspection never uses an ordinary semantic Copy load
+on a non-Copy owner. Fresh non-Copy operands are consumed once. Discarded enum call results are saved
+and explicitly destroyed through the existing full-expression temporary path,
+including when their trivial destruction emits no native call. The observation is
+usable only as internal transport and exact-type equality/inequality input: signatures,
+source locals, aggregates, static data and enum reconstruction reject it. Lowering
+spills the left observation before evaluating the RHS, preserving ordering through
+calls and control flow. Boxed source metadata avoids enlarging recursive dispatch.
+
+Independent validation checks enum table shape/bounds, every variant constant,
+observation source/result, block-local availability, ownership consumption and exact
+comparison types, including structurally unreachable instructions. Authorization
+adapts observation reads to the existing read effects for binding, loan and checked
+index analysis; this adapter is not accepted as semantic non-Copy extraction IR.
+Native addressing reuses those read paths only after validation. Receiver comparison
+is permitted, while direct enum extraction and enum subobject/reference replacement
+remain rejected. Possible origins, parent liveness and outgoing-reference cleanup
+rules are unchanged.
+
+Native enum/observation scalars use I32 privately. Shared layout gives enum leaves
+four-byte size/alignment; aggregate flattening, coherent addressable storage, scratch
+returns and pointer returns are retained. Flat static initializers carry exact enum
+constants, independently validate them and encode target-endian tags. No evaluator
+handle, host address, runtime enum metadata or integer-to-enum reconstruction is used.
+
+### Enum resource accounting
+
+Enums consume existing nominal/type-table slots (4096 combined aggregate entries).
+New practical bounds are **4096 variants per enum** and **16384 variants per
+compilation**, independent of use. The former bounds each linear name lookup and
+matches the nominal-node scale; the latter bounds total variant metadata and
+validation work at the existing written-edge scale. These are compiler limits, not
+language semantics. Parsing checks before growing variant tables and uses checked
+cumulative arithmetic. Semantic collection rechecks before copying declaration data;
+independent IR graph validation checks nonempty/unique variants and both bounds
+before capability/layout expansion. Whole-graph capability refresh charges variant
+entries to the existing 262144 type-formation work budget before graph validation.
+Lookup is bounded linear in the selected enum (at most 4096 names), not constant-time;
+identifier bytes retain existing input-processing costs.
+
+An enum value/observation counts as one scalar component/subobject. All existing
+expression, graph, constant, materialization, layout, static-data and checked-destination
+limits remain. Every emitted enum constant and observation uses the shared 262144
+instruction budget; cleanup retains preflight reservation and prior substitution and
+terminator treatment. Cached enum initializers cannot bypass declared-result or
+physical static-data charges. No new unbounded recursive walk is introduced; existing
+bounded layout, aggregate and expression traversal remains. These limits are not a
+universal time, stack or memory bound.
+
+### Parser stack regression preserved by executable tests
+
+The first complete v0.21 debug run exposed a host stack overflow in the existing
+60-level nested runtime-index fixture. A standalone phase harness failed during
+parsing, before semantic checking or lowering. Adding the variant AST increased
+pressure in the monolithic primary/projection parser frame. Primary construction
+now returns from a separate helper before suffix/index and infix recursion begins,
+so those construction locals no longer accumulate along nested index paths. Parser,
+AST, projection and expression limits, compiler profiles and host stack size are
+unchanged. Existing executable boundaries and the new enum-plus-deep-index/group
+fixture exercise this correction; the evidence is finite, not a universal proof.

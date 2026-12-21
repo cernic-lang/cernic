@@ -646,6 +646,7 @@ fn borrowed_call_argument_types_are_validated_independently() {
 fn elaborated_cleanup_cannot_invalidate_a_live_borrow() {
     let mut p = base(false);
     p.structs.push(cernic::semantic::StructType {
+        variants: None,
         copy: false,
         name: "R".into(),
         fields: vec![("id".into(), Type::I32)],
@@ -1621,12 +1622,14 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
                 structs: vec![],
             };
             p.structs.push(cernic::semantic::StructType {
+                variants: None,
                 copy: false,
                 name: "A".into(),
                 fields: vec![("n".into(), Type::I32)],
                 destructor: None,
             });
             p.structs.push(cernic::semantic::StructType {
+                variants: None,
                 copy: false,
                 name: "B".into(),
                 fields: vec![("n".into(), Type::I32)],
@@ -1656,6 +1659,7 @@ fn raw_signature_contracts_cover_nominal_identity_and_extreme_indices() {
 
 fn point_type() -> cernic::semantic::StructType {
     cernic::semantic::StructType {
+        variants: None,
         copy: false,
         name: "Point".into(),
         fields: vec![("x".into(), Type::I32), ("y".into(), Type::I32)],
@@ -1783,6 +1787,7 @@ fn raw_field_types_overlap_and_whole_owner_invalidation() {
     }
     let mut bad = p.clone();
     bad.structs.push(cernic::semantic::StructType {
+        variants: None,
         copy: false,
         name: "Other".into(),
         fields: vec![("z".into(), Type::Bool)],
@@ -2288,12 +2293,14 @@ fn recursive_owner() -> Program {
         arrays: vec![],
         structs: vec![
             cernic::semantic::StructType {
+                variants: None,
                 copy: false,
                 name: "Resource".into(),
                 fields: vec![("id".into(), Type::I32)],
                 destructor: Some(1),
             },
             cernic::semantic::StructType {
+                variants: None,
                 copy: false,
                 name: "Outer".into(),
                 fields: vec![("left".into(), resource), ("right".into(), resource)],
@@ -2561,6 +2568,7 @@ fn raw_recursive_cleanup_obligations_are_whole_owner_effects() {
 #[test]
 fn raw_nested_graphs_and_expansion_limits_precede_body_analysis() {
     let structure = |name: String, fields| cernic::semantic::StructType {
+        variants: None,
         copy: false,
         name,
         fields,
@@ -2806,6 +2814,7 @@ fn raw_array_tables_require_canonical_valid_acyclic_bounded_types() {
         length: 0,
     }];
     p.structs = vec![cernic::semantic::StructType {
+        variants: None,
         copy: false,
         name: "Cycle".into(),
         fields: vec![("array".into(), Type::Array(0))],
@@ -3181,6 +3190,7 @@ fn raw_copy_declarations_require_independent_capability_validation() {
     bad.structs[0].destructor = Some(0);
     rejects(&bad, "custom destructor");
     p.structs.push(cernic::semantic::StructType {
+        variants: None,
         copy: true,
         name: "Outer".into(),
         fields: vec![("p".into(), Type::Struct(0))],

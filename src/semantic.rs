@@ -8,7 +8,10 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
-    Reference { mutable: bool, to: Referent },
+    Reference {
+        mutable: bool,
+        to: Referent,
+    },
     I8,
     U8,
     I16,
@@ -19,12 +22,16 @@ pub enum Type {
     U64,
     Bool,
     Unit,
+    Enum(usize),
+    /// Private captured variant observation; never a source type or owned enum.
+    EnumObservation(usize),
     Struct(usize),
     Array(usize),
 }
 /// A reference cannot itself be a referent in this milestone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Referent {
+    Enum(usize),
     I8,
     U8,
     I16,
@@ -41,6 +48,7 @@ pub enum Referent {
 impl Referent {
     pub fn ty(self) -> Type {
         match self {
+            Self::Enum(n) => Type::Enum(n),
             Self::I8 => Type::I8,
             Self::U8 => Type::U8,
             Self::I16 => Type::I16,
@@ -59,6 +67,8 @@ impl Referent {
 impl Type {
     pub fn reference(self, mutable: bool) -> Option<Self> {
         let to = match self {
+            Self::Enum(n) => Referent::Enum(n),
+            Self::EnumObservation(_) => return None,
             Self::I8 => Referent::I8,
             Self::U8 => Referent::U8,
             Self::I16 => Referent::I16,
@@ -114,6 +124,12 @@ impl std::fmt::Display for Type {
         if let Self::Struct(id) = self {
             return write!(f, "struct#{id}");
         }
+        if let Self::Enum(id) = self {
+            return write!(f, "enum#{id}");
+        }
+        if let Self::EnumObservation(id) = self {
+            return write!(f, "enum-observation#{id}");
+        }
         f.write_str(match self {
             Self::I8 => "i8",
             Self::U8 => "u8",
@@ -125,7 +141,9 @@ impl std::fmt::Display for Type {
             Self::U64 => "u64",
             Self::Bool => "bool",
             Self::Unit => "unit",
-            Self::Struct(_) | Self::Array(_) => unreachable!(),
+            Self::Struct(_) | Self::Array(_) | Self::Enum(_) | Self::EnumObservation(_) => {
+                unreachable!()
+            }
             Self::Reference { .. } => unreachable!(),
         })
     }
@@ -314,6 +332,7 @@ pub struct ConstructionPlan {
 }
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSemantics {
+    pub inspections: std::collections::HashSet<Span>,
     pub indexed: HashMap<Span, crate::indexed::AccessPlan>,
     pub materializations: Vec<(Span, crate::const_eval::ConstValue)>,
     pub repetitions: HashMap<Span, usize>,
@@ -327,6 +346,8 @@ pub struct FunctionSemantics {
 }
 #[derive(Debug, Clone)]
 pub struct StructType {
+    /// Nominal table entries distinguish products from closed fieldless sums.
+    pub variants: Option<Vec<String>>,
     /// Declaration opt-in, not proof of Copy eligibility.
     pub copy: bool,
     pub destructor: Option<usize>,
@@ -372,7 +393,13 @@ pub(crate) fn type_name(name: &Name, types: Types<'_>) -> Result<Type, Diagnosti
             .structs
             .iter()
             .position(|s| s.name == name.text)
-            .map(Type::Struct)
+            .map(|id| {
+                if types.structs[id].variants.is_some() {
+                    Type::Enum(id)
+                } else {
+                    Type::Struct(id)
+                }
+            })
             .ok_or_else(|| {
                 error(
                     name.span,
@@ -917,7 +944,7 @@ impl Checker<'_> {
                         }
                         let (local, index, ty) = self.field(owner, field)?;
                         self.field_permission(local, true, target.span)?;
-                        if ty.is_aggregate() {
+                        if ty.is_aggregate() || matches!(ty, Type::Enum(_)) {
                             return Err(error(
                                 target.span,
                                 "aggregate-field replacement is unsupported",
@@ -940,7 +967,7 @@ impl Checker<'_> {
                         ));
                     }
                 };
-                if ty.is_aggregate() {
+                if ty.is_aggregate() || matches!(ty, Type::Enum(_)) {
                     return Err(error(
                         target.span,
                         "whole-aggregate replacement through references is unsupported",
@@ -1101,6 +1128,9 @@ impl Checker<'_> {
             return Ok(Some(ty));
         }
         Ok(match &expr.kind {
+            ExprKind::Variant { nominal, variant } => Some(Type::Enum(
+                crate::enums::resolve(nominal, variant, self.types())?.nominal,
+            )),
             ExprKind::Unit => Some(Type::Unit),
             ExprKind::Borrow { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => None,
             ExprKind::Deref(reference) => {
@@ -1247,16 +1277,25 @@ impl Checker<'_> {
                 ty = next;
             }
         }
-        if write && ty.is_aggregate() {
+        if write && (ty.is_aggregate() || matches!(ty, Type::Enum(_))) {
             return Err(error(
                 expr.span,
                 "indexed assignment requires a primitive subobject",
             ));
         }
-        if !write && !self.capabilities.get(ty).copy {
+        if !write
+            && !self.capabilities.get(ty).copy
+            && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&ungroup(expr).span))
+        {
             return Err(error(expr.span, "runtime-indexed extraction requires Copy"));
         }
-        if self.receiver && local == 0 && (write || ty.is_aggregate()) {
+        if self.receiver
+            && local == 0
+            && (write
+                || ty.is_aggregate()
+                || (matches!(ty, Type::Enum(_))
+                    && !self.info.inspections.contains(&ungroup(expr).span)))
+        {
             return Err(error(
                 expr.span,
                 "restricted receiver permits only primitive field inspection",
@@ -1354,7 +1393,8 @@ impl Checker<'_> {
             } => self.logical_expression(left, right),
             ExprKind::Binary { .. } => self.binary_expression(expr, context),
             ExprKind::Unary { .. } => self.unary_expression(expr, context),
-            ExprKind::Integer(_)
+            ExprKind::Variant { .. }
+            | ExprKind::Integer(_)
             | ExprKind::Boolean(_)
             | ExprKind::Unit
             | ExprKind::Name(_)
@@ -1522,6 +1562,10 @@ impl Checker<'_> {
                     context,
                     expr.span,
                 )?;
+                if matches!(operand_ty, Type::Enum(_)) {
+                    self.info.inspections.insert(ungroup(left).span);
+                    self.info.inspections.insert(ungroup(right).span);
+                }
                 let a = self.expression(left, Some(operand_ty))?;
                 let b = self.expression(right, Some(operand_ty))?;
                 self.adapt(left.span, a, operand_ty, "incompatible left operand")?;
@@ -1541,6 +1585,13 @@ impl Checker<'_> {
         context: Option<Type>,
     ) -> Result<Type, Diagnostic> {
         Ok(match &expr.kind {
+            ExprKind::Variant { nominal, variant } => {
+                let v = crate::enums::resolve(nominal, variant, self.types())?;
+                self.info
+                    .materializations
+                    .push((expr.span, crate::const_eval::ConstValue::Enum(v)));
+                Type::Enum(v.nominal)
+            }
             ExprKind::Unit => Type::Unit,
             ExprKind::Integer(digits) => {
                 let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
@@ -1555,7 +1606,9 @@ impl Checker<'_> {
                     target: Resolution::Local(id),
                 });
                 let ty = self.info.locals[id].ty;
-                if !self.capabilities.get(ty).copy {
+                if !self.capabilities.get(ty).copy
+                    && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&expr.span))
+                {
                     return Err(error(
                         name.span,
                         if matches!(ty, Type::Array(_)) {
@@ -1751,7 +1804,9 @@ impl Checker<'_> {
             }
             ExprKind::Deref(reference) => {
                 let ty = self.reference_place(reference, false)?.1;
-                if !self.capabilities.get(ty).copy {
+                if !self.capabilities.get(ty).copy
+                    && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&expr.span))
+                {
                     return Err(error(
                         expr.span,
                         if matches!(ty, Type::Array(_)) {
@@ -1787,13 +1842,20 @@ impl Checker<'_> {
                     return Ok(self.record(expr, Type::U64));
                 }
                 let (local, index, ty) = self.field(owner, field)?;
-                if !self.capabilities.get(ty).copy {
+                if !self.capabilities.get(ty).copy
+                    && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&expr.span))
+                {
                     return Err(error(
                         expr.span,
                         "non-Copy aggregate field extraction is unsupported",
                     ));
                 }
-                if self.receiver && local == 0 && ty.is_aggregate() {
+                if self.receiver
+                    && local == 0
+                    && (ty.is_aggregate()
+                        || (matches!(ty, Type::Enum(_))
+                            && !self.info.inspections.contains(&expr.span)))
+                {
                     return Err(error(
                         expr.span,
                         "restricted receiver permits only primitive field inspection",
@@ -1909,11 +1971,13 @@ pub(crate) fn primitive_operand_type(
             None
         })
         .unwrap_or(Type::I32);
-    if !ty.is_integer() && !(matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) && ty == Type::Bool)
+    if !ty.is_integer()
+        && !(matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
+            && matches!(ty, Type::Bool | Type::Enum(_)))
     {
         return Err(error(
             span,
-            "operator requires integer operands (equality also accepts bool)",
+            "operator requires integer operands (equality also accepts bool or the exact same enum type)",
         ));
     }
     Ok(ty)

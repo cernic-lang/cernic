@@ -119,6 +119,7 @@ pub(crate) fn validate(
                 );
             } else {
                 let valid = match (value.primitive, expected) {
+                    (Some(Constant::Enum(v)), Type::Enum(n)) => v.nominal == n && v.valid(types),
                     (Some(Constant::Integer(n)), ty) => ty.integer().is_some_and(|i| i.contains(n)),
                     (Some(Constant::Boolean(_)), Type::Bool)
                     | (Some(Constant::Unit), Type::Unit) => true,
@@ -159,6 +160,7 @@ pub(crate) fn encode(
             (Some(Constant::Integer(n)), ty) if ty.is_integer() => (n as u64).to_le_bytes()
                 [..(ty.integer().expect("integer").bits() / 8) as usize]
                 .to_vec(),
+            (Some(Constant::Enum(v)), Type::Enum(_)) => (v.index as u32).to_le_bytes().to_vec(),
             (Some(Constant::Boolean(b)), Type::Bool) => vec![u8::from(b)],
             (Some(Constant::Unit), Type::Unit) => vec![],
             _ => return Err("invalid static data encoding".into()),
@@ -181,6 +183,29 @@ pub(crate) fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enum_tags_use_target_byte_order_and_single_variants_still_have_four_bytes() {
+        let source = crate::source::Source::new(
+            "enum encoding",
+            "enum E{A,B,C}enum One{Only}static E:E=E::C;static O:One=One::Only;",
+        );
+        let p = crate::lowering::lower(&crate::check(&source).unwrap()).unwrap();
+        let p = p.program();
+        let mut total = 0;
+        assert_eq!(
+            encode(&p.statics[0], p.types(), &mut total, true).unwrap(),
+            (vec![2, 0, 0, 0], 4)
+        );
+        assert_eq!(
+            encode(&p.statics[0], p.types(), &mut total, false).unwrap(),
+            (vec![0, 0, 0, 2], 4)
+        );
+        assert_eq!(
+            encode(&p.statics[1], p.types(), &mut total, true).unwrap(),
+            (vec![0; 4], 4)
+        );
+        assert_eq!(total, 12);
+    }
     #[test]
     fn static_byte_counter_is_checked_and_has_no_partial_charge() {
         let mut total = MAX_STATIC_BYTES - 1;
