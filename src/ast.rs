@@ -18,6 +18,8 @@ pub struct Program {
 }
 #[derive(Debug, Clone)]
 pub struct Struct {
+    /// None is a product declaration; Some is a closed, fieldless sum declaration.
+    pub variants: Option<Vec<Name>>,
     pub copy: bool,
     pub name: Name,
     pub fields: Vec<FieldDeclaration>,
@@ -94,6 +96,10 @@ pub struct Expr {
 }
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Variant {
+        nominal: Name,
+        variant: Name,
+    },
     Convert {
         destination: Name,
         policy: crate::integer::ConversionPolicy,

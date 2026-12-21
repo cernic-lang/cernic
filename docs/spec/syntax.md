@@ -11,17 +11,19 @@ A frontend slice should document exactly what it parses and diagnose unsupported
 The initial frontend accepts the following provisional grammar. This is an implementation subset, not a replacement for the accepted semantic contracts or the full future grammar.
 
 ```text
-file       = (function | struct_declaration | destructor | constant_declaration | constant_assertion)* EOF
+file       = (function | struct_declaration | enum_declaration | destructor | constant_declaration | constant_assertion)* EOF
 constant_declaration = "const" name ":" primitive_type "=" expression ";"
 constant_assertion = "const_assert" "(" expression ")" ";"
 destructor = "drop" struct_name "(" name ")" block
 struct_declaration = ["copy"] "struct" name "{" field ("," field)* [","] "}"
+enum_declaration = ["copy"] "enum" name "{" name ("," name)* [","] "}"
+variant    = enum_name "::" variant_name
 field      = name ":" primitive_type
 function   = "fn" name "(" [parameter ("," parameter)* [","]] ")" "->" type
              ["from" name] "{" statement* "}"
 parameter  = name ":" type
 primitive_type = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "bool" | "unit"
-referent   = primitive_type | struct_name
+referent   = primitive_type | struct_name | enum_name
 type       = referent | "&" ["mut"] referent
 statement  = ("let" | "var") name ":" type ["=" expression] ";"
            | name "=" expression ";"
@@ -38,13 +40,13 @@ call       = name "(" [expression ("," expression)*] ")"
 conversion = integer_type "." ("checked" | "wrapping" | "saturating") "(" expression ")"
 integer_type = "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64"
 integer_literal = decimal | hex | binary | octal
-primary    = integer_literal | "true" | "false" | name | call | conversion
+primary    = integer_literal | "true" | "false" | name | call | conversion | variant
            | "(" expression ")"
 ```
 
 Identifiers use ASCII letters/underscore followed by ASCII letters, digits or underscores; keywords are reserved. Integer literals use decimal digits or lowercase `0x`, `0b`, `0o` prefixes, with optional single underscores strictly between radix-valid digits; see the [literal subset](#integer-literals-and-shifts-v020). Files are UTF-8; comments may contain Unicode. ASCII whitespace, `//` comments through end of line, and non-nesting `/* ... */` comments are supported. Unterminated block comments are errors. Broader identifier and literal syntax is deferred.
 
-Expression precedence, highest first: calls/projections/parentheses; unary `- ! ~` (with existing prefix borrowing, dereferencing and movement relationships); `* / %`; `+ -`; `<< >>`; `< <= > >=`; `== !=`; bitwise `&`; bitwise `^`; bitwise `|`; logical `&&`; logical `||`. Binary operators associate left; unary operators nest right. Assignment is only a statement. Logical AND and OR remain distinct short-circuit AST operations; both operands must be statically valid. Arithmetic and relational operators require integers; equality accepts compatible integers or Boolean operands; Boolean operations require `bool`. Version 0.15 adds the Unit literal `()`; Unit equality remains unsupported.
+Expression precedence, highest first: calls/projections/parentheses; unary `- ! ~` (with existing prefix borrowing, dereferencing and movement relationships); `* / %`; `+ -`; `<< >>`; `< <= > >=`; `== !=`; bitwise `&`; bitwise `^`; bitwise `|`; logical `&&`; logical `||`. Binary operators associate left; unary operators nest right. Assignment is only a statement. Logical AND and OR remain distinct short-circuit AST operations; both operands must be statically valid. Arithmetic and relational operators require integers; equality accepts compatible integers, Boolean operands or exact same-type fieldless enums; Boolean operations require `bool`. Version 0.15 adds the Unit literal `()`; Unit equality remains unsupported.
 
 Functions require explicit parameter and return annotations and an explicit return on every structurally reachable exit, including unit functions. Omitted return annotations, though defined as Unit by the broader compatibility contract, are not parsed in this subset. There is no trailing-expression return. Calls may refer to later functions or recurse; checking imposes no entry-point requirement.
 
@@ -279,3 +281,21 @@ left type; the count is typed independently, defaulting to i32 when unconstraine
 No common operand type is selected. Applicable context may guide an unresolved left
 operand, but cannot reopen an established left operation. `<<=`, `>>=`, `>>>`, rotations
 and recoverable shift APIs remain unsupported. See [shift semantics](types.md#implemented-shifts-v020).
+
+## Fieldless enum subset (v0.21)
+
+`enum E { A, B, }` and `copy enum E { A, B }` are provisional module declaration
+syntax. At least one unique variant is required. `enum` is contextual only in module
+declaration position (and after the contextual Copy modifier); existing identifier
+uses, including an enum named `enum`, remain valid. `E::A` requires a nominal enum
+name and a variant declared by that enum. Qualification is explicit, has two
+components and does not admit constructor parentheses or shorthand/imports.
+
+Variant constructions are values, not places: directly borrowing, assigning,
+explicitly moving or destroying them is unsupported. Named constants retain their
+existing value/place separation. Enums participate in ordinary type annotations,
+struct fields, arrays, constants, defaults and immutable statics. Only `==` and `!=`
+are supported enum operators; their [inspection semantics](memory.md#implemented-enum-inspection)
+are independent of Copy. Payloads, numeric discriminants, generics, local enums,
+custom enum destructors, matching and representation annotations are not parsed or
+accepted. These are implementation boundaries, not permanent prohibitions.

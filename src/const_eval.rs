@@ -36,6 +36,7 @@ impl Budget {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstValue {
+    Enum(crate::enums::VariantId),
     Unit,
     Aggregate { ty: Type, node: usize },
     I8(i8),
@@ -51,6 +52,7 @@ pub enum ConstValue {
 impl ConstValue {
     pub fn ty(self) -> Type {
         match self {
+            Self::Enum(v) => Type::Enum(v.nominal),
             Self::Unit => Type::Unit,
             Self::Aggregate { ty, .. } => ty,
             Self::I8(_) => Type::I8,
@@ -66,6 +68,7 @@ impl ConstValue {
     }
     pub(crate) fn ir_constant(self) -> crate::ir::Constant {
         match self {
+            Self::Enum(v) => crate::ir::Constant::Enum(v),
             Self::Unit => crate::ir::Constant::Unit,
             Self::Aggregate { .. } => unreachable!("aggregate materialization uses construction"),
             Self::Bool(b) => crate::ir::Constant::Boolean(b),
@@ -97,7 +100,7 @@ impl ConstValue {
             Self::I64(n) => i128::from(n),
             Self::U32(n) => i128::from(n),
             Self::U64(n) => i128::from(n),
-            Self::Bool(_) | Self::Unit | Self::Aggregate { .. } => {
+            Self::Enum(_) | Self::Bool(_) | Self::Unit | Self::Aggregate { .. } => {
                 return Err(error(
                     span,
                     "required length/index must have an integer result",
@@ -129,7 +132,7 @@ pub(crate) fn validate<'a>(
             .ok_or_else(|| error(e.span, "constant expression node limit exceeded (4096)"))?;
         budget.charge(e.span)?;
         match &e.kind {
-            ExprKind::Integer(_) | ExprKind::Boolean(_) => {}
+            ExprKind::Variant { .. } | ExprKind::Integer(_) | ExprKind::Boolean(_) => {}
             ExprKind::Convert { operand: e, .. }
             | ExprKind::Group(e)
             | ExprKind::Unary { operand: e, .. } => pending.push((e, depth + 1)),
@@ -443,6 +446,15 @@ impl Evaluator<'_> {
                 self.types[&e.span],
                 e.span,
             )?,
+            ExprKind::Variant { .. } => {
+                let Type::Enum(nominal) = self.types[&e.span] else {
+                    unreachable!("checked enum")
+                };
+                ConstValue::Enum(crate::enums::VariantId {
+                    nominal,
+                    index: self.selections[&e.span],
+                })
+            }
             ExprKind::Unit => ConstValue::Unit,
             ExprKind::Construct { .. } | ExprKind::Array(_) | ExprKind::Repeat { .. } => {
                 self.aggregate(e)?
@@ -509,6 +521,15 @@ fn binary(
     span: Span,
 ) -> Result<ConstValue, Diagnostic> {
     use BinaryOp::*;
+    if let (ConstValue::Enum(a), ConstValue::Enum(b)) = (a, b) {
+        if a.nominal != b.nominal || !matches!(op, Equal | NotEqual) {
+            return Err(error(
+                span,
+                "enum equality requires the exact same nominal type",
+            ));
+        }
+        return Ok(ConstValue::Bool((a == b) == (op == Equal)));
+    }
     if semantic::shift_operation(op) {
         let count = b.magnitude(span)?;
         let integer = a
@@ -641,6 +662,9 @@ fn type_check_in(
             ExprKind::Convert { destination, .. } => {
                 Some(semantic::conversion_type(destination, world.types)?)
             }
+            ExprKind::Variant { nominal, variant } => Some(Type::Enum(
+                crate::enums::resolve(nominal, variant, world.types)?.nominal,
+            )),
             ExprKind::Unit => Some(Type::Unit),
             ExprKind::Array(_) | ExprKind::Repeat { .. } => None,
             ExprKind::Construct { name, .. } => Some(semantic::type_name(name, world.types)?),
@@ -870,6 +894,11 @@ fn type_check_in(
                 let ty = context.filter(|t| t.is_integer()).unwrap_or(Type::I32);
                 semantic::literal(n, false, ty, e.span)?;
                 ty
+            }
+            ExprKind::Variant { nominal, variant } => {
+                let v = crate::enums::resolve(nominal, variant, world.types)?;
+                selections.insert(e.span, v.index);
+                Type::Enum(v.nominal)
             }
             ExprKind::Unit => Type::Unit,
             ExprKind::Boolean(_) => Type::Bool,

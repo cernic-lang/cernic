@@ -13,6 +13,7 @@ pub(crate) fn layout(ty: Type, structs: Types<'_>) -> Result<Layout, String> {
             ty if ty.is_integer() => ty.integer().expect("integer").bits() / 8,
             Type::Reference { .. } => 8,
             Type::Bool => 1,
+            Type::Enum(_) | Type::EnumObservation(_) => 4,
             _ => 0,
         };
         return Ok(Layout {

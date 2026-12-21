@@ -50,3 +50,12 @@ count error; native execution reports `shift count out of range` and aborts. Ope
 failures retain written evaluation order. Outgoing bits from a left shift are
 intentionally discarded, not arithmetic overflow. Malformed literal spellings and
 unrepresentable magnitudes are source errors, including in skipped operands.
+
+## Implemented enum diagnostics
+
+Unknown/duplicate variants, incompatible nominal identity, unavailable or unauthorized
+inspection, unsupported enum operations and exhausted variant budgets are source
+errors. Invalid unused constants/defaults/statics remain errors. Raw IR validates
+variant identity and type before native emission; an arbitrary integer encoding is
+not a valid enum. Enum indexing retains existing bounds-panic behavior and diagnostic
+category; fieldless enum comparison introduces no new runtime failure category.

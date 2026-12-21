@@ -101,3 +101,40 @@ and lexical nesting; rejected boundaries require diagnostic status 1. Existing s
 ownership, conversion, static and cleanup-budget regressions remain mandatory. The same
 fixtures run under development debug/release and MSRV configurations; finite passing
 regressions do not constitute a universal stack, resource or soundness proof.
+
+## Nominal enum evidence
+
+`tests/nominal_enums.rs` exercises declaration identity, construction, non-Copy
+inspection, explicit transfer, borrowing, exact static contracts, required values,
+defaults and repetition. A separately specified three-variant pair matrix checks
+all nine ordered pairs for both Copy choices, equality symmetry and inequality
+complement in native execution. Counters and destructor traces establish operand
+order, exactly-once evaluation, pre-RHS capture, cleanup and bounds-failure precedence.
+
+`tests/enum_ir.rs` contains hand-built valid and malformed IR for construction,
+private observations, nominal mismatch, fabrication, unavailable values, duplicate
+consumption, initialization, descriptor validity, aggregate/static substitution and
+variant bounds. It also mutates checked IR for integration cases; that is distinct
+from an independent reference-machine oracle. `tests/enum_native.rs` independently
+specifies mixed-width object bytes, enum offsets/alignment, array strides, padding,
+read-only sections and relocations, then executes full-width and enum-reference reads.
+
+`tests/enum_limits.rs` drives real compiler executables for exact variant boundaries,
+materialization/component/instruction limits, padded static storage at 1 MiB, and
+combined enum paths, calls, defaults, repetition, runtime indexing and lexical scopes.
+The same fixtures run in development debug/release and MSRV tests. Existing stack,
+cleanup-expansion, checked-destination and native panic regressions remain mandatory.
+The standalone smoke inventory includes `nominal_enums` and totals 30 examples.
+Passing finite regressions is not a general soundness, stack or resource proof;
+hosted verification remains a separate gate.
+
+Local Windows verification for v0.21 passed production formatting, strict Clippy and
+all 504 tests under Rust 1.99.1 debug/release and Rust 1.97.0 debug. The 37 added test
+functions comprise 17 source/CLI, seven independent IR, three native representation,
+six resource/stack, two cleanup traces and two internal accounting/encoding tests.
+The unchanged laboratory passed formatting, strict Clippy and all 170 tests per
+profile. All 30 Windows smoke examples passed; the enum and exact README examples
+returned 42. Linux smoke syntax passed, but local WSL lacks Rust/Cargo and `cc`, so
+Linux native execution and hosted v0.21 CI are not claimed. The parser stack regression
+and discarded enum-result correction are recorded in the compiler notes and retained
+regressions; release approval still requires independent review and hosted verification.

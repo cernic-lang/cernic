@@ -727,6 +727,7 @@ fn independent_bitwise_operands_results_and_definitions_are_checked() {
     }
     let mut p = base();
     p.structs.push(cernic::semantic::StructType {
+        variants: None,
         name: "P".into(),
         fields: vec![("x".into(), Type::I32)],
         copy: true,
@@ -761,12 +762,14 @@ fn independent_aggregate_materialization_requires_exact_complete_owned_values() 
     let mut p = base();
     p.structs = vec![
         StructType {
+            variants: None,
             name: "P".into(),
             fields: vec![("u".into(), Type::Unit), ("x".into(), Type::I64)],
             copy: false,
             destructor: None,
         },
         StructType {
+            variants: None,
             name: "Q".into(),
             fields: vec![("u".into(), Type::Unit), ("x".into(), Type::I64)],
             copy: false,

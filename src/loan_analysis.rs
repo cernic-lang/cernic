@@ -400,7 +400,7 @@ pub(crate) fn analyze(
     facts: &binding_analysis::Analysis,
 ) -> Result<(), Diagnostic> {
     let authorized;
-    let f = if f.accesses.is_empty() {
+    let f = if f.accesses.is_empty() && !crate::enums::has_observations(f) {
         f
     } else {
         authorized = crate::indexed::authorization(f);

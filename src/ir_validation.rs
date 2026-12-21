@@ -73,7 +73,10 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
             )?;
         }
         require(type_names.insert(&structure.name), "duplicate nominal type")?;
-        require(!structure.fields.is_empty(), "empty struct")?;
+        require(
+            structure.variants.is_some() || !structure.fields.is_empty(),
+            "empty struct",
+        )?;
         let mut fields = HashSet::new();
         for (name, ty) in &structure.fields {
             require(fields.insert(name), "duplicate field")?;
@@ -102,12 +105,7 @@ fn validate_function(
     capabilities: &crate::aggregate::Capabilities,
 ) -> Result<(), ValidationError> {
     require(f.entry.0 < f.blocks.len(), "invalid entry block")?;
-    for ty in f
-        .parameters
-        .iter()
-        .chain(std::iter::once(&f.result))
-        .chain(f.places.iter().map(|p| &p.ty))
-    {
+    for ty in f.parameters.iter().chain(std::iter::once(&f.result)) {
         require(
             program.types().valid(*ty),
             "invalid nominal type or array identity",
@@ -127,6 +125,17 @@ fn validate_function(
     }
     let mut parameter_places = HashSet::new();
     for place in &f.places {
+        if let Type::EnumObservation(n) = place.ty {
+            require(
+                place.kind == PlaceKind::Internal && program.types().valid(Type::Enum(n)),
+                "invalid place type or exposed enum observation",
+            )?;
+        } else {
+            require(
+                program.types().valid(place.ty),
+                "invalid nominal type or array identity",
+            )?;
+        }
         require(place.scope < f.scopes.len(), "invalid place scope")?;
         if let PlaceKind::Parameter(i) = place.kind {
             require(
@@ -192,6 +201,45 @@ fn validate_function(
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::EnumObserve(source) => {
+                    use crate::enums::ObservationSource as S;
+                    let selected = match **source {
+                        S::Value(v) => value_type(v)?,
+                        S::Place { place, field } => crate::semantic::projected_type(
+                            place_type(place)?,
+                            field,
+                            program.types(),
+                        )
+                        .map_err(|s| ValidationError(s.into()))?,
+                        S::Reference { reference, field } => {
+                            let ty = place_type(reference)?.referent().ok_or_else(|| {
+                                ValidationError(
+                                    "enum observation requires reference descriptor".into(),
+                                )
+                            })?;
+                            crate::semantic::projected_type(ty, field, program.types())
+                                .map_err(|s| ValidationError(s.into()))?
+                        }
+                        S::Indexed(id) => {
+                            f.accesses
+                                .get(id.0)
+                                .ok_or_else(|| {
+                                    ValidationError("invalid indexed observation identity".into())
+                                })?
+                                .shape(f, program.types())
+                                .map_err(ValidationError)?
+                                .0
+                        }
+                    };
+                    let Type::Enum(n) = selected else {
+                        return Err(ValidationError("observation requires an enum value".into()));
+                    };
+                    require(
+                        program.types().valid(selected),
+                        "invalid enum observation identity",
+                    )?;
+                    Some(Type::EnumObservation(n))
+                }
                 InstructionKind::BeginIndexed(id)
                 | InstructionKind::ReadIndexed(id)
                 | InstructionKind::ProtectIndexed(id)
@@ -219,7 +267,9 @@ fn validate_function(
                                 "runtime-indexed extraction requires Copy",
                             )?;
                             require(
-                                root.kind != PlaceKind::Receiver || !selected.is_aggregate(),
+                                root.kind != PlaceKind::Receiver
+                                    || (!selected.is_aggregate()
+                                        && !matches!(selected, Type::Enum(_))),
                                 "restricted receiver indexed extraction",
                             )?;
                             Some(selected)
@@ -235,7 +285,9 @@ fn validate_function(
                                 "indexed write requires mutable owner or exclusive reference",
                             )?;
                             require(
-                                !selected.is_aggregate() && selected.referent().is_none(),
+                                !selected.is_aggregate()
+                                    && !matches!(selected, Type::Enum(_))
+                                    && selected.referent().is_none(),
                                 "indexed assignment requires primitive subobject",
                             )?;
                             if let InstructionKind::WriteIndexed { value, .. } = instruction.kind {
@@ -362,7 +414,11 @@ fn validate_function(
                         !field.is_empty()
                             && !matches!(
                                 ty,
-                                Type::Struct(_) | Type::Array(_) | Type::Reference { .. }
+                                Type::Struct(_)
+                                    | Type::Enum(_)
+                                    | Type::EnumObservation(_)
+                                    | Type::Array(_)
+                                    | Type::Reference { .. }
                             ),
                         "aggregate-field replacement is unsupported",
                     )?;
@@ -478,6 +534,9 @@ fn validate_function(
                     let ty =
                         result.ok_or_else(|| ValidationError("constant has no result".into()))?;
                     let valid = match (*constant, ty) {
+                        (Constant::Enum(v), Type::Enum(n)) => {
+                            v.nominal == n && v.valid(program.types())
+                        }
                         (Constant::Integer(n), ty) => ty.integer().is_some_and(|i| i.contains(n)),
                         (Constant::Boolean(_), Type::Bool) | (Constant::Unit, Type::Unit) => true,
                         _ => false,
@@ -508,6 +567,10 @@ fn validate_function(
                         .get(*nominal)
                         .ok_or_else(|| ValidationError("invalid nominal type".into()))?;
                     require(
+                        structure.variants.is_none(),
+                        "struct construction cannot fabricate an enum",
+                    )?;
+                    require(
                         fields.len() == structure.fields.len(),
                         "incomplete aggregate construction",
                     )?;
@@ -528,7 +591,8 @@ fn validate_function(
                         "non-Copy aggregate field extraction is unsupported",
                     )?;
                     require(
-                        f.places[owner.0].kind != PlaceKind::Receiver || !ty.is_aggregate(),
+                        f.places[owner.0].kind != PlaceKind::Receiver
+                            || (!ty.is_aggregate() && !matches!(ty, Type::Enum(_))),
                         "restricted receiver permits only primitive field inspection",
                     )?;
                     Some(ty)
@@ -597,7 +661,8 @@ fn validate_function(
                     require(ty == value_type(*right)?, "binary operand type mismatch")?;
                     let equality = matches!(op, BinaryOp::Eq | BinaryOp::Ne);
                     require(
-                        ty.is_integer() || (equality && ty == Type::Bool),
+                        ty.is_integer()
+                            || (equality && matches!(ty, Type::Bool | Type::EnumObservation(_))),
                         "invalid binary operand type",
                     )?;
                     Some(
@@ -648,6 +713,10 @@ fn validate_function(
                 "instruction result type/presence mismatch",
             )?;
             let operands: Vec<ValueId> = match &instruction.kind {
+                InstructionKind::EnumObserve(source) => match **source {
+                    crate::enums::ObservationSource::Value(v) => vec![v],
+                    _ => vec![],
+                },
                 InstructionKind::Store { value, .. }
                 | InstructionKind::Initialize { value, .. }
                 | InstructionKind::Replace { value, .. } => vec![*value],
@@ -742,7 +811,7 @@ fn reference_target(
         .map_err(|e| ValidationError(e.into()))?;
     require(
         if write {
-            !ty.is_aggregate()
+            !ty.is_aggregate() && !matches!(ty, Type::Enum(_))
         } else {
             capabilities.get(ty).copy
         },

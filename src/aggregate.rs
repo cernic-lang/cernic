@@ -103,19 +103,27 @@ pub(crate) struct Types<'a> {
 impl Types<'_> {
     pub fn index(self, ty: Type) -> Option<usize> {
         match ty {
-            Type::Struct(n) => Some(n),
+            Type::Struct(n) | Type::Enum(n) => Some(n),
             Type::Array(n) => Some(self.structs.len() + n),
             _ => None,
         }
     }
     pub fn all(self) -> impl Iterator<Item = Type> {
         (0..self.structs.len())
-            .map(Type::Struct)
+            .map(|n| {
+                if self.structs[n].variants.is_some() {
+                    Type::Enum(n)
+                } else {
+                    Type::Struct(n)
+                }
+            })
             .chain((0..self.arrays.len()).map(Type::Array))
     }
     pub fn valid(self, ty: Type) -> bool {
         match ty.referent().unwrap_or(ty) {
-            Type::Struct(n) => n < self.structs.len(),
+            Type::Struct(n) => self.structs.get(n).is_some_and(|s| s.variants.is_none()),
+            Type::Enum(n) => self.structs.get(n).is_some_and(|s| s.variants.is_some()),
+            Type::EnumObservation(_) => false,
             Type::Array(n) => n < self.arrays.len(),
             _ => true,
         }
@@ -141,6 +149,7 @@ pub(crate) fn validate_graph(types: Types<'_>) -> Result<Vec<Shape>, (usize, Str
             "aggregate type table resource limit exceeded (4096)".into(),
         ));
     }
+    crate::enums::validate(types)?;
     let mut canonical = std::collections::HashSet::new();
     for (index, a) in types.arrays.iter().enumerate() {
         if !canonical.insert((a.element, a.length)) {
@@ -179,6 +188,16 @@ pub(crate) fn validate_graph(types: Types<'_>) -> Result<Vec<Shape>, (usize, Str
                 subobjects: 1,
             });
         };
+        if matches!(ty, Type::Enum(_)) {
+            let shape = Shape {
+                depth: 0,
+                components: 1,
+                subobjects: 1,
+            };
+            shapes[id] = shape;
+            state[id] = 2;
+            return Ok(shape);
+        }
         if state[id] == 1 {
             return Err((id, "recursive by-value type dependency".into()));
         }
@@ -288,10 +307,15 @@ pub(crate) struct Capabilities {
 impl Capabilities {
     pub fn get(&self, ty: Type) -> TypeCapabilities {
         match ty {
-            Type::Struct(n) => self.aggregates[n],
+            Type::Struct(n) | Type::Enum(n) => self.aggregates[n],
             Type::Array(n) => self.aggregates[self.nominal_count + n],
             Type::Reference { mutable, .. } => TypeCapabilities {
                 copy: !mutable,
+                needs_drop: false,
+                materialize: false,
+            },
+            Type::EnumObservation(_) => TypeCapabilities {
+                copy: true,
                 needs_drop: false,
                 materialize: false,
             },
@@ -356,6 +380,11 @@ impl Capabilities {
                 return Ok(caps);
             }
             let caps = match ty {
+                Type::Enum(n) => TypeCapabilities {
+                    copy: types.structs[n].copy,
+                    needs_drop: false,
+                    materialize: true,
+                },
                 Type::Array(n) => {
                     let a = types.arrays[n];
                     let child = visit(a.element, types, memo)?;

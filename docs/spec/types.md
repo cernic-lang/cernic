@@ -78,6 +78,27 @@ implicit defaulting based solely on a field type having defaults. See the
 Optional types remain deferred, including implementation of the accepted absent-default
 exception; the accepted contract above is unchanged.
 
+## Implemented fieldless nominal enums (v0.21)
+
+Module-level enums have one or more unique fieldless variants. `E::Variant` constructs
+a fresh value with exact declaration and variant identity. Separate declarations
+remain incompatible even with identical variant names and private native tags.
+Variants belong to their enum's namespace, not the module value namespace; local
+value shadowing does not redirect qualified type resolution. Forward declarations
+are supported. Struct and enum names share the nominal namespace.
+
+Ordinary enums are non-Copy; `copy enum` explicitly opts in. All fieldless variants
+are eligible for constant materialization independently of Copy. Enum equality and
+inequality inspect variant identity without consuming an existing owner; they return
+bool and require exact nominal compatibility. They add no numeric operations,
+ordering, integer conversions, truthiness or implicit default variant.
+
+Payloads, matching/exhaustiveness, explicit numeric mappings, representation controls,
+custom enum destructors, generic and empty enums, Optional and Result remain deferred.
+The accepted sum-type contracts above continue to govern future implementation.
+See [syntax](syntax.md#fieldless-enum-subset-v021) and
+[inspection authorization](memory.md#implemented-enum-inspection).
+
 ## Optional values
 
 Ordinary safe values, references and owning indirection are non-nullable. Optional is an ordinary generic ADT with absent and present alternatives; zero, false, empty and NaN can all be present. Nested states stay distinct. Contextual construction and injection follow [compatibility](compatibility.md#approved-adaptation); an absence literal means the outermost expected Optional's absence and needs context.

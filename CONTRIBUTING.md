@@ -74,7 +74,7 @@ cargo +1.97.0 test --locked --all-targets
 
 Do not regenerate lockfiles or change the documented minimum to hide failures. Minimum-version discrepancies require operator review.
 
-The primary smoke scripts build the compiler, check `cernic 0.20.0`, compile all twenty-nine examples into temporary directories and directly execute each output. Factorial returns 120, gcd returns 21, and the others (including destruction, cleanup, borrowing, reborrowing borrowed returns, field borrowing and projected returns) return 42. Native destructor trace tests run through the existing production debug/release and MSRV jobs; instrumentation is unavailable in production compiler commands. To run the same Windows smoke check in PowerShell:
+The primary smoke scripts build the compiler, check `cernic 0.21.0`, compile all thirty examples into temporary directories and directly execute each output. Factorial returns 120, gcd returns 21, and the others (including destruction, cleanup, borrowing, reborrowing borrowed returns, field borrowing and projected returns) return 42. Native destructor trace tests run through the existing production debug/release and MSRV jobs; instrumentation is unavailable in production compiler commands. To run the same Windows smoke check in PowerShell:
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.99.1-x86_64-pc-windows-msvc'

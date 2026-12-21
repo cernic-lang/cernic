@@ -117,3 +117,18 @@ calls and control flow. A left failure prevents count execution; a count-express
 failure precedes shift validation. Neither a zero left value nor an optimizer-known
 result permits suppressing required operand effects. Existing logical short-circuiting,
 zero-count repetition nonexecution and abort-only panic behavior remain unchanged.
+
+## Implemented enum comparison execution
+
+Enum equality/inequality evaluates the left operand exactly once and captures its
+variant before evaluating the right operand exactly once. Later effects, including
+an explicit move of the left owner in the RHS, cannot alter that captured observation.
+Inspection alone does not consume or vacate a place. Fresh variant/call-result owners
+retain ordinary transfer and full-expression boundaries; observing a fresh non-Copy
+result completes that temporary's consumption without creating another enum owner.
+
+Short-circuiting retains existing selective execution. Enum runtime-index inspection
+checks selection before loading and before evaluating the RHS. Bounds failure is the
+existing abort-only panic, with no promised remaining cleanup. Enum leaves require no
+runtime destructor, but movement/drop still changes occupancy and enum-containing
+aggregates retain the cleanup order of their other components.

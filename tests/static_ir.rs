@@ -131,12 +131,14 @@ fn aggregate() -> Program {
     p.functions.clear();
     p.structs = vec![
         cernic::semantic::StructType {
+            variants: None,
             copy: false,
             destructor: None,
             name: "P".into(),
             fields: vec![("x".into(), Type::I32)],
         },
         cernic::semantic::StructType {
+            variants: None,
             copy: false,
             destructor: None,
             name: "Q".into(),
@@ -234,6 +236,7 @@ fn independent_static_resource_limits_reject_before_native_expansion() {
     deep.functions.clear();
     deep.structs = (0..65)
         .map(|id| cernic::semantic::StructType {
+            variants: None,
             copy: false,
             destructor: None,
             name: format!("S{id}"),

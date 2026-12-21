@@ -88,6 +88,12 @@ impl Formation<'_> {
         for work in [self.out.structs.len(), self.out.arrays.len()]
             .into_iter()
             .chain(self.out.structs.iter().map(|s| s.fields.len()))
+            .chain(
+                self.out
+                    .structs
+                    .iter()
+                    .map(|s| s.variants.as_ref().map_or(0, Vec::len)),
+            )
         {
             constant_values::charge(
                 &mut self.formation_work,
@@ -218,6 +224,13 @@ impl Discovery<'_> {
         }
         let mut pending = vec![e];
         while let Some(e) = pending.pop() {
+            if let ExprKind::Variant { nominal: name, .. } = &e.kind {
+                let id = self
+                    .nominal
+                    .get(&name.text)
+                    .ok_or_else(|| error(name.span, "unknown enum type"))?;
+                self.edge(edges, self.constant_count + id, name.span)?;
+            }
             if let ExprKind::Construct { name, fields } = &e.kind {
                 let id = self
                     .nominal
@@ -275,6 +288,24 @@ pub(crate) fn evaluate(
             "aggregate type table resource limit exceeded (4096)",
         ));
     }
+    let mut variant_total = 0;
+    for declaration in &p.structs {
+        if let Some(variants) = &declaration.variants {
+            if variants.is_empty() || variants.len() > crate::enums::MAX_VARIANTS {
+                return Err(error(
+                    declaration.name.span,
+                    "enum variant count must be in 1..=4096",
+                ));
+            }
+            constant_values::charge(
+                &mut variant_total,
+                variants.len(),
+                crate::enums::MAX_TOTAL_VARIANTS,
+                declaration.name.span,
+                "cumulative enum variant declarations",
+            )?;
+        }
+    }
     let mut nominal = HashMap::new();
     let mut structs = Vec::new();
     for declaration in &p.structs {
@@ -287,16 +318,20 @@ pub(crate) fn evaluate(
         {
             return Err(error(
                 declaration.name.span,
-                "duplicate or reserved struct name",
+                "duplicate or reserved nominal type name",
             ));
         }
-        if declaration.fields.is_empty() {
+        if declaration.fields.is_empty() && declaration.variants.is_none() {
             return Err(error(
                 declaration.name.span,
                 "empty structs are unsupported",
             ));
         }
         structs.push(StructType {
+            variants: declaration
+                .variants
+                .as_ref()
+                .map(|v| v.iter().map(|n| n.text.clone()).collect()),
             copy: declaration.copy,
             destructor: None,
             name: declaration.name.text.clone(),
@@ -326,6 +361,12 @@ pub(crate) fn evaluate(
                     },
                 )
             })?;
+            if structs[*s].variants.is_some() {
+                return Err(error(
+                    target.span,
+                    "custom enum destructors are unsupported",
+                ));
+            }
             if structs[*s].destructor.replace(id).is_some() {
                 return Err(error(target.span, "duplicate destructor declaration"));
             }

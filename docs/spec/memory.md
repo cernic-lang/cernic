@@ -175,7 +175,7 @@ exclusive permission, region, pointer arithmetic or broader temporary lifetime.
 
 ## Implemented runtime-index authorization
 
-Runtime indexing reads only Copy selected values and writes only the established primitive
+Runtime indexing extracts only Copy selected values by value and writes only the established primitive
 subobject subset. A dynamic access conservatively authorizes the region before its first
 runtime index. Known nominal fields and constant-index prefixes retain disjointness; suffix
 precision after a runtime index is deferred. Distinct runtime expressions are never assumed
@@ -188,3 +188,26 @@ It captures no address until selection completes. Subsequent RHS protection uses
 region and retains the exact native destination until one matching write. Compatible reads
 remain allowed; conflicting access and invalidation remain rejected. These are implementation
 boundaries, not changes to the structural Copy or general reservation contracts.
+
+## Implemented enum inspection
+
+Fieldless enum owners follow existing initialization, movement, whole replacement,
+explicit destruction and scope rules. Named enums require explicit Copy opt-in;
+arrays derive Copy from the element even at length zero. Trivial representation or
+absence of destruction does not grant Copy. Explicit move/drop vacates Copy bindings
+too. Enum-containing aggregates retain other components' destruction obligations.
+
+Equality/inequality may observe an initialized enum owner, selected enum subobject,
+or authorized enum reference without extracting an owned value. This read requires
+ordinary loan, descriptor-state, destination-protection and retained-parent authority.
+Checked runtime-index inspection retains the existing conservative array region and
+bounds checks; it is an exception to Copy-only *value extraction*, not an additional
+ownership operation. Destructor receivers may inspect enum fields for comparison,
+but cannot extract even a Copy enum value through this restricted receiver capability.
+
+The observation is a private comparison snapshot, not an enum owner or a loan that
+extends the source lifetime. Ordinary reads through references/projections still
+require Copy. Shared/exclusive enum borrowing, projected reborrows, exact return
+contracts and shared static origins reuse existing authorization. Whole local enum
+replacement is supported; replacement of enum subobjects or through references,
+persistent runtime-indexed borrowing and partial ownership remain deferred.

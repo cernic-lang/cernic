@@ -76,6 +76,7 @@ Executable builds require a parameterless `main` returning `i32` or `unit`. Chec
 - **Ownership and borrowing:** explicit movement, verified structural Copy, shared and exclusive references, field/index-sensitive loans and exact borrowed-return contracts.
 - **Resource management:** custom destructors, deterministic scope cleanup and checked replacement; panic is abort-only.
 - **Aggregates:** nested nominal structs, fixed arrays, explicit field defaults, Copy-based repetition and bounds-checked runtime indexing.
+- **Enums:** fieldless nominal variants, explicit Copy opt-in and non-consuming equality; see [nominal enums](examples/nominal_enums.cernic).
 - **Compile-time values:** bounded required evaluation, named constants, aggregate projections, assertions and fresh materialization of eligible non-Copy values.
 - **Immutable statics:** required initialization, persistent storage, shared borrowing and exact static-origin reference returns.
 - **Native execution:** standalone Windows/Linux executables and relocatable objects through Cranelift.
@@ -84,7 +85,7 @@ The [supported syntax](docs/spec/syntax.md#implemented-frontend-subset) and [com
 
 ## Project status
 
-**Current compiler version: v0.20.0.** Cernic is experimental and actively developed. Syntax and compiler interfaces may change.
+**Current compiler version: v0.21.0.** Cernic is experimental and actively developed. Syntax and compiler interfaces may change.
 
 The [roadmap](ROADMAP.md) records priorities, [open questions](docs/open-questions.md) records unresolved design work, and [GitHub releases](https://github.com/cernic-lang/cernic/releases) preserve release history. Cernic's own implementation forbids unsafe Rust; this is not a general proof of language or dependency safety.
 
