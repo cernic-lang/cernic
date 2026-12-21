@@ -1140,6 +1140,24 @@ fn lower_function(
                         }
                     })
                 }
+                ir::InstructionKind::Binary {
+                    op: op @ (ir::BinaryOp::ShiftLeft | ir::BinaryOp::ShiftRight),
+                    left,
+                    right,
+                } => Some(shift(
+                    &mut b,
+                    module,
+                    runtime,
+                    (
+                        *op,
+                        get(*left)?.0,
+                        get(*right)?.0,
+                        payload(*left)?,
+                        payload(*right)?,
+                    ),
+                    source,
+                    instruction.span,
+                )?),
                 ir::InstructionKind::Binary { op, left, right } => {
                     let a = payload(*left)?;
                     let c = payload(*right)?;
@@ -1218,6 +1236,53 @@ fn lower_function(
         .define_function(id, &mut ctx)
         .map_err(|e| format!("backend compilation failed in '{}': {e}", f.name))?;
     Ok(())
+}
+
+// Count checks use the full source value before adapting to a machine count.
+fn shift(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    runtime: &Runtime,
+    operands: (ir::BinaryOp, Type, Type, cl::Value, cl::Value),
+    source: &Source,
+    span: Span,
+) -> Result<cl::Value, String> {
+    let (op, ty, count_ty, value, count) = operands;
+    let width = ty.integer().expect("validated shift left operand").bits();
+    let count = if count_ty.integer().expect("validated shift count").bits() < 64 {
+        if count_ty.signed() {
+            b.ins().sextend(types::I64, count)
+        } else {
+            b.ins().uextend(types::I64, count)
+        }
+    } else {
+        count
+    };
+    // Unsigned comparison also rejects every sign-extended negative count.
+    let invalid = b
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, count, i64::from(width));
+    panic_if(
+        b,
+        module,
+        runtime,
+        invalid,
+        source,
+        span,
+        "shift count out of range",
+    )?;
+    let count = if width < 64 {
+        b.ins().ireduce(machine_type(ty).expect("integer"), count)
+    } else {
+        count
+    };
+    Ok(if op == ir::BinaryOp::ShiftLeft {
+        b.ins().ishl(value, count)
+    } else if ty.signed() {
+        b.ins().sshr(value, count)
+    } else {
+        b.ins().ushr(value, count)
+    })
 }
 
 // Comparisons use the source's mathematical signedness before any reduction.

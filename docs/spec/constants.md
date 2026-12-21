@@ -34,7 +34,7 @@ Typed integer arguments use evaluated value/type identity; direct parameters and
 
 ## Implemented required evaluation (v0.13)
 
-The compiler implements the required subset for `[T; expression]`, `place[expression]` and indexed `from parameter[expression]` paths. These use the existing expression parser, precedence and source spans. A shared evaluator accepts integer/Boolean literals, grouping, unary `-`/`!`, arithmetic `+ - * / %`, equality/comparisons and `&&`/`||`. Runtime binding names, calls, borrowing, dereferencing, movement, aggregate construction/projection and binding-dependent `.len` are ineligible, even in skipped logical operands. Version 0.14 adds the named constants, assertions and non-shift bitwise operations below; v0.15 adds eligible aggregate construction, projections and repetition. Version 0.19 adds explicit integer policy conversions. Constant functions, general casts, shifts and broader queries remain future capabilities; this implementation boundary does not narrow the accepted contract above.
+The compiler implements the required subset for `[T; expression]`, `place[expression]` and indexed `from parameter[expression]` paths. These use the existing expression parser, precedence and source spans. A shared evaluator accepts integer/Boolean literals, grouping, unary `-`/`!`, arithmetic `+ - * / %`, equality/comparisons and `&&`/`||`. Runtime binding names, calls, borrowing, dereferencing, movement, aggregate construction/projection and binding-dependent `.len` are ineligible, even in skipped logical operands. Version 0.14 adds the named constants, assertions and non-shift bitwise operations below; v0.15 adds eligible aggregate construction, projections and repetition. Version 0.19 adds explicit integer policy conversions; v0.20 adds checked-count shifts and extended integer literals. Constant functions, general casts and broader queries remain future capabilities; this implementation boundary does not narrow the accepted contract above.
 
 All three integer contexts supply **no expected integer type**. Ordinary literal defaulting therefore gives expressions containing only unconstrained integer literals `i32`; no implicit `u64` context or promotion is introduced. Named constants introduced in v0.14 contribute their established declared types. The evaluator represents all eight fixed-width integer types and `bool` distinctly; direct typed fixtures cover wider/unsigned values and lossless adaptation, now also expressible through named constants. Operators validate their exact intermediate types before any widening. Checked fixed-width overflow/underflow, zero divisors, signed minimum negation and minimum / -1 fail through source diagnostics. Minimum % -1 is zero; signed division truncates toward zero and remainder follows its sign rule. Negative intermediate values are valid, for example `(2 - 4) + 6`. Final values must be integers, nonnegative and representable internally; array expansion limits and per-step index bounds are then checked. Boolean results are rejected, never converted to integers.
 
@@ -284,3 +284,22 @@ avoid a range failure, but cannot hide an unknown name, cycle, invalid type or
 unsupported operation. Every conversion node/visit uses existing parsing, expression
 and cumulative evaluation budgets. Final length/index suitability and canonical
 numeric region identity are unchanged.
+
+## Required shifts and extended literals (v0.20)
+
+Required expressions share the ordinary literal spelling, magnitude, contextual
+left typing and independent count rules. Shifts retain the exact left width before
+any result widening. A selected negative or oversized count is a source diagnostic;
+left-shift bit loss is valid. Both operands remain subject to complete static typing
+and conservative prerequisite discovery, even when logical short-circuiting skips
+execution. A skipped well-typed invalid count does not execute; an unresolved name,
+ineligible call or invalid literal remains invalid.
+
+This applies to constants, defaults, statics, lengths, required indices, repetition
+counts, assertions and exact indexed return contracts. Numeric results retain
+canonical type/region identity independently of spelling or expression identity.
+A failed required index never falls back to runtime evaluation; a binding-dependent
+index keeps ordinary checked runtime behavior. Shift nodes use existing parsing,
+static-visit, executed-visit and cumulative evaluation charges. Literal decoding is
+linear in the written token with checked u64 magnitude storage; no normalized digit
+buffer, arbitrary-precision allocation or separate digit-count cap is introduced.

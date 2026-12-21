@@ -51,6 +51,9 @@ jobs:
         run: ./.github/scripts/prepare-windows.ps1
       - name: Prepare Linux toolchain and native linker
         if: runner.os == 'Linux'
+        env:
+          # Disposable Primary Linux VM only; MSRV remains the unchanged control.
+          CERNIC_CI_CONTAIN_CORES: '1'
         run: bash .github/scripts/prepare-linux.sh
       - name: Production formatting
         run: cargo fmt --all -- --check

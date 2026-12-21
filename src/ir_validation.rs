@@ -579,6 +579,19 @@ fn validate_function(
                     )?;
                     Some(ty)
                 }
+                InstructionKind::Binary {
+                    op: BinaryOp::ShiftLeft | BinaryOp::ShiftRight,
+                    left,
+                    right,
+                } => {
+                    let ty = value_type(*left)?;
+                    require(ty.is_integer(), "shift left operand must be an integer")?;
+                    require(
+                        value_type(*right)?.is_integer(),
+                        "shift count must be an integer",
+                    )?;
+                    Some(ty)
+                }
                 InstructionKind::Binary { op, left, right } => {
                     let ty = value_type(*left)?;
                     require(ty == value_type(*right)?, "binary operand type mismatch")?;

@@ -220,10 +220,11 @@ fn bitwise_precedence_strict_types_and_result_adaptation() {
         ),
         ("const A:u32=15;const C:u64=A|4294967296;", "out of range"),
         ("const A:i32=1|2==3;", "integer operands"),
-        ("const A:i32=1<<2;", "expected expression"),
+        ("const A:i32=1>>>2;", "expected expression"),
     ] {
         rejects(text, reason);
     }
+    accepts("const A:i32=1<<2;const_assert(A==4);");
     accepts(
         "fn f()->i32{var x:i32=12;let r:&mut i32=&mut x;*r=*r&10;let q:&i32=&x;if (*q&8)==8&&true{return x;}return 0;}",
     );

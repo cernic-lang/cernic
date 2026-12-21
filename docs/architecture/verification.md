@@ -74,3 +74,30 @@ and narrow receiver payloads. Executable nesting fixtures run with actual debug,
 release and MSRV compilers; invalid fixtures require diagnostic rejection/status 1.
 Existing ownership, stack, indexing and cleanup-budget regressions remain required.
 Shared metadata is an engineering choice, not an independent correctness proof.
+
+## Shift and literal evidence
+
+`tests/bitwise_shifts.rs` covers all 64 left/count type pairs and both operators in
+required and native execution. A separate arithmetic oracle uses modular multiplication
+and Euclidean division. All i8/u8/i16/u16 values and valid counts are enumerated against
+the implementation helper (4,202,496 cases); this is not exhaustive native execution.
+Full-width native comparisons cover every valid 32/64-bit count for boundary/pattern
+values before returning a small process status. Invalid counts include negative minima,
+width boundaries and full-width maxima; tests require the intended panic diagnostic
+and platform status, not merely a failing process.
+
+`tests/integer_literals.rs` checks source spelling/spans, malformed complete candidates,
+each radix at every integer range, signed minima, contextual/default typing and long
+zero/separator sequences. `tests/shift_ir.rs` rejects noninteger, missing, undefined,
+cross-block and incorrectly typed operands/results and exercises destination inspection
+exhaustion. `tests/shift_native.rs` independently specifies object bytes, alignment,
+read-only designation and relocations, then executes static-reference loads.
+
+Native destructor traces observe left/count order, failures, exactly-once execution
+and narrow receiver values. Budget tests cover static/executed visits, raw shifts in
+zero-count validation arms and compilation-wide exhaustion. Actual CLI fixtures combine
+shifts with long projection paths, defaults/statics, repetition, calls, runtime indexing
+and lexical nesting; rejected boundaries require diagnostic status 1. Existing stack,
+ownership, conversion, static and cleanup-budget regressions remain mandatory. The same
+fixtures run under development debug/release and MSRV configurations; finite passing
+regressions do not constitute a universal stack, resource or soundness proof.

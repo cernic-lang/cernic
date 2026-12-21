@@ -1080,7 +1080,9 @@ impl Checker<'_> {
             } => Ok(Some(Type::Bool)),
             ExprKind::Unary { operand, .. } => self.established(operand),
             ExprKind::Binary { op, left, right } => {
-                if integer_operation(*op) {
+                if shift_operation(*op) {
+                    self.established(left)
+                } else if integer_operation(*op) {
                     established_operands(
                         *op,
                         self.established(left)?,
@@ -1341,6 +1343,9 @@ impl Checker<'_> {
         }
         let ty = match &expr.kind {
             ExprKind::Convert { .. } => self.conversion_expression(expr),
+            ExprKind::Binary { op, .. } if shift_operation(*op) => {
+                self.shift_expression(expr, context)
+            }
             ExprKind::Call { .. } => self.call_expression(expr),
             ExprKind::Binary {
                 op: BinaryOp::ShortCircuitAnd | BinaryOp::ShortCircuitOr,
@@ -1486,6 +1491,22 @@ impl Checker<'_> {
         self.expected(left, Type::Bool, "Boolean operator requires bool")?;
         self.expected(right, Type::Bool, "Boolean operator requires bool")?;
         Ok(Type::Bool)
+    }
+    fn shift_expression(&mut self, expr: &Expr, context: Option<Type>) -> Result<Type, Diagnostic> {
+        let ExprKind::Binary { left, right, .. } = &expr.kind else {
+            unreachable!()
+        };
+        let left_context = self
+            .established(left)?
+            .or(context.filter(|t| t.is_integer()));
+        let ty = self.expression(left, left_context)?;
+        if !ty.is_integer() {
+            return Err(error(left.span, "shift left operand must be an integer"));
+        }
+        if !self.expression(right, None)?.is_integer() {
+            return Err(error(right.span, "shift count must be an integer"));
+        }
+        Ok(ty)
     }
     fn binary_expression(
         &mut self,
@@ -1794,11 +1815,17 @@ impl Checker<'_> {
     }
 }
 
+pub(crate) fn shift_operation(op: BinaryOp) -> bool {
+    matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight)
+}
+
 /// Binary operators whose result retains the resolved integer operand type.
 pub(crate) fn integer_operation(op: BinaryOp) -> bool {
     matches!(
         op,
-        BinaryOp::BitAnd
+        BinaryOp::ShiftLeft
+            | BinaryOp::ShiftRight
+            | BinaryOp::BitAnd
             | BinaryOp::BitOr
             | BinaryOp::BitXor
             | BinaryOp::Add
@@ -1840,11 +1867,9 @@ pub(crate) fn literal(
     } else {
         integer.max()
     } as u64;
-    // Decimal accumulation is checked; arbitrarily long source literals cannot overflow Rust.
-    let magnitude = digits.bytes().try_fold(0u64, |n, d| {
-        n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
-    });
-    if magnitude.is_none_or(|n| n > max) {
+    let magnitude =
+        crate::integer::literal_magnitude(digits).map_err(|m| error(span, m.message()))?;
+    if magnitude > max {
         Err(error(
             span,
             format!("integer literal is out of range for {ty}"),

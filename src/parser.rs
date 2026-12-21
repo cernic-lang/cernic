@@ -811,11 +811,13 @@ fn binary(kind: Kind) -> Option<(BinaryOp, u8)> {
         Kind::Le => (LessEqual, 6),
         Kind::Gt => (Greater, 6),
         Kind::Ge => (GreaterEqual, 6),
-        Kind::Plus => (Add, 7),
-        Kind::Minus => (Subtract, 7),
-        Kind::Star => (Multiply, 8),
-        Kind::Slash => (Divide, 8),
-        Kind::Percent => (Remainder, 8),
+        Kind::ShiftLeft => (ShiftLeft, 7),
+        Kind::ShiftRight => (ShiftRight, 7),
+        Kind::Plus => (Add, 8),
+        Kind::Minus => (Subtract, 8),
+        Kind::Star => (Multiply, 9),
+        Kind::Slash => (Divide, 9),
+        Kind::Percent => (Remainder, 9),
         _ => return None,
     })
 }
