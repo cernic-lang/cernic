@@ -139,3 +139,15 @@ low N bits, including for signed operands, without arithmetic overflow failure.
 Unsigned right shift fills with zeros; signed right shift extends the sign bit.
 Thus i8(-3) >> 1 is -2, while ordinary division by two is -1. Counts of zero preserve
 the value. These operators introduce no conversion, new numeric type or permission.
+
+## Implemented payload enum boundary (v0.22)
+
+Nominal enums now permit fieldless, positional and named payload alternatives.
+Exact declaration and variant identity is independent of native tag encoding.
+Every by-value alternative participates in recursive type validation; zero-length
+arrays do not break a recursive dependency. Copy opt-in is verified type-wide,
+while constant materialization is independent of Copy. Equality/inequality remains
+limited to entirely fieldless declarations. See the [provisional matching syntax](syntax.md#payload-enums-and-basic-matching-v022)
+and [ownership boundary](memory.md#implemented-payload-matching-and-cleanup-v022).
+Optional/Result, generic enums, persistent payload borrowing, numeric mappings
+and representation controls remain deferred, preserving their accepted contracts.

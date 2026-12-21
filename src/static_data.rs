@@ -106,7 +106,22 @@ pub(crate) fn validate(
             if value.ty != expected {
                 return Err("static initializer type or nominal identity mismatch".into());
             }
-            if expected.is_aggregate() {
+            if let Type::Enum(n) = expected {
+                let Some(Constant::Enum(v)) = value.primitive else {
+                    return Err("invalid static enum initializer".into());
+                };
+                let declaration = v
+                    .declaration(types)
+                    .filter(|_| v.nominal == n)
+                    .ok_or("invalid static enum variant")?;
+                pending.extend(
+                    declaration
+                        .fields
+                        .iter()
+                        .rev()
+                        .map(|(_, ty)| (*ty, depth + 1)),
+                );
+            } else if expected.is_aggregate() {
                 if value.primitive.is_some() {
                     return Err("aggregate static initializer requires children".into());
                 }
@@ -150,12 +165,50 @@ pub(crate) fn encode(
     let size = layout.size.max(1) as usize;
     charge_bytes(total, size)?;
     let mut bytes = vec![0; size];
-    for (value, offset) in s
-        .initializer
-        .iter()
-        .filter(|v| !v.ty.is_aggregate())
-        .zip(&layout.offsets)
-    {
+    let mut pending = vec![(s.ty, 0usize)];
+    for value in &s.initializer {
+        let (ty, offset) = pending.pop().ok_or("excess static nodes")?;
+        if ty != value.ty {
+            return Err("static type mismatch during encoding".into());
+        }
+        if let Type::Enum(n) = ty {
+            let Some(Constant::Enum(v)) = value.primitive else {
+                return Err("invalid static enum tag".into());
+            };
+            let (_, fields) = crate::native_layout::enum_layout(n, types)?;
+            let declaration = v.declaration(types).ok_or("invalid static enum variant")?;
+            for ((_, child), relative) in declaration.fields.iter().zip(&fields[v.index]).rev() {
+                pending.push((
+                    *child,
+                    offset
+                        .checked_add(*relative as usize)
+                        .ok_or("static enum offset overflow")?,
+                ));
+            }
+        } else if ty.is_aggregate() {
+            let child_layout = crate::native_layout::layout(ty, types)?;
+            let children = types.children(ty);
+            let stride = if let Type::Array(a) = ty {
+                crate::native_layout::layout(types.arrays[a].element, types)?.size as usize
+            } else {
+                0
+            };
+            for (i, child) in children.into_iter().enumerate().rev() {
+                let relative = if matches!(ty, Type::Array(_)) {
+                    i.checked_mul(stride)
+                        .ok_or("static array offset overflow")?
+                } else {
+                    child_layout.field_offsets[i] as usize
+                };
+                pending.push((
+                    child,
+                    offset
+                        .checked_add(relative)
+                        .ok_or("static offset overflow")?,
+                ));
+            }
+            continue;
+        }
         let mut encoded: Vec<u8> = match (value.primitive, value.ty) {
             (Some(Constant::Integer(n)), ty) if ty.is_integer() => (n as u64).to_le_bytes()
                 [..(ty.integer().expect("integer").bits() / 8) as usize]
@@ -168,7 +221,7 @@ pub(crate) fn encode(
         if !little_endian {
             encoded.reverse();
         }
-        let start = usize::try_from(*offset).map_err(|_| "negative static offset")?;
+        let start = offset;
         let end = start
             .checked_add(encoded.len())
             .ok_or("static extent overflow")?;
@@ -176,6 +229,9 @@ pub(crate) fn encode(
             .get_mut(start..end)
             .ok_or("static data extent outside object")?
             .copy_from_slice(&encoded);
+    }
+    if !pending.is_empty() {
+        return Err("incomplete static nodes".into());
     }
     Ok((bytes, 1u64 << layout.align_shift))
 }

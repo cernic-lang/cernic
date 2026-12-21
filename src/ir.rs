@@ -114,6 +114,19 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    EnumSelect {
+        source: Box<crate::enums::ObservationSource>,
+        consuming: bool,
+    },
+    EnumBind {
+        selection: ValueId,
+        variant: Option<usize>,
+        bindings: Vec<Option<PlaceId>>,
+    },
+    EnumConstruct {
+        variant: crate::enums::VariantId,
+        fields: Vec<ValueId>,
+    },
     /// Captures one variant without constructing a second semantic enum owner.
     EnumObserve(Box<crate::enums::ObservationSource>),
     BeginIndexed(crate::indexed::AccessId),
@@ -251,6 +264,10 @@ pub struct Terminator {
 }
 #[derive(Debug, Clone)]
 pub enum TerminatorKind {
+    EnumSwitch {
+        selection: ValueId,
+        targets: Vec<BlockId>,
+    },
     Return(Option<ValueId>),
     Jump(BlockId),
     Branch {
@@ -261,14 +278,15 @@ pub enum TerminatorKind {
 }
 impl TerminatorKind {
     pub fn successors(&self) -> Vec<BlockId> {
-        match *self {
+        match self {
+            Self::EnumSwitch { targets, .. } => targets.clone(),
             Self::Return(_) => vec![],
-            Self::Jump(target) => vec![target],
+            Self::Jump(target) => vec![*target],
             Self::Branch {
                 then_block,
                 else_block,
                 ..
-            } => vec![then_block, else_block],
+            } => vec![*then_block, *else_block],
         }
     }
 }
@@ -368,6 +386,17 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::EnumSelect { source, consuming } => {
+                            format!("enum_select {source:?} consuming={consuming}")
+                        }
+                        InstructionKind::EnumBind {
+                            selection,
+                            variant,
+                            bindings,
+                        } => format!("enum_bind {selection:?} {variant:?} {bindings:?}"),
+                        InstructionKind::EnumConstruct { variant, fields } => {
+                            format!("enum_construct {variant:?} {fields:?}")
+                        }
                         InstructionKind::EnumObserve(source) => format!("enum_observe {source:?}"),
                         InstructionKind::BeginIndexed(id) => {
                             format!("begin_indexed #{} {:?}", id.0, function.accesses[id.0])
@@ -508,6 +537,10 @@ impl fmt::Display for Program {
                 }
                 if let Some(term) = &block.terminator {
                     let text = match term.kind {
+                        TerminatorKind::EnumSwitch {
+                            selection,
+                            ref targets,
+                        } => format!("enum.switch %{}, {:?}", selection.0, targets),
                         TerminatorKind::Return(Some(v)) => format!("return %{}", v.0),
                         TerminatorKind::Return(None) => "return unit".into(),
                         TerminatorKind::Jump(b) => format!("jump bb{}", b.0),

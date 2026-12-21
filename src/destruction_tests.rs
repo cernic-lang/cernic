@@ -9,6 +9,77 @@ const RESOURCE: &str =
     "struct R { id: i32 } drop R(self) { record(self.id); } fn record(id: i32) -> unit { return; }";
 
 #[test]
+fn payload_scrutinee_and_index_execute_once_before_bindings_and_cleanup() {
+    trace(
+        "enum E{A,B(R,i32)}fn index(n:&mut i32)->i32{*n=*n+1;record(10);return 0;}fn make()->E{record(20);return E::B(R{id:8},42);}fn main()->unit{let a:[E;1]=[E::B(R{id:7},42)];var i:i32=0;match a[index(&mut i)]{E::A=>{record(99);},E::B(_,n)=>{record(n);},}record(i);match make(){E::A=>{record(98);},E::B(r,n)=>{record(n);},}return;}",
+        &[10, 42, 1, 20, 42, 8, 7],
+    );
+}
+
+#[test]
+fn payload_enum_active_cleanup_consuming_transfer_and_named_binding_order() {
+    trace(
+        "enum E{Empty,Pair{first:R,second:R},One(R)}fn take(e:E)->R{return match move e{E::Empty=>R{id:0},E::Pair{second:b,first:a}=>move a,E::One(r)=>move r};}fn main()->unit{var e:E=E::Pair{second:R{id:2},first:R{id:1}};e=E::One(R{id:3});drop e;let r:R=take(E::Pair{second:R{id:5},first:R{id:4}});record(42);return;}",
+        &[2, 1, 3, 5, 42, 4],
+    );
+    trace(
+        "enum E{Empty,Pair(R,R)}fn f(e:E,b:bool)->unit{match move e{E::Empty=>{return;},E::Pair(a,b)=>{record(42);return;},}}fn main()->unit{f(E::Pair(R{id:1},R{id:2}),true);let a:[E;2]=[E::Pair(R{id:3},R{id:4}),E::Empty];return;}",
+        &[42, 2, 1, 4, 3],
+    );
+}
+
+#[test]
+fn payload_match_readonly_ignored_destruction_and_abort_paths() {
+    trace(
+        "enum E{Empty,Payload(R,i32)}fn main()->unit{let e:E=E::Payload(R{id:7},42);match e{E::Empty=>{},E::Payload(_,n)=>{record(n);},}record(8);return;}",
+        &[42, 8, 7],
+    );
+    let (events, out) = native(&format!(
+        "{RESOURCE}enum E{{A,B(R)}}fn main()->unit{{let e:E=E::B(R{{id:7}});match move e{{E::A=>{{}},E::B(r)=>{{record(42);let z:i32=1/0;}},}}return;}}"
+    ));
+    assert_eq!(events, [42]);
+    #[cfg(windows)]
+    assert_eq!(out.status.code(), Some(0xE043434Eu32 as i32));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(out.status.signal(), Some(6));
+    }
+    assert!(String::from_utf8_lossy(&out.stderr).contains("division by zero"));
+}
+
+#[test]
+fn payload_nested_zero_size_and_replacement_failure_order() {
+    trace(
+        "struct Z{u:unit}drop Z(self){record(6);}enum Inner{Empty,Z(Z),R(R)}enum Outer{Empty,Pair{first:Inner,second:Inner}}struct S{e:Outer}drop S(self){record(10);}fn main()->unit{let s:S=S{e:Outer::Pair{second:Inner::R(R{id:2}),first:Inner::Z(Z{u:()})}};let empty:Outer=Outer::Empty;return;}",
+        &[10, 2, 6],
+    );
+    for (body, expected) in [
+        (
+            "var e:E=E::Pair(make(1),make(2));e=E::Pair(make(3),fail());record(99);return;",
+            vec![1, 2, 3, 4],
+        ),
+        (
+            "var e:E=E::Old(B{id:7});e=E::Pair(make(8),make(9));record(99);return;",
+            vec![8, 9, 7],
+        ),
+    ] {
+        let (events, out) = native(&format!(
+            "{RESOURCE}struct B{{id:i32}}drop B(self){{record(self.id);let bad:i32=1/0;}}enum E{{Pair(R,R),Old(B)}}fn make(n:i32)->R{{record(n);return R{{id:n}};}}fn fail()->R{{record(4);let bad:i32=1/0;return R{{id:5}};}}fn main()->unit{{{body}}}"
+        ));
+        assert_eq!(events, expected);
+        #[cfg(windows)]
+        assert_eq!(out.status.code(), Some(0xE043434Eu32 as i32));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(out.status.signal(), Some(6));
+        }
+        assert!(String::from_utf8_lossy(&out.stderr).contains("division by zero"));
+    }
+}
+
+#[test]
 fn shifts_evaluate_operands_once_in_order_and_preserve_abort_cleanup() {
     let helpers = "fn record(x:i32)->unit{return;}fn value(t:i32,v:i32)->i32{record(t);return v;}struct R{a:i8,b:u16}drop R(self){let i:u8=0;let a:[i8;1]=[self.a];record(i32.checked(a[i]>>1));record(i32.checked(self.b>>8));}";
     let (events, out) = native(&format!(
@@ -839,4 +910,58 @@ fn enum_runtime_inspection_bounds_failure_precedes_rhs_and_cleanup() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("array index out of bounds"));
         assert_eq!(events, [1]);
     }
+}
+
+#[test]
+fn match_assignment_orders_result_arm_cleanup_old_cleanup_and_installation() {
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}enum E{R(R)}enum S{Parts{keep:R,discard:R}}fn record(n:i32)->unit{return;}fn scrutinee()->S{record(1);return S::Parts{keep:R{id:6},discard:R{id:3}};}fn result(r:R)->E{record(2);return E::R(move r);}fn main()->unit{var e:E=E::R(R{id:4});e=match scrutinee(){S::Parts{discard:d,keep:k}=>result(move k)};match e{E::R(_)=>{record(5);},}return;}",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [1, 2, 3, 4, 5, 6]);
+}
+fn match_assignment_panic(text: &str, expected: &[i32]) {
+    let (events, out) = native(text);
+    assert_eq!(events, expected);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Cernic panic"),
+        "{out:?}"
+    );
+    #[cfg(windows)]
+    assert_eq!(out.status.code(), Some(0xE043434Eu32 as i32));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(out.status.signal(), Some(6));
+    }
+}
+#[test]
+fn match_assignment_rhs_and_arm_cleanup_aborts_preserve_old_owner() {
+    match_assignment_panic(
+        "struct R{id:i32}drop R(self){record(self.id);}enum E{R(R)}fn record(n:i32)->unit{return;}fn fail()->E{record(2);let n:i32=1/0;return E::R(R{id:n});}fn main()->unit{var e:E=E::R(R{id:4});e=match E::R(R{id:3}){E::R(r)=>fail()};record(5);return;}",
+        &[2],
+    );
+    match_assignment_panic(
+        "struct R{id:i32}drop R(self){record(self.id);if self.id==3{let n:i32=1/0;}}enum E{R(R)}fn record(n:i32)->unit{return;}fn make()->E{record(2);return E::R(R{id:6});}fn main()->unit{var e:E=E::R(R{id:4});e=match E::R(R{id:3}){E::R(r)=>make()};record(5);return;}",
+        &[2, 3],
+    );
+}
+#[test]
+fn match_assignment_old_cleanup_abort_prevents_installation() {
+    match_assignment_panic(
+        "struct R{id:i32}drop R(self){record(self.id);if self.id==4{let n:i32=1/0;}}enum E{R(R)}fn record(n:i32)->unit{return;}fn make()->E{record(2);return E::R(R{id:6});}fn main()->unit{var e:E=E::R(R{id:4});e=match E::R(R{id:3}){E::R(r)=>make()};record(5);return;}",
+        &[2, 3, 4],
+    );
+}
+#[test]
+fn match_assignment_index_capture_and_bounds_precede_scrutinee() {
+    let (events, out) = native(
+        "enum E{V(i32)}fn record(n:i32)->unit{return;}fn idx(i:i32)->i32{record(1);return i;}fn scrutinee(p:&mut i32)->E{record(2);*p=1;return E::V(42);}fn arm(n:i32)->i32{record(3);return n;}fn main()->unit{var a:[i32;2]=[0,7];var i:i32=0;a[idx(i)]=match scrutinee(&mut i){E::V(n)=>arm(n)};record(a[0]);record(a[1]);record(i);return;}",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [1, 2, 3, 42, 7, 1]);
+    match_assignment_panic(
+        "enum E{V(i32)}fn record(n:i32)->unit{return;}fn idx()->i32{record(1);return 1;}fn scrutinee()->E{record(2);return E::V(42);}fn arm(n:i32)->i32{record(3);return n;}fn main()->unit{var a:[i32;1]=[0];a[idx()]=match scrutinee(){E::V(n)=>arm(n)};record(4);return;}",
+        &[1],
+    );
 }

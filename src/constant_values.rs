@@ -42,13 +42,17 @@ pub(crate) fn charge(
 impl ValueArena {
     pub fn children(&self, value: ConstValue) -> &[ConstValue] {
         match value {
-            ConstValue::Aggregate { node, .. } => &self.nodes[node].children,
+            ConstValue::Aggregate { node, .. } | ConstValue::EnumPayload { node, .. } => {
+                &self.nodes[node].children
+            }
             _ => &[],
         }
     }
     pub fn expanded(&self, value: ConstValue) -> usize {
         match value {
-            ConstValue::Aggregate { node, .. } => self.nodes[node].expanded,
+            ConstValue::Aggregate { node, .. } | ConstValue::EnumPayload { node, .. } => {
+                self.nodes[node].expanded
+            }
             _ => 1,
         }
     }

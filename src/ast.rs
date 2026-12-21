@@ -18,11 +18,23 @@ pub struct Program {
 }
 #[derive(Debug, Clone)]
 pub struct Struct {
-    /// None is a product declaration; Some is a closed, fieldless sum declaration.
-    pub variants: Option<Vec<Name>>,
+    /// None is a product declaration; Some is a closed nominal sum.
+    pub variants: Option<Vec<VariantDeclaration>>,
     pub copy: bool,
     pub name: Name,
     pub fields: Vec<FieldDeclaration>,
+}
+#[derive(Debug, Clone)]
+pub struct VariantDeclaration {
+    pub name: Name,
+    pub kind: crate::enums::PayloadKind,
+    pub fields: Vec<FieldDeclaration>,
+}
+#[derive(Debug, Clone)]
+pub enum VariantArguments {
+    Fieldless,
+    Positional(Vec<Expr>),
+    Named(Vec<(Name, Expr)>),
 }
 #[derive(Debug, Clone)]
 pub struct FieldDeclaration {
@@ -58,6 +70,7 @@ pub struct Block {
 }
 #[derive(Debug, Clone)]
 pub enum StatementKind {
+    Match(Box<Match>),
     Block(Block),
     While {
         condition: Expr,
@@ -96,9 +109,11 @@ pub struct Expr {
 }
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Match(Box<Match>),
     Variant {
         nominal: Name,
         variant: Name,
+        payload: Box<VariantArguments>,
     },
     Convert {
         destination: Name,
@@ -142,6 +157,66 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+}
+#[derive(Debug, Clone)]
+pub struct Match {
+    pub scrutinee: Expr,
+    pub arms: Vec<MatchArm>,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: MatchBody,
+    pub span: Span,
+}
+#[derive(Debug, Clone)]
+pub enum MatchBody {
+    Expression(Expr),
+    Block(Block),
+}
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard(Span),
+    Variant {
+        nominal: Name,
+        variant: Name,
+        bindings: PatternBindings,
+    },
+}
+#[derive(Debug, Clone)]
+pub enum PatternBindings {
+    Fieldless,
+    Positional(Vec<Name>),
+    Named(Vec<(Name, Name)>),
+}
+impl Pattern {
+    pub(crate) fn binding_count(&self) -> usize {
+        match self {
+            Self::Variant {
+                bindings: PatternBindings::Positional(names),
+                ..
+            } => names.len(),
+            Self::Variant {
+                bindings: PatternBindings::Named(names),
+                ..
+            } => names.len(),
+            _ => 0,
+        }
+    }
+    pub(crate) fn names(&self) -> Vec<&Name> {
+        match self {
+            Self::Variant {
+                bindings: PatternBindings::Positional(names),
+                ..
+            } => names.iter().collect(),
+            Self::Variant {
+                bindings: PatternBindings::Named(names),
+                ..
+            } => names.iter().map(|(_, n)| n).collect(),
+            _ => vec![],
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -211,6 +286,17 @@ impl Expr {
     /// Source-tree children, including required indices, for bounded AST handling.
     pub(crate) fn children(&self) -> Vec<&Expr> {
         match &self.kind {
+            ExprKind::Match(m) => std::iter::once(&m.scrutinee)
+                .chain(m.arms.iter().filter_map(|a| match &a.body {
+                    MatchBody::Expression(e) => Some(e),
+                    MatchBody::Block(_) => None,
+                }))
+                .collect(),
+            ExprKind::Variant { payload, .. } => match payload.as_ref() {
+                VariantArguments::Fieldless => vec![],
+                VariantArguments::Positional(values) => values.iter().collect(),
+                VariantArguments::Named(values) => values.iter().map(|(_, e)| e).collect(),
+            },
             ExprKind::Convert { operand, .. }
             | ExprKind::Borrow { operand, .. }
             | ExprKind::Deref(operand)

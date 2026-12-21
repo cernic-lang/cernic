@@ -37,7 +37,7 @@ pub(crate) fn constant_id(n: &Name, uses: &HashMap<Span, Resolution>) -> Result<
             n.span,
             "direct static value reads are unsupported in required expressions",
         )),
-        Some(Resolution::Local(_)) => Err(error(
+        Some(Resolution::Local(_) | Resolution::Declaration(_)) => Err(error(
             n.span,
             format!(
                 "runtime-dependent binding '{}' is ineligible in required constants",
@@ -93,6 +93,13 @@ impl Formation<'_> {
                     .structs
                     .iter()
                     .map(|s| s.variants.as_ref().map_or(0, Vec::len)),
+            )
+            .chain(
+                self.out
+                    .structs
+                    .iter()
+                    .flat_map(|s| s.variants.iter().flatten())
+                    .map(|v| v.fields.len()),
             )
         {
             constant_values::charge(
@@ -220,10 +227,24 @@ impl Discovery<'_> {
     }
     fn expression(&mut self, e: &Expr, edges: &mut Vec<usize>) -> Result<(), Diagnostic> {
         for name in const_eval::validate(e, self.budget)? {
+            if matches!(self.uses.get(&name.span), Some(Resolution::Pattern(_))) {
+                continue;
+            }
             self.edge(edges, constant_id(name, self.uses)?, name.span)?;
         }
         let mut pending = vec![e];
         while let Some(e) = pending.pop() {
+            if let ExprKind::Match(m) = &e.kind {
+                for arm in &m.arms {
+                    if let crate::ast::Pattern::Variant { nominal, .. } = &arm.pattern {
+                        let id = self
+                            .nominal
+                            .get(&nominal.text)
+                            .ok_or_else(|| error(nominal.span, "unknown enum pattern type"))?;
+                        self.edge(edges, self.constant_count + id, nominal.span)?;
+                    }
+                }
+            }
             if let ExprKind::Variant { nominal: name, .. } = &e.kind {
                 let id = self
                     .nominal
@@ -331,7 +352,7 @@ pub(crate) fn evaluate(
             variants: declaration
                 .variants
                 .as_ref()
-                .map(|v| v.iter().map(|n| n.text.clone()).collect()),
+                .map(|v| v.iter().map(|n| n.name.text.clone().into()).collect()),
             copy: declaration.copy,
             destructor: None,
             name: declaration.name.text.clone(),
@@ -450,7 +471,11 @@ pub(crate) fn evaluate(
     }
     for (id, s) in p.structs.iter().enumerate() {
         discovery.budget.charge(s.name.span)?;
-        for field in &s.fields {
+        for field in s
+            .fields
+            .iter()
+            .chain(s.variants.iter().flatten().flat_map(|v| &v.fields))
+        {
             discovery.annotation(&field.ty, &mut edges[count + id])?;
         }
     }
@@ -630,6 +655,28 @@ pub(crate) fn evaluate(
                 fields.push((field.name.text.clone(), ty));
             }
             formation.out.structs[index].fields = fields;
+            if let Some(variants) = &p.structs[index].variants {
+                let mut resolved = Vec::new();
+                for variant in variants {
+                    let mut fields = Vec::new();
+                    for field in &variant.fields {
+                        if fields.iter().any(|(name, _)| name == &field.name.text) {
+                            return Err(error(field.name.span, "duplicate named payload field"));
+                        }
+                        let ty = formation.annotation(&field.ty)?;
+                        if ty.referent().is_some() {
+                            return Err(error(field.ty.span, "reference payloads are unsupported"));
+                        }
+                        fields.push((field.name.text.clone(), ty));
+                    }
+                    resolved.push(crate::enums::VariantType {
+                        name: variant.name.text.clone(),
+                        kind: variant.kind,
+                        fields,
+                    });
+                }
+                formation.out.structs[index].variants = Some(resolved);
+            }
             formation.caps = None;
         }
     }
@@ -686,6 +733,18 @@ fn classify_index(
     uses: &HashMap<Span, Resolution>,
 ) -> Result<HashMap<Span, bool>, Diagnostic> {
     let mut modes = HashMap::new();
+    let mut enclosed = std::collections::HashSet::new();
+    let mut tree = vec![e];
+    while let Some(part) = tree.pop() {
+        if let ExprKind::Match(m) = &part.kind {
+            for arm in &m.arms {
+                for name in arm.pattern.names() {
+                    enclosed.insert(name.span);
+                }
+            }
+        }
+        tree.extend(part.children());
+    }
     let mut borrowed_roots = std::collections::HashSet::new();
     let mut pending = vec![(e, false)];
     while let Some((e, ready)) = pending.pop() {
@@ -710,7 +769,8 @@ fn classify_index(
         }
         let own = match &e.kind {
             ExprKind::Name(n) => match uses.get(&n.span) {
-                Some(Resolution::Local(_)) => true,
+                Some(Resolution::Local(_) | Resolution::Declaration(_)) => true,
+                Some(Resolution::Pattern(declaration)) => !enclosed.contains(declaration),
                 Some(Resolution::Static(_)) if borrowed_roots.contains(&n.span) => true,
                 Some(Resolution::Constant(_)) => false,
                 _ => {
@@ -773,6 +833,14 @@ fn ordinary_index_budgets(p: &Program, integers: &HashMap<Span, usize>) -> Resul
     while let Some(s) = statements.pop() {
         let mut expressions = Vec::new();
         match &s.kind {
+            StatementKind::Match(m) => {
+                expressions.push(&m.scrutinee);
+                for arm in &m.arms {
+                    if let crate::ast::MatchBody::Block(b) = &arm.body {
+                        statements.extend(&b.statements);
+                    }
+                }
+            }
             StatementKind::Binding { value, .. } | StatementKind::Return(value) => {
                 expressions.extend(value)
             }

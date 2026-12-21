@@ -44,3 +44,9 @@ The implemented runtime-indexing subset uses conservative containing-array regio
 first dynamic step. Future work includes persistent dynamic borrowing, refined disjointness,
 aggregate-subobject replacement and broader temporary projections. These remain distinct from
 the implemented Copy reads and primitive writes; none changes accepted long-term place semantics.
+
+The v0.22 complete-consuming match subset deliberately avoids ignored owning
+payloads: every active component transfers into an arm binding in declaration
+order. Read-only matches can ignore non-Copy payloads without extracting them.
+Neither subset resolves the ignored-payload cleanup interleaving question above;
+persistent payload references and partial consuming patterns remain future work.

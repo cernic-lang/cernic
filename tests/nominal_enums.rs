@@ -148,8 +148,8 @@ fn nominal_mismatch_and_unsupported_declaration_forms() {
     for source in [
         "enum E{}",
         "enum E{A,A}",
-        "enum E{A(i32)}",
-        "enum E{A{x:i32}}",
+        "enum E{A()}",
+        "enum E{A{}}",
         "enum E{A=1}",
         "enum E<T>{A}",
         "fn f()->unit{enum E{A}}",

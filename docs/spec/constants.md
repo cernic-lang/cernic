@@ -322,3 +322,24 @@ short-circuiting does not conceal an unknown variant or incompatible type.
 Eligible enum statics retain persistent storage identity and exact shared-origin
 contracts. Direct static reads and exclusive borrowing remain unsupported. Neither
 constant materialization nor static storage grants Copy or invents a default variant.
+
+## Required payload enums and matching (v0.22)
+
+Eligible positional and named enum constructions retain exact nominal/variant
+identity and complete typed active children in the immutable value arena. Defaults,
+constants, projections of containing aggregates and immutable static initializers
+share this representation. Eligibility is type-wide, including inactive alternatives;
+materialization is independent of Copy and creates fresh runtime owners. No implicit
+enum default is introduced; the accepted absent-Optional exception is unchanged.
+
+Required match expressions validate all patterns, Copy bindings, arm result types
+and conservative dependencies, including unselected arms. Only the selected arm
+executes. Binding resolution is lexical, with nested shadowing; bindings may feed
+required arithmetic, indexing and contextual repetition. Bound index/count values
+are checked when evaluated, before selecting an element or constructing the result.
+Unbound required subcontexts retain their existing preparation rules. Invalid unused
+declarations, unsupported calls/borrows/movement, type errors and dependency cycles
+remain errors. Match results can feed lengths, indices, assertions, counts and exact
+return paths using evaluated numeric identity. Fieldless-only equality remains
+available; payload-bearing enum types do not gain equality. No consuming required
+match, arbitrary statement evaluator or runtime fallback is introduced.

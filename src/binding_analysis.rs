@@ -178,6 +178,16 @@ pub(crate) fn analyze(
         }
         let mut state = inputs[b].clone();
         for (index, i) in block.instructions.iter().enumerate() {
+            if let InstructionKind::EnumBind { bindings, .. } = &i.kind {
+                for p in bindings.iter().flatten() {
+                    if state[p.0] & !PROTECTION != VACANT || state[p.0] & ANY_PROTECTED != 0 {
+                        return Err(error(
+                            i.span,
+                            "enum binding requires a fresh active destination",
+                        ));
+                    }
+                }
+            }
             if let InstructionKind::Receiver(p) = i.kind
                 && state[p.0] & !PROTECTION != VACANT
             {
@@ -189,8 +199,11 @@ pub(crate) fn analyze(
             if let Some(structs) = cleanup {
                 validate_cleanup(f, structs, block, index, &state)?;
             }
-            if matches!(i.kind, InstructionKind::ExitScope(_))
-                && state.iter().any(|s| s & ANY_PROTECTED != 0)
+            if let InstructionKind::ExitScope(scope) = i.kind
+                && f.places
+                    .iter()
+                    .zip(&state)
+                    .any(|(p, s)| p.scope == scope && s & ANY_PROTECTED != 0)
             {
                 return Err(error(
                     i.span,
@@ -405,6 +418,12 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
         i
     };
 
+    if let InstructionKind::EnumBind { bindings, .. } = &i.kind {
+        for p in bindings.iter().flatten() {
+            state[p.0] = INITIALIZED | UNPROTECTED;
+        }
+        return;
+    }
     match i.kind {
         InstructionKind::Declare(p) => state[p.0] = VACANT | UNPROTECTED,
         InstructionKind::Protect(p) => state[p.0] = (state[p.0] & !UNPROTECTED) | PROTECTED,
@@ -578,6 +597,8 @@ fn validate_cleanup(
 /// retaining it at a join prevents possible protection becoming definite.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Protection {
+    // The pending assignment must discharge in this scope, before it exits.
+    pub scope: usize,
     pub borrowed: bool,
     pub field: ProjectionPath,
 }
@@ -595,6 +616,7 @@ pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut Pro
         InstructionKind::Protect(p) => Some((
             p,
             Some(Protection {
+                scope: i.scope,
                 borrowed: false,
                 field: ProjectionPath::EMPTY,
             }),
@@ -602,6 +624,7 @@ pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut Pro
         InstructionKind::ProtectRef(p) => Some((
             p,
             Some(Protection {
+                scope: i.scope,
                 borrowed: true,
                 field: ProjectionPath::EMPTY,
             }),
@@ -609,6 +632,7 @@ pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut Pro
         InstructionKind::ProtectField { place, field } => Some((
             place,
             Some(Protection {
+                scope: i.scope,
                 borrowed: false,
                 field,
             }),
@@ -616,6 +640,7 @@ pub(crate) fn transfer_protection(f: &Function, i: &Instruction, state: &mut Pro
         InstructionKind::ProtectRefField { reference, field } => Some((
             reference,
             Some(Protection {
+                scope: i.scope,
                 borrowed: true,
                 field,
             }),
@@ -651,18 +676,32 @@ fn analyze_protections(
 ) -> Result<Vec<ProtectionState>, Diagnostic> {
     let mut inputs = vec![vec![std::collections::BTreeSet::new(); f.places.len()]; f.blocks.len()];
     inputs[f.entry.0] = vec![[None].into(); f.places.len()];
+    // Scope-qualified alternatives use the existing checked-destination scale.
+    // Charge retained/copied alternatives before growing sets or cloning state.
+    let mut work = 0usize;
     loop {
         let mut changed = false;
         for (bid, block) in f.blocks.iter().enumerate() {
             if !reachable[bid] {
                 continue;
             }
+            charge_protections(&mut work, &inputs[bid], f.span)?;
             let mut state = inputs[bid].clone();
             for i in &block.instructions {
+                if matches!(
+                    i.kind,
+                    InstructionKind::Protect(_)
+                        | InstructionKind::ProtectRef(_)
+                        | InstructionKind::ProtectField { .. }
+                        | InstructionKind::ProtectRefField { .. }
+                ) {
+                    charge_protection_work(&mut work, 1, i.span)?;
+                }
                 transfer_protection(f, i, &mut state);
             }
             for next in block.terminator.as_ref().unwrap().kind.successors() {
                 for (out, incoming) in state.iter().zip(&mut inputs[next.0]) {
+                    charge_protection_work(&mut work, out.iter().flatten().count(), f.span)?;
                     let before = incoming.len();
                     incoming.extend(out);
                     changed |= before != incoming.len();
@@ -677,12 +716,39 @@ fn analyze_protections(
         if !reachable[bid] {
             continue;
         }
+        charge_protections(&mut work, &inputs[bid], f.span)?;
         let mut state = inputs[bid].clone();
         for i in &block.instructions {
+            if matches!(
+                i.kind,
+                InstructionKind::ExitScope(_) | InstructionKind::EndExpression
+            ) {
+                charge_protections(&mut work, &state, i.span)?;
+            }
+            if let InstructionKind::ExitScope(scope) = i.kind
+                && state
+                    .iter()
+                    .flat_map(|set| set.iter().flatten())
+                    .any(|p| p.scope == scope)
+            {
+                return Err(error(
+                    i.span,
+                    "outstanding destination protection at scope exit",
+                ));
+            }
+            if matches!(i.kind, InstructionKind::EndExpression)
+                && state.iter().any(|set| set.iter().any(Option::is_some))
+            {
+                return Err(error(
+                    i.span,
+                    "outstanding destination protection at full-expression boundary",
+                ));
+            }
             let discharge = match i.kind {
                 InstructionKind::WriteField { owner, field, .. } => Some((
                     owner,
                     Protection {
+                        scope: i.scope,
                         borrowed: false,
                         field,
                     },
@@ -692,10 +758,25 @@ fn analyze_protections(
                 } => Some((
                     reference,
                     Protection {
+                        scope: i.scope,
                         borrowed: true,
                         field,
                     },
                 )),
+                InstructionKind::Store { place, .. }
+                | InstructionKind::Initialize { place, .. }
+                | InstructionKind::Replace { place, .. }
+                    if state[place.0].iter().any(Option::is_some) =>
+                {
+                    Some((
+                        place,
+                        Protection {
+                            scope: i.scope,
+                            borrowed: false,
+                            field: ProjectionPath::EMPTY,
+                        },
+                    ))
+                }
                 _ => None,
             };
             if let Some((p, required)) = discharge
@@ -703,11 +784,52 @@ fn analyze_protections(
             {
                 return Err(error(
                     i.span,
-                    "field write requires definite matching protected region",
+                    "write requires definite matching protected region and establishment scope",
                 ));
             }
             transfer_protection(f, i, &mut state);
         }
     }
     Ok(inputs)
+}
+
+fn charge_protection_work(used: &mut usize, count: usize, span: Span) -> Result<(), Diagnostic> {
+    let next = used
+        .checked_add(count)
+        .filter(|n| *n <= crate::indexed::MAX_STATE_UNITS)
+        .ok_or_else(|| {
+            error(
+                span,
+                "destination protection analysis resource limit exceeded (262144)",
+            )
+        })?;
+    *used = next;
+    Ok(())
+}
+fn charge_protections(
+    used: &mut usize,
+    state: &ProtectionState,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    for set in state {
+        charge_protection_work(used, set.iter().flatten().count(), span)?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod protection_budget_tests {
+    use super::*;
+    #[test]
+    fn scoped_protection_work_is_checked_and_transactional() {
+        let span = Span::new(0, 1);
+        let mut used = 0;
+        charge_protection_work(&mut used, crate::indexed::MAX_STATE_UNITS, span).unwrap();
+        assert!(charge_protection_work(&mut used, 1, span).is_err());
+        assert_eq!(used, crate::indexed::MAX_STATE_UNITS);
+        assert!(charge_protection_work(&mut used, usize::MAX, span).is_err());
+        assert_eq!(used, crate::indexed::MAX_STATE_UNITS);
+        used = usize::MAX;
+        assert!(charge_protection_work(&mut used, 1, span).is_err());
+        assert_eq!(used, usize::MAX);
+    }
 }

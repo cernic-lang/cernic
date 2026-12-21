@@ -152,6 +152,8 @@ fn bug(message: &str) -> LoweringError {
     LoweringError::Invalid(ValidationError(format!("lowering: {message}")))
 }
 struct Records {
+    matches: HashMap<Span, crate::enums::MatchPlan>,
+    variants: HashMap<Span, (crate::enums::VariantId, Vec<usize>)>,
     indexed: HashMap<Span, crate::indexed::AccessPlan>,
     constructions: HashMap<Span, crate::semantic::ConstructionPlan>,
     materializations: HashMap<Span, crate::const_eval::ConstValue>,
@@ -165,6 +167,8 @@ struct Records {
 impl Records {
     fn new(info: &FunctionSemantics) -> Self {
         Self {
+            matches: info.matches.clone(),
+            variants: info.variants.clone(),
             indexed: info.indexed.clone(),
             materializations: info.materializations.iter().copied().collect(),
             constructions: info.constructions.clone(),
@@ -208,6 +212,8 @@ struct LoopContext {
     scope: usize,
     exit: Option<BlockId>,
 }
+#[path = "match_lowering.rs"]
+mod match_lowering;
 struct Builder<'a> {
     arena: &'a crate::constant_values::ValueArena,
     emitted: &'a mut InstructionBudget,
@@ -228,7 +234,9 @@ impl Builder<'_> {
         value: crate::const_eval::ConstValue,
         span: Span,
     ) -> Result<Value, LoweringError> {
-        if !value.ty().is_aggregate() {
+        if !value.ty().is_aggregate()
+            && !matches!(value, crate::const_eval::ConstValue::EnumPayload { .. })
+        {
             return self.emit(
                 InstructionKind::Const(value.ir_constant()),
                 value.ty(),
@@ -249,6 +257,15 @@ impl Builder<'_> {
                 array,
                 elements: values,
             },
+            Type::Enum(_) => {
+                let crate::const_eval::ConstValue::EnumPayload { variant, .. } = value else {
+                    return Err(bug("enum payload constant"));
+                };
+                InstructionKind::EnumConstruct {
+                    variant,
+                    fields: values,
+                }
+            }
             _ => return Err(bug("aggregate constant identity")),
         };
         self.emit(kind, value.ty(), span)
@@ -397,6 +414,10 @@ impl Builder<'_> {
     }
     fn statement(&mut self, statement: &ast::Statement) -> Result<(), LoweringError> {
         match &statement.kind {
+            ast::StatementKind::Match(m) => {
+                self.lower_match(m, None)?;
+                Ok(())
+            }
             ast::StatementKind::Block(block) => self.lexical_block(block),
             ast::StatementKind::While { .. }
             | ast::StatementKind::Loop(_)
@@ -639,6 +660,10 @@ impl Builder<'_> {
             self.materialize(value, expr.span)
         } else {
             match &expr.kind {
+                ast::ExprKind::Match(m) => self
+                    .lower_match(m, Some(ty))?
+                    .ok_or_else(|| bug("match result")),
+                ast::ExprKind::Variant { .. } => self.variant_expression(expr),
                 ast::ExprKind::Field { .. } if self.records.indexed.contains_key(&expr.span) => {
                     self.indexed_read(expr, ty)
                 }
@@ -696,6 +721,30 @@ impl Builder<'_> {
         } else {
             Ok(value)
         }
+    }
+    fn variant_expression(&mut self, expr: &ast::Expr) -> Result<Value, LoweringError> {
+        let (variant, order) = self
+            .records
+            .variants
+            .get(&expr.span)
+            .ok_or_else(|| bug("variant plan"))?
+            .clone();
+        let mut saved = Vec::new();
+        for (index, value) in order.into_iter().zip(expr.children()) {
+            let result = self.expression(value)?;
+            saved.push((index, self.save(result, value.span)?, value.span));
+        }
+        saved.sort_by_key(|(i, _, _)| *i);
+        let mut fields = Vec::new();
+        for (_, place, span) in saved {
+            fields.push(self.load(place, span)?.id);
+        }
+        let kind = if fields.is_empty() {
+            InstructionKind::Const(Constant::Enum(variant))
+        } else {
+            InstructionKind::EnumConstruct { variant, fields }
+        };
+        self.emit(kind, Type::Enum(variant.nominal), expr.span)
     }
     fn unary_expression(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
         Ok(match &expr.kind {
@@ -769,11 +818,23 @@ impl Builder<'_> {
         })
     }
     fn enum_observation(&mut self, expression: &ast::Expr) -> Result<Value, LoweringError> {
-        use crate::enums::ObservationSource as S;
         let expr = crate::semantic::ungroup(expression);
         let Type::Enum(nominal) = self.records.ty(expr.span)? else {
             return Err(bug("enum observation type"));
         };
+        let source = self.enum_source(expr)?;
+        self.emit(
+            InstructionKind::EnumObserve(Box::new(source)),
+            Type::EnumObservation(nominal),
+            expr.span,
+        )
+    }
+    fn enum_source(
+        &mut self,
+        expression: &ast::Expr,
+    ) -> Result<crate::enums::ObservationSource, LoweringError> {
+        use crate::enums::ObservationSource as S;
+        let expr = crate::semantic::ungroup(expression);
         let source = if self.records.materializations.contains_key(&expr.span) {
             S::Value(self.expression(expr)?.id)
         } else {
@@ -810,11 +871,7 @@ impl Builder<'_> {
                 _ => S::Value(self.expression(expr)?.id),
             }
         };
-        self.emit(
-            InstructionKind::EnumObserve(Box::new(source)),
-            Type::EnumObservation(nominal),
-            expr.span,
-        )
+        Ok(source)
     }
     fn repetition(&mut self, expr: &ast::Expr, ty: Type) -> Result<Value, LoweringError> {
         Ok(match &expr.kind {
