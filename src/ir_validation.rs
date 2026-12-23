@@ -52,6 +52,7 @@ pub fn validate(program: &Program) -> Result<(), ValidationError> {
         count <= crate::lowering::MAX_GENERATED_INSTRUCTIONS,
         "generated IR instruction limit exceeded (262144)",
     )?;
+    crate::advanced_ir::metadata(program).map_err(ValidationError)?;
     let shapes = crate::aggregate::validate_graph(program.types())
         .map_err(|(id, msg)| ValidationError(format!("aggregate #{id}: {msg}")))?;
     let capabilities = crate::aggregate::Capabilities::derive(program.types())
@@ -127,6 +128,7 @@ fn validate_function(
     f: &Function,
     capabilities: &crate::aggregate::Capabilities,
 ) -> Result<(), ValidationError> {
+    let mut pattern_work = crate::patterns::Budget::default();
     require(f.entry.0 < f.blocks.len(), "invalid entry block")?;
     for ty in f.parameters.iter().chain(std::iter::once(&f.result)) {
         require(
@@ -224,6 +226,64 @@ fn validate_function(
             };
             let result = instruction.result.map(|r| r.ty);
             let expected = match &instruction.kind {
+                InstructionKind::MatchCapture(c) => {
+                    let selected =
+                        crate::advanced_ir::source_type(f, &c.source, program.types(), &value_type)
+                            .map_err(ValidationError)?;
+                    require(
+                        selected == c.ty
+                            && program.types().valid(c.ty)
+                            && c.ty.referent().is_none(),
+                        "invalid match capture type",
+                    )?;
+                    require(
+                        (c.mode == crate::patterns::Mode::Consume)
+                            == matches!(c.source, crate::enums::ObservationSource::Value(_)),
+                        "owned capture requires complete ownership transfer",
+                    )?;
+                    crate::advanced_ir::mutable_source(f, c).map_err(ValidationError)?;
+                    None
+                }
+                InstructionKind::MatchProbe { capture, candidate } => {
+                    crate::advanced_ir::candidate(f, *capture, *candidate)
+                        .map_err(ValidationError)?;
+                    Some(Type::Bool)
+                }
+                InstructionKind::MatchGuard {
+                    capture,
+                    candidate,
+                    condition,
+                } => {
+                    crate::advanced_ir::candidate(f, *capture, *candidate)
+                        .map_err(ValidationError)?;
+                    require(
+                        value_type(*condition)? == Type::Bool,
+                        "match guard requires bool",
+                    )?;
+                    None
+                }
+                InstructionKind::MatchBind {
+                    capture,
+                    candidate,
+                    tentative,
+                    bindings,
+                } => {
+                    crate::advanced_ir::binding_types(
+                        f,
+                        *capture,
+                        *candidate,
+                        *tentative,
+                        bindings,
+                        program.types(),
+                        (capabilities, &mut pattern_work),
+                    )
+                    .map_err(ValidationError)?;
+                    None
+                }
+                InstructionKind::MatchFail(c) => {
+                    crate::advanced_ir::capture(f, *c).map_err(ValidationError)?;
+                    None
+                }
                 InstructionKind::EnumConstruct { variant, fields } => {
                     let declaration = variant.declaration(program.types()).ok_or_else(|| {
                         ValidationError("invalid enum variant construction".into())
@@ -772,6 +832,10 @@ fn validate_function(
                 "instruction result type/presence mismatch",
             )?;
             let operands: Vec<ValueId> = match &instruction.kind {
+                InstructionKind::MatchCapture(c) => match c.source {
+                    crate::enums::ObservationSource::Value(v) => vec![v],
+                    _ => vec![],
+                },
                 InstructionKind::EnumObserve(source)
                 | InstructionKind::EnumSelect { source, .. } => match **source {
                     crate::enums::ObservationSource::Value(v) => vec![v],
@@ -853,11 +917,13 @@ fn validate_function(
         parameters.len() == f.parameters.len(),
         "missing incoming parameter value",
     )?;
+    crate::advanced_ir::validate(f, program.types(), capabilities).map_err(ValidationError)?;
     crate::match_ir::validate(f, program.types(), capabilities).map_err(ValidationError)?;
     crate::indexed::validate(f, program.types()).map_err(ValidationError)?;
     let facts = crate::binding_analysis::analyze(f, Some(capabilities))
         .map_err(|d| ValidationError(d.message))?;
-    crate::loan_analysis::analyze(program, f, &facts).map_err(|d| ValidationError(d.message))
+    crate::loan_analysis::analyze(program, f, &facts, capabilities)
+        .map_err(|d| ValidationError(d.message))
 }
 
 fn reference_target(

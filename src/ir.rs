@@ -114,6 +114,24 @@ pub enum BinaryOp {
 }
 #[derive(Debug, Clone)]
 pub enum InstructionKind {
+    MatchCapture(Box<crate::advanced_ir::Capture>),
+    MatchProbe {
+        capture: BlockId,
+        candidate: usize,
+    },
+    MatchGuard {
+        capture: BlockId,
+        candidate: usize,
+        condition: ValueId,
+    },
+    MatchBind {
+        capture: BlockId,
+        candidate: usize,
+        tentative: bool,
+        bindings: Vec<crate::advanced_ir::Binding>,
+    },
+    MatchFail(BlockId),
+
     EnumSelect {
         source: Box<crate::enums::ObservationSource>,
         consuming: bool,
@@ -386,6 +404,25 @@ impl fmt::Display for Program {
                         write!(f, "%{}: {} = ", value.id.0, value.ty)?;
                     }
                     let text = match &instruction.kind {
+                        InstructionKind::MatchCapture(c) => format!("match.capture {c:?}"),
+                        InstructionKind::MatchProbe { capture, candidate } => {
+                            format!("match.probe {} {candidate}", capture.0)
+                        }
+                        InstructionKind::MatchGuard {
+                            capture,
+                            candidate,
+                            condition,
+                        } => format!("match.guard {} {candidate} {}", capture.0, condition.0),
+                        InstructionKind::MatchBind {
+                            capture,
+                            candidate,
+                            tentative,
+                            bindings,
+                        } => format!(
+                            "match.bind {} {candidate} tentative={tentative} {bindings:?}",
+                            capture.0
+                        ),
+                        InstructionKind::MatchFail(c) => format!("match.exhausted {}", c.0),
                         InstructionKind::EnumSelect { source, consuming } => {
                             format!("enum_select {source:?} consuming={consuming}")
                         }

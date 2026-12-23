@@ -1,4 +1,5 @@
 //! The initial Cernic source frontend. Checking never executes source code.
+pub mod advanced_ir;
 pub mod aggregate;
 pub mod ast;
 pub mod backend;
@@ -30,6 +31,7 @@ mod name_resolution;
 mod named_constants;
 mod native_layout;
 pub mod parser;
+pub mod patterns;
 pub mod semantic;
 pub mod source;
 pub mod static_data;
@@ -49,13 +51,16 @@ pub fn check(source: &source::Source) -> Result<semantic::CheckedProgram, diagno
         diagnostics::Diagnostic::new(diagnostics::Phase::Semantic, span, message)
     })?;
     for function in &raw.functions {
+        advanced_ir::validate(function, raw.types(), &checked.capabilities).map_err(|message| {
+            diagnostics::Diagnostic::new(diagnostics::Phase::Semantic, function.span, message)
+        })?;
         indexed::validate(function, raw.types()).map_err(|message| {
             diagnostics::Diagnostic::new(diagnostics::Phase::Semantic, function.span, message)
         })?;
         let facts = binding_analysis::analyze(function, None)?;
         cleanup::reserve(function, &checked.capabilities, &facts, &mut budget)
             .map_err(lowering::LoweringError::diagnostic)?;
-        loan_analysis::analyze(&raw, function, &facts)?;
+        loan_analysis::analyze(&raw, function, &facts, &checked.capabilities)?;
     }
     Ok(checked)
 }

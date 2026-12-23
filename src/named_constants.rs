@@ -236,7 +236,7 @@ impl Discovery<'_> {
         while let Some(e) = pending.pop() {
             if let ExprKind::Match(m) = &e.kind {
                 for arm in &m.arms {
-                    if let crate::ast::Pattern::Variant { nominal, .. } = &arm.pattern {
+                    for nominal in crate::patterns::syntax(&arm.pattern).type_names() {
                         let id = self
                             .nominal
                             .get(&nominal.text)

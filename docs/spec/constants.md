@@ -343,3 +343,18 @@ remain errors. Match results can feed lengths, indices, assertions, counts and e
 return paths using evaluated numeric identity. Fieldless-only equality remains
 available; payload-bearing enum types do not gain equality. No consuming required
 match, arbitrary statement evaluator or runtime fallback is introduced.
+
+## Required advanced matches (v0.23)
+
+Required matches share typed structural/literal/range/alternative patterns and
+symbolic coverage with runtime matches. Every pattern, Boolean guard and arm is
+statically validated; all written guards and arms contribute conservative
+dependencies. Lexical pattern bindings shadow module constants. Only the captured
+value's first successful alternative is tested by its guard, and only the selected
+arm executes. False guards continue at the next arm. Valid unexecuted arithmetic
+failures remain unexecuted; invalid types, dependencies and operations reject.
+
+Consuming/borrowed required patterns, runtime calls and runtime fallback remain
+unsupported. Existing type-wide capabilities, defaults, precise omitted-field
+prerequisites, static storage, canonical indices, repetition behavior and the
+absent-Optional default exception are unchanged.

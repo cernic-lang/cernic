@@ -5,6 +5,17 @@ impl Builder<'_> {
         m: &ast::Match,
         result: Option<Type>,
     ) -> Result<Option<Value>, LoweringError> {
+        if self.records.advanced_matches.contains_key(&m.span) {
+            self.lower_advanced(m, result)
+        } else {
+            self.lower_basic_match(m, result)
+        }
+    }
+    fn lower_basic_match(
+        &mut self,
+        m: &ast::Match,
+        result: Option<Type>,
+    ) -> Result<Option<Value>, LoweringError> {
         let plan = self
             .records
             .matches

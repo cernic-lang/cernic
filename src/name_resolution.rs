@@ -138,6 +138,9 @@ impl Resolver<'_> {
                     ));
                 }
             }
+            if let Some(guard) = &arm.guard {
+                self.expression(guard)?;
+            }
             match &arm.body {
                 MatchBody::Expression(e) => self.expression(e)?,
                 MatchBody::Block(b) => self.statements(&b.statements)?,

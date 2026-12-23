@@ -26,6 +26,7 @@ pub(crate) fn validate(
     shapes: &[Shape],
     caps: &Capabilities,
 ) -> Result<(), (Span, String)> {
+    crate::advanced_ir::metadata(p).map_err(|message| (Span::new(0, 0), message))?;
     let types = p.types();
     let mut costs = Vec::new();
     let mut metadata = 0usize;
@@ -132,6 +133,17 @@ pub(crate) fn validate(
                         b
                     }
                     InstructionKind::Destroy(p) => place(*p)?.1,
+                    InstructionKind::MatchBind { bindings, .. } => {
+                        for b in bindings {
+                            charge(place(b.place)?.0, i.span)?;
+                            charge(1, i.span)?;
+                        }
+                        0
+                    }
+                    InstructionKind::MatchCapture(c) => {
+                        charge(cost(c.ty).0, i.span)?;
+                        c.candidates.len()
+                    }
                     InstructionKind::EnumBind { bindings, .. } => {
                         for p in bindings.iter().flatten() {
                             charge(place(*p)?.0, i.span)?;

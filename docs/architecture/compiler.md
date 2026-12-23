@@ -906,3 +906,91 @@ previous representation. The final validation walk also remains bounded by the
 existing generated-instruction limit. This bounds added alternative-processing work, not
 all CFG processing, compiler time or memory. The correction adds no recursive
 traversal, IR operation, native metadata or change to the match selection protocol.
+
+## Advanced matching and payload loans
+
+`pattern_parser` retains the existing basic enum syntax/protocol where no
+refinement is needed. Typed structural patterns in `patterns` carry exact types,
+variants, component paths, access modes and inclusive integer intervals. Coverage
+uses an iterative specialization matrix, splitting integer intervals at written
+endpoints rather than enumerating integer domains. Guards never establish
+guaranteed coverage. Runtime alternatives expand only under a checked work budget;
+required matching instead uses bounded explicit backtracking. Both retain written
+alternative order and skip to the next arm after a false guard.
+
+Advanced runtime IR separates `MatchCapture`, `MatchProbe`, tentative `MatchBind`,
+`MatchGuard` and committed `MatchBind`. Capture records either transferred ownership
+or a stable authorized place/address. Probe tests enclosing tags before typed child
+reads. Tentative scopes contain only eligible Copy values and shared descriptors;
+their cleanup precedes guard dispatch. Committed binding atomically establishes
+all selected owners/capabilities. Consuming wildcards become hidden owners, in the
+same depth-first declaration order as explicit bindings. Existing reverse cleanup
+therefore implements the accepted ignored-payload ordering. Outgoing expression
+results enter parent-scope internal storage before arm cleanup.
+
+`advanced_ir` checks exact patterns, complete bindings, permissions, all structural
+predecessors (including unreachable ones), and finite capture/selection/guard/commit
+state across every CFG edge. Unequal incoming evidence, reuse, abandonment and
+invalid scope exits reject. An independently proven exhaustive unguarded pattern
+set makes the explicit terminal `MatchFail` self-loop unreachable at runtime; it
+does not fabricate a value or discharge ownership. Basic enum selection retains
+its existing validator. Ordinary ownership, initialization, destination protection
+and cleanup validation still run over both protocols.
+
+Payload paths add exact nominal/variant/component steps to existing field/index
+paths. Checked compact IDs preserve the existing 16-byte projection-step size and
+64-step path bound. Siblings within one active variant may be disjoint; different
+variants of one enum conservatively overlap despite distinct semantic identities.
+An analysis-only expansion translates committed references to existing borrow and
+reborrow effects. Synthetic loan IDs retain an arm boundary through copies, calls
+and descendant lineage. Outer stores and returns reject even for static referents.
+For each reachable pending capture, loan analysis snapshots the complete possible
+storage origins and retained descriptor ancestry at the capture instruction after
+its existing CFG origin fixed point. Structural tests, tentative bindings, guard
+evaluation and false-guard continuation keep these dependencies until commitment
+or the validated failure path. Whole-owner movement, destruction, replacement and
+scope termination cannot invalidate any possible origin; descriptor invalidation
+cannot end the immediate or retained ancestor capability. Projected regions still
+use existing overlap checks, so unrelated guard effects and disjoint sibling
+access remain available. The snapshot is conservative across CFG joins and loop
+reentry, while committed payload references retain their separate arm-local loan
+and lifetime obligations. Additional lineage visits, origin projection and
+pending-dependency comparisons charge the existing pattern-work budget.
+
+Native matching reuses the existing tagged layout, opaque owned transport and
+pointer representation. Captured addresses execute once, including checked indices.
+Probes short-circuit before inactive typed reads; payload references are exact
+validated offsets into existing storage. No runtime loan metadata, partial owner
+flags, new public ABI or payload layout is introduced.
+
+### Pattern work and stack boundaries
+
+All previous limits remain. New pattern depth is 64 (also subject to the existing
+combined parser and expression limits); cumulative parsed pattern nodes are 262144.
+The 262144-unit pattern-work scale separately bounds compilation-wide source pattern
+checking/coverage/alternative expansion, required pattern evaluation, runtime
+lowering, and independent IR metadata. It bounds each function's independent
+evidence analysis, analysis-effect expansion and new payload-region checks.
+Units include visited nodes, child slots, specialized matrix cells/rows, interval
+cuts, copied continuations, alternative products, binding-path steps, remapped
+semantic records, capture states, CFG propagation and compared region pairs.
+Checked charges precede the corresponding expansion; failed individual charges
+leave their counter unchanged. Counters do not reset per written arm or alternative.
+Independent metadata counts every candidate and binding path, including unreachable
+ones. New instructions also use the unchanged compilation-wide raw/cleanup budget;
+hidden owners retain existing cleanup preflight. Terminator treatment is unchanged.
+
+Pattern depth, ordinary expression size, type shapes and instruction budgets may
+dominate individual pattern limits. Runtime alternatives intentionally trade bounded
+body duplication for explicit candidate evidence; large products can be rejected
+even when symbolic coverage is inexpensive. Analysis normalizations are bounded
+compiler data, not emitted program instructions. These allowances do not bound all
+compiler memory or execution time.
+
+Recursive expression dispatch keeps large emission frames in separate helpers.
+The implementation caught and corrected both projection-size growth and a heavy
+advanced-match lowering frame against real debug compiler processes. Patterns,
+type/layout and existing expression paths retain bounded recursion; coverage,
+required backtracking, native probe traversal and evidence processing are iterative.
+Deep normal matches avoid copying whole semantic records; alternative-body remaps
+are precharged. No host stack, build profile or existing nesting limit was changed.

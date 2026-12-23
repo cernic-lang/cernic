@@ -1,0 +1,23 @@
+struct Reading { value: i32 }
+enum Measurement { Missing, Valid(Reading), Invalid(i32) }
+fn normalize(measurement: &mut Measurement) -> unit {
+    match mut *measurement {
+        Measurement::Valid(ref mut reading) => { reading.value = 42; },
+        _ => {},
+    }
+    return ();
+}
+fn decode(measurement: &Measurement) -> i32 {
+    return match *measurement {
+        Measurement::Missing => 0,
+        Measurement::Valid(ref reading) if reading.value > 0 => reading.value,
+        Measurement::Valid(_) => 0,
+        Measurement::Invalid(0..=10) => 1,
+        Measurement::Invalid(_) => 2,
+    };
+}
+fn main() -> i32 {
+    var measurement: Measurement = Measurement::Valid(Reading { value: 7 });
+    normalize(&mut measurement);
+    return decode(&measurement);
+}

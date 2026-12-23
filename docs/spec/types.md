@@ -60,7 +60,7 @@ Ordinary match is exhaustive, including nested alternatives. It evaluates the sc
 
 Integer, bool, char and variant patterns are initial directions; string literal patterns and discrete integer/char ranges are intended. Floating and arbitrary user-defined patterns are deferred. [Branch compatibility](compatibility.md#inference) governs results; Never contributes no normal value.
 
-Existing places match read-only by default. Mutable or consuming matching is explicit; new owned temporaries can transfer under ordinary rules. A consuming match owns its scrutinee but commits payload extraction only after arm selection. Failed guards leave it intact. Ignored owners are cleaned; selected-arm exit is the preferred initial boundary, with exact interleaving of extracted and remaining fields still [open](../open-questions.md). Active payload borrows prevent invalidating variant replacement. Custom-destructor extraction remains restricted. Match/scrutinee/guard lifetimes follow [execution regions](execution.md#cleanup-regions).
+Existing places match read-only by default. Mutable or consuming matching is explicit; new owned temporaries can transfer under ordinary rules. A consuming match owns its scrutinee but commits payload extraction only after arm selection. Failed guards leave it intact. Ignored owning subtrees become hidden arm-local owners at commitment. Visible and hidden owners establish in depth-first declaration order (arrays ascending), then use ordinary reverse-order cleanup at selected-arm exit. Outgoing owned results transfer before cleanup. Active payload borrows prevent invalidating variant replacement. Custom-destructor extraction remains restricted. Match/scrutinee/guard lifetimes follow [execution regions](execution.md#cleanup-regions).
 
 Closed public enum additions may break exhaustive source matches. Explicit non-exhaustive API contracts are intended, requiring external fallback without third-party extension. Empty user enum syntax and general uninhabited analysis remain deferred; representation support for omitted alternatives does not settle those features.
 
@@ -149,5 +149,20 @@ arrays do not break a recursive dependency. Copy opt-in is verified type-wide,
 while constant materialization is independent of Copy. Equality/inequality remains
 limited to entirely fieldless declarations. See the [provisional matching syntax](syntax.md#payload-enums-and-basic-matching-v022)
 and [ownership boundary](memory.md#implemented-payload-matching-and-cleanup-v022).
-Optional/Result, generic enums, persistent payload borrowing, numeric mappings
+Optional/Result, generic enums, escaping payload borrowing, numeric mappings
 and representation controls remain deferred, preserving their accepted contracts.
+
+## Implemented advanced matching boundary (v0.23)
+
+Nested enum, complete struct and exact-length array patterns compose with bool,
+Unit and exact-type integer literal/inclusive-range patterns. Alternatives bind
+identical names, types and access modes. Coverage is symbolic; guarded arms never
+establish guaranteed coverage. The initial diagnostic policy rejects provably
+redundant whole arms, without proving arbitrary guard conditions.
+
+Existing places remain read-only by default. `match mut place` explicitly permits
+exclusive arm-scoped payload references; `match move local` consumes a whole owner.
+Fresh owned scrutinees follow consuming rules. A custom-destructor struct can move
+whole into a binding or hidden owner, but cannot be structurally decomposed by a
+consuming pattern. Ignored subtrees follow the cleanup rule above. This is complete
+decomposition, not general partial ownership.

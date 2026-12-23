@@ -226,3 +226,54 @@ An internal counter test checks exact capacity and arithmetic overflow. CLI test
 reach the existing 62-level runtime match boundary in an assignment RHS, reject the
 next level and preserve zero-count initializer nonexecution. These are finite
 regressions, not a proof of soundness or universal stack safety.
+
+### Advanced matching and payload-reference evidence
+
+`tests/advanced_matching.rs` covers nested products, all eight integer domains,
+guards, alternatives with different binding paths, complete consuming patterns,
+payload-reference permissions, forwarding and escape rejection. A nine-value enum
+product truth table specifies selection independently; eight populated cases are
+also required constants. Full-width predicates run before small process statuses.
+Static-reference tests combine narrow fields, u64 maximum, i64 minimum, Unit and
+nested arrays. Existing object and linked-data layout regressions remain unchanged.
+
+Internal pattern tests compare symbolic coverage with all 512 subsets of nine
+patterns over the four `[bool;2]` values, and exercise five interval properties for
+each of eight integer widths. These finite oracles do not enumerate integer domains.
+The counter test accepts exactly 262144 units and checks the next charge and
+arithmetic overflow without changing the counter. A three-way Boolean product is
+accepted; an 18-component alternative product receives a controlled work diagnostic.
+
+`tests/advanced_ir.rs` includes a protocol authored without source lowering, four
+valid protocol counterparts and 35 malformed cases through both validation entry
+points. They exercise capture identity, structural predecessor sets, stale backedges,
+guard commitment, complete hidden-owner transfer, exact payload permissions, lexical
+escape, invalid type metadata and bounded candidate expansion. No panic counts as
+successful rejection. Existing enum selection and destination-protection IR tests
+remain applicable.
+
+The corrective pending-capture regression checks the original invalid owner move
+through a reference in true and false guards, retained descriptor ancestry and a
+false-guard continuation. Guarded IR counterparts reject movement and destruction
+of the owner, ancestor descriptor and immediate descriptor, plus destruction of
+either possible owner at a CFG join, through both validation entry points. A
+separate fully hand-authored guarded CFG rejects ancestor termination while its
+valid false-guard continuation remains accepted. Valid
+source counterparts retain unrelated
+guard effects and shared reborrowing. The native reference-capture trace expects
+`1,2,9,42,7`: one scrutinee construction, permitted guard effect, guard temporary
+cleanup, next-arm observation and final owner cleanup.
+
+Six new trace tests execute seven native cases. Independent expected sequences cover
+depth-first hidden ownership (`5,4,2,1,42,3`), selected-alternative cleanup
+(`2,3,42,4,1`), both guard outcomes (`9,42,1`), guard cleanup abort (`9`) and captured
+index order (`1,2,42,1`). Existing panic status/diagnostic assertions are retained.
+The executable nesting regression checks 62 runtime matches and 63 required matches,
+executes both, and requires controlled parser rejection beyond the runtime boundary.
+The old call/index, aggregate, assignment and zero-count regressions remain enabled.
+
+The standalone inventory adds `advanced_matching`, for 32 examples. The approved
+example uses the existing `unit` return type spelling; `()` remains its value syntax.
+The laboratory, CI matrix, permanent Linux crash containment and concurrency settings
+are unchanged. Local Windows results and external probe evidence are reported with
+the implementation snapshot; hosted verification remains a separate release gate.

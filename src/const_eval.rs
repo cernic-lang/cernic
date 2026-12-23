@@ -15,6 +15,7 @@ pub const MAX_WORK: usize = 262_144;
 #[derive(Debug, Default)]
 pub struct Budget {
     work: usize,
+    patterns: crate::patterns::Budget,
 }
 fn error(span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, message)
@@ -99,7 +100,7 @@ impl ConstValue {
             _ => return Err(error(span, "constant integer type required")),
         })
     }
-    fn magnitude(self, span: Span) -> Result<i128, Diagnostic> {
+    pub(crate) fn magnitude(self, span: Span) -> Result<i128, Diagnostic> {
         Ok(match self {
             Self::I8(n) => i128::from(n),
             Self::U8(n) => i128::from(n),
@@ -301,6 +302,9 @@ fn pattern_uses(expr: &Expr) -> std::collections::HashSet<Span> {
             Task::Arm(arm) => {
                 scopes.push(arm.pattern.names());
                 pending.push(Task::Pop);
+                if let Some(guard) = &arm.guard {
+                    pending.push(Task::Expr(guard));
+                }
                 if let crate::ast::MatchBody::Expression(e) = &arm.body {
                     pending.push(Task::Expr(e));
                 }
@@ -347,6 +351,7 @@ fn evaluate_prepared(
     let types = info.expressions.iter().map(|e| (e.span, e.ty)).collect();
     let widenings = info.widenings.iter().map(|w| (w.span, w.to)).collect();
     Evaluator {
+        required_patterns: info.required_patterns,
         matches: info.matches,
         bindings: Vec::new(),
         variants: info.variants,
@@ -382,6 +387,7 @@ pub(crate) fn required_integer_with(
     usize::try_from(n).map_err(|_| error(expr.span, "required length/index is unrepresentable"))
 }
 struct Evaluator<'a> {
+    required_patterns: HashMap<Span, crate::patterns::RequiredPlan>,
     matches: HashMap<Span, crate::enums::MatchPlan>,
     bindings: Vec<HashMap<String, ConstValue>>,
     variants: HashMap<Span, (crate::enums::VariantId, Vec<usize>)>,
@@ -427,6 +433,9 @@ fn projection_prefix(mut base: &Expr) -> Result<(&Expr, Vec<&Expr>), Diagnostic>
 }
 impl Evaluator<'_> {
     fn match_value(&mut self, m: &crate::ast::Match) -> Result<ConstValue, Diagnostic> {
+        if self.required_patterns.contains_key(&m.span) {
+            return self.advanced_match(m);
+        }
         let scrutinee = self.expression(&m.scrutinee)?;
         let (ConstValue::Enum(variant) | ConstValue::EnumPayload { variant, .. }) = scrutinee
         else {
@@ -450,6 +459,41 @@ impl Evaluator<'_> {
         let value = self.expression(expr);
         self.bindings.pop();
         value
+    }
+    fn advanced_match(&mut self, m: &crate::ast::Match) -> Result<ConstValue, Diagnostic> {
+        let value = self.expression(&m.scrutinee)?;
+        let plan = self.required_patterns[&m.span].clone();
+        for (arm, pattern) in m.arms.iter().zip(&plan.arms) {
+            self.step(arm.span)?;
+            let Some(bindings) = crate::patterns::constant_bindings(
+                pattern,
+                value,
+                self.arena,
+                &mut self.budget.patterns,
+            )?
+            else {
+                continue;
+            };
+            self.bindings.push(bindings.into_iter().collect());
+            let selected = if let Some(guard) = &arm.guard {
+                match self.expression(guard)? {
+                    ConstValue::Bool(b) => b,
+                    _ => return Err(error(guard.span, "match guard requires bool")),
+                }
+            } else {
+                true
+            };
+            if selected {
+                let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                    return Err(error(arm.span, "required match needs expression arms"));
+                };
+                let result = self.expression(e);
+                self.bindings.pop();
+                return result;
+            }
+            self.bindings.pop();
+        }
+        Err(error(m.span, "required match has no selected arm"))
     }
     fn variant(&mut self, e: &Expr) -> Result<ConstValue, Diagnostic> {
         let (variant, order) = self.variants[&e.span].clone();
@@ -869,11 +913,139 @@ fn type_check_in(
             _ => unreachable!("validated eligibility"),
         })
     }
+    fn advanced_scopes(
+        m: &crate::ast::Match,
+        ty: Type,
+        world: &mut Typing<'_>,
+    ) -> Result<
+        (
+            crate::patterns::RequiredPlan,
+            Vec<HashMap<String, ConstValue>>,
+        ),
+        Diagnostic,
+    > {
+        let plan =
+            crate::patterns::required(m, ty, world.types, world.caps, &mut world.budget.patterns)?;
+        let mut scopes = Vec::new();
+        for p in &plan.arms {
+            let mut scope = HashMap::new();
+            for (n, t, _) in crate::patterns::bindings(p, &mut world.budget.patterns)? {
+                scope.insert(
+                    n.text,
+                    ConstValue::Aggregate {
+                        ty: t,
+                        node: usize::MAX,
+                    },
+                );
+            }
+            scopes.push(scope);
+        }
+        Ok((plan, scopes))
+    }
+    fn advanced_established(
+        m: &crate::ast::Match,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &mut Typing<'_>,
+    ) -> Result<Option<Type>, Diagnostic> {
+        let ty = established(&m.scrutinee, resolve, world)?.unwrap_or(Type::I32);
+        let (_, scopes) = advanced_scopes(m, ty, world)?;
+        let mut known = Vec::new();
+        for (arm, scope) in m.arms.iter().zip(&scopes) {
+            let local = |n: &crate::ast::Name| {
+                scope
+                    .get(&n.text)
+                    .copied()
+                    .map(Ok)
+                    .unwrap_or_else(|| resolve(n))
+            };
+            let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                return Err(error(arm.span, "required match needs expression arms"));
+            };
+            if let Some(t) = established(e, &local, world)? {
+                known.push(t);
+            }
+        }
+        let result = known
+            .iter()
+            .copied()
+            .find(|to| known.iter().all(|from| from == to || from.widens_to(*to)));
+        if result.is_none() && !known.is_empty() {
+            return Err(error(m.span, "incompatible match result types"));
+        }
+        Ok(result)
+    }
+    fn advanced_value(
+        m: &crate::ast::Match,
+        context: Option<Type>,
+        info: &mut semantic::FunctionSemantics,
+        resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
+        world: &mut Typing<'_>,
+        selections: &mut HashMap<Span, usize>,
+    ) -> Result<Type, Diagnostic> {
+        let ty = visit(&m.scrutinee, None, info, resolve, world, selections)?;
+        let (plan, scopes) = advanced_scopes(m, ty, world)?;
+        let mut known = Vec::new();
+        for (arm, scope) in m.arms.iter().zip(&scopes) {
+            let local = |n: &crate::ast::Name| {
+                scope
+                    .get(&n.text)
+                    .copied()
+                    .map(Ok)
+                    .unwrap_or_else(|| resolve(n))
+            };
+            let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                return Err(error(arm.span, "required match needs expression arms"));
+            };
+            if let Some(t) = established(e, &local, world)? {
+                known.push(t);
+            }
+        }
+        let mut result = context.or_else(|| {
+            known
+                .iter()
+                .copied()
+                .find(|to| known.iter().all(|from| from == to || from.widens_to(*to)))
+        });
+        if result.is_none() && !known.is_empty() {
+            return Err(error(m.span, "incompatible match result types"));
+        }
+        for (arm, scope) in m.arms.iter().zip(&scopes) {
+            let local = |n: &crate::ast::Name| {
+                scope
+                    .get(&n.text)
+                    .copied()
+                    .map(Ok)
+                    .unwrap_or_else(|| resolve(n))
+            };
+            if let Some(guard) = &arm.guard {
+                let actual = visit(guard, Some(Type::Bool), info, &local, world, selections)?;
+                adapt(guard, actual, Type::Bool, info)?;
+            }
+            let crate::ast::MatchBody::Expression(e) = &arm.body else {
+                unreachable!()
+            };
+            let actual = visit(e, result, info, &local, world, selections)?;
+            adapt(e, actual, *result.get_or_insert(actual), info)?;
+        }
+        info.required_patterns.insert(m.span, plan);
+        Ok(result.unwrap_or(Type::Unit))
+    }
     fn established_match(
         m: &crate::ast::Match,
         resolve: &dyn Fn(&crate::ast::Name) -> Result<ConstValue, Diagnostic>,
         world: &mut Typing<'_>,
     ) -> Result<Option<Type>, Diagnostic> {
+        if crate::patterns::advanced(m)
+            || m.arms
+                .iter()
+                .all(|a| matches!(a.pattern, crate::ast::Pattern::Wildcard(_)))
+                && !matches!(
+                    established(&m.scrutinee, resolve, world)?,
+                    Some(Type::Enum(_))
+                )
+        {
+            return advanced_established(m, resolve, world);
+        }
         let Some(Type::Enum(n)) = established(&m.scrutinee, resolve, world)? else {
             return Err(error(m.span, "match requires an enum scrutinee"));
         };
@@ -1109,7 +1281,10 @@ fn type_check_in(
                 let (step, next) =
                     semantic::resolve_projection(ty, field, world.types, world.integers)?;
                 let (crate::aggregate::ProjectionStep::Field(selected)
-                | crate::aggregate::ProjectionStep::Index(selected)) = step;
+                | crate::aggregate::ProjectionStep::Index(selected)) = step
+                else {
+                    return Err(error(e.span, "invalid constant projection"));
+                };
                 selections.insert(field.span, selected);
                 ty = next;
             }
@@ -1320,6 +1495,17 @@ fn type_check_in(
         world: &mut Typing<'_>,
         selections: &mut HashMap<Span, usize>,
     ) -> Result<Type, Diagnostic> {
+        if crate::patterns::advanced(m)
+            || m.arms
+                .iter()
+                .all(|a| matches!(a.pattern, crate::ast::Pattern::Wildcard(_)))
+                && !matches!(
+                    established(&m.scrutinee, resolve, world)?,
+                    Some(Type::Enum(_))
+                )
+        {
+            return advanced_value(m, context, info, resolve, world, selections);
+        }
         let Type::Enum(nominal) = visit(&m.scrutinee, None, info, resolve, world, selections)?
         else {
             return Err(error(m.span, "match requires an enum scrutinee"));
@@ -1710,6 +1896,7 @@ mod tests {
             let types = HashMap::from([(e.span, to), (left.span, from), (right.span, to)]);
             let mut budget = Budget::default();
             let mut evaluator = Evaluator {
+                required_patterns: HashMap::new(),
                 matches: HashMap::new(),
                 bindings: Vec::new(),
                 variants: HashMap::new(),
@@ -1738,6 +1925,7 @@ mod tests {
         types.insert(right.span, Type::I64);
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            required_patterns: HashMap::new(),
             matches: HashMap::new(),
             bindings: Vec::new(),
             variants: HashMap::new(),
@@ -1761,20 +1949,29 @@ mod tests {
     #[test]
     fn shifts_charge_both_static_and_executed_nodes() {
         let e = expr("0x15<<1");
-        let mut budget = Budget { work: MAX_WORK - 6 };
+        let mut budget = Budget {
+            work: MAX_WORK - 6,
+            ..Budget::default()
+        };
         assert_eq!(
             evaluate(&e, None, &mut budget).unwrap(),
             ConstValue::I32(42)
         );
         assert_eq!(budget.work, MAX_WORK);
-        let mut budget = Budget { work: MAX_WORK - 5 };
+        let mut budget = Budget {
+            work: MAX_WORK - 5,
+            ..Budget::default()
+        };
         assert!(
             evaluate(&e, None, &mut budget)
                 .unwrap_err()
                 .message
                 .contains("cumulative")
         );
-        let mut budget = Budget { work: usize::MAX };
+        let mut budget = Budget {
+            work: usize::MAX,
+            ..Budget::default()
+        };
         assert!(
             evaluate(&e, None, &mut budget)
                 .unwrap_err()
@@ -1787,13 +1984,19 @@ mod tests {
     fn cached_references_charge_static_and_selected_execution_work() {
         let e = expr("A+A");
         let resolve = |_: &crate::ast::Name| Ok(ConstValue::I32(21));
-        let mut budget = Budget { work: MAX_WORK - 6 };
+        let mut budget = Budget {
+            work: MAX_WORK - 6,
+            ..Budget::default()
+        };
         assert_eq!(
             evaluate_with(&e, None, &mut budget, &resolve).unwrap(),
             ConstValue::I32(42)
         );
         assert_eq!(budget.work, MAX_WORK);
-        let mut budget = Budget { work: MAX_WORK - 5 };
+        let mut budget = Budget {
+            work: MAX_WORK - 5,
+            ..Budget::default()
+        };
         assert!(
             evaluate_with(&e, None, &mut budget, &resolve)
                 .unwrap_err()
@@ -1802,7 +2005,10 @@ mod tests {
         );
         let e = expr("false && B");
         let resolve = |_: &crate::ast::Name| Ok(ConstValue::Bool(true));
-        let mut budget = Budget { work: MAX_WORK - 5 };
+        let mut budget = Budget {
+            work: MAX_WORK - 5,
+            ..Budget::default()
+        };
         assert_eq!(
             evaluate_with(&e, None, &mut budget, &resolve).unwrap(),
             ConstValue::Bool(false)
@@ -1862,7 +2068,10 @@ mod tests {
                 .message
                 .contains("node limit")
         );
-        let mut budget = Budget { work: MAX_WORK - 2 };
+        let mut budget = Budget {
+            work: MAX_WORK - 2,
+            ..Budget::default()
+        };
         assert!(evaluate(&leaf, None, &mut budget).is_ok());
         assert!(
             evaluate(&leaf, None, &mut budget)
@@ -1870,10 +2079,14 @@ mod tests {
                 .message
                 .contains("cumulative")
         );
-        let mut budget = Budget { work: usize::MAX };
+        let mut budget = Budget {
+            work: usize::MAX,
+            ..Budget::default()
+        };
         assert!(budget.charge(S).is_err());
         let mut budget = Budget::default();
         let mut evaluator = Evaluator {
+            required_patterns: HashMap::new(),
             matches: HashMap::new(),
             bindings: Vec::new(),
             variants: HashMap::new(),

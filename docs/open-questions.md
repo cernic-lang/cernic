@@ -7,7 +7,6 @@ These are unresolved contracts or implementation risks, not a second roadmap. Ad
 - How should the static checker represent loans at joins and loops, partial place protection, reservation cancellation and simultaneous exclusive activation? Preserve the accepted rules; the solver and IR are not chosen.
 - How should cleanup regions, conditional initialization/drop flags and destructor-retained dependencies interact in lowering? General conditional cleanup is not implemented by the lab; modeled candidate-state rollback is not a universal language transaction guarantee.
 - Which general partial moves, delayed initialization and moved-binding reinitialization forms are supported? Custom-destructor field extraction remains restricted. Detailed relocation, address-sensitive types, stable-owner transfer, pinning and self-reference are unfinished. The ordinary generic movement guarantee must survive any extension.
-- What is the exact interleaving of ignored owning match payloads with extracted arm locals at selected-arm exit? The preferred boundary is retained; do not invent an order during consolidation.
 - How will advanced multiple-origin lifetimes, higher-ranked/lending contracts and dynamic eligibility be verified? Borrowed shared payloads remain restricted initially. Native pointer reconstruction and trusted external-storage APIs need precise contracts beyond numerical snapshots.
 - General zero-sized place identity, logical collection capacity and address equality require further work. The laboratory's controlled empty roots and compact prefixes are not general solutions.
 
@@ -45,8 +44,8 @@ first dynamic step. Future work includes persistent dynamic borrowing, refined d
 aggregate-subobject replacement and broader temporary projections. These remain distinct from
 the implemented Copy reads and primitive writes; none changes accepted long-term place semantics.
 
-The v0.22 complete-consuming match subset deliberately avoids ignored owning
-payloads: every active component transfers into an arm binding in declaration
-order. Read-only matches can ignore non-Copy payloads without extracting them.
-Neither subset resolves the ignored-payload cleanup interleaving question above;
-persistent payload references and partial consuming patterns remain future work.
+The approved v0.23 rule resolves ignored-owner cleanup interleaving: visible and
+hidden arm owners establish in depth-first declaration order (arrays ascending),
+then use ordinary reverse-order cleanup. Later arm locals clean first; outgoing
+owned results transfer before cleanup. General partial ownership and payload
+references that escape an arm remain deferred.
