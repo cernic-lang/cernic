@@ -37,7 +37,16 @@ struct Region {
 }
 impl Region {
     fn overlaps(self, other: Self) -> bool {
-        self.contains(other) || other.contains(self)
+        if self.root != other.root {
+            return false;
+        }
+        for (a, b) in self.field.as_slice().iter().zip(other.field.as_slice()) {
+            if a == b {
+                continue;
+            }
+            return matches!((a,b),(crate::aggregate::ProjectionStep::Variant{nominal:a,variant:av,..},crate::aggregate::ProjectionStep::Variant{nominal:b,variant:bv,..}) if a==b && av!=bv);
+        }
+        true
     }
     fn contains(self, other: Self) -> bool {
         self.root == other.root && other.field.as_slice().starts_with(self.field.as_slice())
@@ -64,6 +73,11 @@ struct Loan {
     parents: Set,
     parent_place: Option<usize>,
     span: Span,
+}
+#[derive(Default)]
+struct CaptureDependencies {
+    regions: BTreeSet<Region>,
+    descriptors: BTreeSet<usize>,
 }
 fn error(span: Span, text: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Semantic, span, text)
@@ -291,6 +305,23 @@ fn lineage(id: usize, loans: &BTreeMap<usize, Loan>) -> Set {
     }
     result
 }
+fn pattern_lineage(
+    id: usize,
+    loans: &BTreeMap<usize, Loan>,
+    work: &std::cell::RefCell<crate::patterns::Budget>,
+    span: Span,
+) -> Result<Set, Diagnostic> {
+    let mut result = Set::new();
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        work.borrow_mut().charge(1, span)?;
+        if result.insert(id) {
+            work.borrow_mut().charge(loans[&id].parents.len(), span)?;
+            pending.extend(&loans[&id].parents);
+        }
+    }
+    Ok(result)
+}
 fn origins(id: usize, loans: &BTreeMap<usize, Loan>) -> BTreeSet<Region> {
     loans[&id].regions.clone()
 }
@@ -398,9 +429,26 @@ pub(crate) fn analyze(
     program: &Program,
     f: &Function,
     facts: &binding_analysis::Analysis,
+    capabilities: &crate::aggregate::Capabilities,
 ) -> Result<(), Diagnostic> {
+    let pattern_inputs = crate::advanced_ir::validate(f, program.types(), capabilities)
+        .map_err(|s| error(f.span, s))?;
+    let original = f;
+    let pattern_work = std::cell::RefCell::new(crate::patterns::Budget::default());
     let authorized;
-    let f = if f.accesses.is_empty() && !crate::enums::has_observations(f) {
+    let mut boundaries = BTreeMap::new();
+    let f = if f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| matches!(i.kind, InstructionKind::MatchCapture(_)))
+    {
+        let (expanded, limits) =
+            crate::advanced_ir::loan_function(f).map_err(|s| error(f.span, s))?;
+        authorized = expanded;
+        boundaries = limits;
+        &authorized
+    } else if f.accesses.is_empty() && !crate::enums::has_observations(f) {
         f
     } else {
         authorized = crate::indexed::authorization(f);
@@ -533,6 +581,74 @@ pub(crate) fn analyze(
             break;
         }
     }
+    // Snapshot every possible origin at the capture instruction, after the
+    // existing loan fixed point. A guard may move a descriptor, so deriving
+    // dependencies from its later occupancy would lose the captured origin.
+    let mut capture_dependencies = BTreeMap::new();
+    for (bid, block) in f.blocks.iter().enumerate() {
+        if !facts.reachable[bid] {
+            continue;
+        }
+        let mut state = inputs[bid].clone();
+        let mut values = BTreeMap::new();
+        for i in &block.instructions {
+            pattern_work.borrow_mut().charge(1, i.span)?;
+            if let InstructionKind::MatchCapture(c) = &i.kind {
+                let mut dependencies = CaptureDependencies::default();
+                let (descriptor, field) = match c.source {
+                    crate::enums::ObservationSource::Place { place, field } => {
+                        dependencies.regions.insert(Region {
+                            root: Origin::Place(place.0),
+                            field,
+                        });
+                        (None, field)
+                    }
+                    crate::enums::ObservationSource::Reference { reference, field } => {
+                        (Some(reference), field)
+                    }
+                    crate::enums::ObservationSource::Indexed(id) => {
+                        let plan = &f.accesses[id.0];
+                        let field = plan.prefix();
+                        if reference(f, plan.root) {
+                            (Some(plan.root), field)
+                        } else {
+                            dependencies.regions.insert(Region {
+                                root: Origin::Place(plan.root.0),
+                                field,
+                            });
+                            (None, field)
+                        }
+                    }
+                    crate::enums::ObservationSource::Value(_) => (None, ProjectionPath::EMPTY),
+                };
+                if let Some(descriptor) = descriptor {
+                    dependencies.descriptors.insert(descriptor.0);
+                    pattern_work
+                        .borrow_mut()
+                        .charge(state[descriptor.0].len(), i.span)?;
+                    for loan in &state[descriptor.0] {
+                        for ancestor in pattern_lineage(*loan, &loans, &pattern_work, i.span)? {
+                            let parent = &loans[&ancestor];
+                            if let Some(place) = parent.parent_place {
+                                dependencies.descriptors.insert(place);
+                            }
+                        }
+                        pattern_work
+                            .borrow_mut()
+                            .charge(loans[loan].regions.len(), i.span)?;
+                        let projected = projected(&origins(*loan, &loans), field);
+                        dependencies.regions.extend(projected);
+                    }
+                    if dependencies.regions.is_empty() {
+                        return Err(error(i.span, "pending match capture has no valid origin"));
+                    }
+                }
+                pattern_work.borrow_mut().charge(1, i.span)?;
+                capture_dependencies.insert(bid, dependencies);
+            }
+            forward(program, f, i, &mut state, &mut values, &mut loans);
+        }
+    }
     let mut live_in = vec![Live::new(); f.blocks.len()];
     loop {
         let mut changed = false;
@@ -589,6 +705,10 @@ pub(crate) fn analyze(
         let mut state = inputs[bid].clone();
         let mut values = BTreeMap::new();
         let mut protection = facts.protections[bid].clone();
+        let mut captures: BTreeSet<_> = pattern_inputs[bid]
+            .as_ref()
+            .map(|s| s.keys().copied().collect())
+            .unwrap_or_default();
         for (index, i) in block.instructions.iter().enumerate() {
             // A descendant keeps all delegated ancestor permissions active,
             // including an exclusive ancestor of a shared child.
@@ -596,8 +716,125 @@ pub(crate) fn analyze(
                 .iter()
                 .flat_map(|id| lineage(*id, &loans))
                 .collect();
+            if let InstructionKind::Store { place, value }
+            | InstructionKind::Initialize { place, value }
+            | InstructionKind::Replace { place, value, .. } = i.kind
+                && !boundaries.is_empty()
+            {
+                for id in values.get(&value.0).into_iter().flatten() {
+                    for ancestor in pattern_lineage(*id, &loans, &pattern_work, i.span)? {
+                        if let Some(scope) = boundaries.get(&ancestor) {
+                            pattern_work.borrow_mut().charge(f.scopes.len(), i.span)?;
+                            if !within(f, place.0, *scope) {
+                                return Err(error(
+                                    i.span,
+                                    "payload reference cannot escape its selected arm",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            for id in &captures {
+                pattern_work.borrow_mut().charge(1, i.span)?;
+                let c =
+                    crate::advanced_ir::capture(original, BlockId(*id)).expect("validated capture");
+                let root = match c.source {
+                    crate::enums::ObservationSource::Place { place, .. } => Some(place),
+                    crate::enums::ObservationSource::Reference { reference, .. } => Some(reference),
+                    crate::enums::ObservationSource::Indexed(id) => Some(f.accesses[id.0].root),
+                    _ => None,
+                };
+                let dependencies = &capture_dependencies[id];
+                pattern_work
+                    .borrow_mut()
+                    .charge(dependencies.descriptors.len(), i.span)?;
+                pattern_work
+                    .borrow_mut()
+                    .charge(dependencies.regions.len(), i.span)?;
+                let invalid_dependency = match i.kind {
+                    InstructionKind::Move(p)
+                    | InstructionKind::Destroy(p)
+                    | InstructionKind::Cleanup(p)
+                    | InstructionKind::CleanupIf(p)
+                    | InstructionKind::Declare(p) => Some(p),
+                    InstructionKind::Store { place, .. }
+                    | InstructionKind::Initialize { place, .. }
+                    | InstructionKind::Replace { place, .. } => Some(place),
+                    _ => None,
+                };
+                if let Some(p) = invalid_dependency
+                    && (dependencies.descriptors.contains(&p.0)
+                        || dependencies
+                            .regions
+                            .iter()
+                            .any(|r| r.root == Origin::Place(p.0)))
+                {
+                    return Err(error(
+                        i.span,
+                        "cannot invalidate pending match capture or required descriptor",
+                    ));
+                }
+                if let InstructionKind::EnterScope(scope) | InstructionKind::ExitScope(scope) =
+                    i.kind
+                {
+                    pattern_work.borrow_mut().charge(f.scopes.len(), i.span)?;
+                    if dependencies
+                        .descriptors
+                        .iter()
+                        .any(|p| within(f, *p, scope))
+                        || dependencies
+                            .regions
+                            .iter()
+                            .any(|r| matches!(r.root, Origin::Place(p) if within(f, p, scope)))
+                    {
+                        return Err(error(
+                            i.span,
+                            "cannot invalidate pending match capture or required descriptor",
+                        ));
+                    }
+                }
+                if let Some(root) = root {
+                    let invalid = match i.kind {
+                        InstructionKind::Move(p)
+                        | InstructionKind::Destroy(p)
+                        | InstructionKind::Cleanup(p)
+                        | InstructionKind::CleanupIf(p)
+                        | InstructionKind::Declare(p) => p == root,
+                        InstructionKind::Store { place, .. }
+                        | InstructionKind::Initialize { place, .. }
+                        | InstructionKind::Replace { place, .. } => place == root,
+                        InstructionKind::EnterScope(scope) | InstructionKind::ExitScope(scope) => {
+                            pattern_work.borrow_mut().charge(f.scopes.len(), i.span)?;
+                            within(f, root.0, scope)
+                        }
+                        _ => false,
+                    };
+                    if invalid {
+                        return Err(error(
+                            i.span,
+                            "cannot invalidate pending match capture or required descriptor",
+                        ));
+                    }
+                }
+            }
             let protected =
                 |access: &BTreeSet<Region>, discharge: Option<usize>| -> Result<(), Diagnostic> {
+                    for id in &captures {
+                        let regions = &capture_dependencies[id].regions;
+                        let pairs = access
+                            .len()
+                            .checked_mul(regions.len())
+                            .ok_or_else(|| error(i.span, "pattern region work overflow"))?;
+                        pattern_work.borrow_mut().charge(pairs, i.span)?;
+                        if overlap(access, regions) {
+                            return Err(error(
+                                i.span,
+                                "exclusive access conflicts with pending match capture",
+                            ));
+                        }
+                    }
+
                     for (p, alternatives) in protection.iter().enumerate() {
                         for target in alternatives.iter().flatten() {
                             if Some(p) == discharge {
@@ -839,11 +1076,42 @@ pub(crate) fn analyze(
                 }
                 _ => {}
             }
+            match i.kind {
+                InstructionKind::MatchCapture(_) => {
+                    captures.insert(bid);
+                }
+                InstructionKind::MatchBind {
+                    capture,
+                    tentative: false,
+                    ..
+                } => {
+                    captures.remove(&capture.0);
+                }
+                _ => {}
+            }
             forward(program, f, i, &mut state, &mut values, &mut loans);
             binding_analysis::transfer_protection(f, i, &mut protection);
         }
         if let Some(value) = outgoing {
             let ids = values.get(&value.0).cloned().unwrap_or_default();
+            if !boundaries.is_empty() {
+                for id in &ids {
+                    if pattern_lineage(
+                        *id,
+                        &loans,
+                        &pattern_work,
+                        block.terminator.as_ref().unwrap().span,
+                    )?
+                    .iter()
+                    .any(|id| boundaries.contains_key(id))
+                    {
+                        return Err(error(
+                            block.terminator.as_ref().unwrap().span,
+                            "payload reference cannot escape its selected arm",
+                        ));
+                    }
+                }
+            }
             validate_outgoing(f, &ids, &loans, block.terminator.as_ref().unwrap().span)?;
         }
     }

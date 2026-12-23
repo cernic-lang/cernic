@@ -5,6 +5,8 @@ use crate::{
     source::Span,
 };
 use std::collections::HashMap;
+#[path = "advanced_matching.rs"]
+mod advanced_matching;
 #[path = "matching.rs"]
 mod matching;
 
@@ -203,6 +205,9 @@ pub(crate) fn projected_type(
             (ProjectionStep::Field(_), _) => {
                 return Err("field projection requires a nominal struct");
             }
+            (ProjectionStep::Variant { .. }, _) => {
+                return Err("payload projection requires active-pattern authorization");
+            }
             (ProjectionStep::Index(_), _) => return Err("index projection requires an array"),
         };
     }
@@ -346,6 +351,8 @@ pub struct ConstructionPlan {
 #[derive(Debug, Clone, Default)]
 pub struct FunctionSemantics {
     pub matches: HashMap<Span, crate::enums::MatchPlan>,
+    pub advanced_matches: HashMap<Span, crate::patterns::RuntimePlan>,
+    pub required_patterns: HashMap<Span, crate::patterns::RequiredPlan>,
     pub variants: HashMap<Span, (crate::enums::VariantId, Vec<usize>)>,
     pub inspections: std::collections::HashSet<Span>,
     pub indexed: HashMap<Span, crate::indexed::AccessPlan>,
@@ -658,6 +665,7 @@ pub fn check(syntax: Program) -> Result<CheckedProgram, Diagnostic> {
             shapes: &shapes,
             materialization_work: &mut materialization_work,
             match_work: &mut match_work,
+            unavailable_guard_bindings: std::collections::HashSet::new(),
             annotations: &annotations,
             constants: &constants,
             capabilities: &capabilities,
@@ -735,6 +743,7 @@ struct Checker<'a> {
     shapes: &'a [crate::aggregate::Shape],
     materialization_work: &'a mut usize,
     match_work: &'a mut usize,
+    unavailable_guard_bindings: std::collections::HashSet<usize>,
     annotations: &'a HashMap<Span, Type>,
     constants: &'a HashMap<Span, usize>,
     capabilities: &'a crate::aggregate::Capabilities,
@@ -826,7 +835,9 @@ impl Checker<'_> {
             path = path
                 .append(ProjectionPath::step(step))
                 .map_err(|m| error(field.span, m))?;
-            let (ProjectionStep::Field(index) | ProjectionStep::Index(index)) = step;
+            let (ProjectionStep::Field(index) | ProjectionStep::Index(index)) = step else {
+                return Err(error(expr.span, "invalid constant projection"));
+            };
             value = self.arena.children(value)[index];
         }
         Ok(Some((*id, Box::new(path), value)))
@@ -1047,12 +1058,25 @@ impl Checker<'_> {
         Ok(())
     }
     fn local(&self, name: &Name) -> Result<usize, Diagnostic> {
-        match self.resolutions.get(&name.span) {
+        let id = match self.resolutions.get(&name.span) {
             Some(Resolution::Declaration(span) | Resolution::Pattern(span)) => self
                 .info
                 .locals
                 .iter()
-                .position(|l| l.declaration == *span)
+                .rposition(|l| {
+                    l.declaration == *span && {
+                        let mut at = Some(self.scope);
+                        let mut found = false;
+                        while let Some(s) = at {
+                            if s == l.scope {
+                                found = true;
+                                break;
+                            }
+                            at = self.info.scopes[s].parent;
+                        }
+                        found
+                    }
+                })
                 .ok_or_else(|| error(name.span, "binding is unavailable in this context")),
             Some(Resolution::Local(id)) => Ok(*id),
             Some(Resolution::Static(_)) => Err(error(
@@ -1067,7 +1091,14 @@ impl Checker<'_> {
                 name.span,
                 format!("undefined identifier '{}'", name.text),
             )),
+        }?;
+        if self.unavailable_guard_bindings.contains(&id) {
+            return Err(error(
+                name.span,
+                "non-Copy and exclusive pattern bindings are unavailable before guard commitment",
+            ));
         }
+        Ok(id)
     }
     fn function(&self, name: &Name) -> Result<usize, Diagnostic> {
         match self.resolutions.get(&name.span) {
@@ -1316,7 +1347,7 @@ impl Checker<'_> {
         }
         if !write
             && !self.capabilities.get(ty).copy
-            && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&ungroup(expr).span))
+            && !self.info.inspections.contains(&ungroup(expr).span)
         {
             return Err(error(expr.span, "runtime-indexed extraction requires Copy"));
         }
@@ -1656,9 +1687,7 @@ impl Checker<'_> {
                     target: Resolution::Local(id),
                 });
                 let ty = self.info.locals[id].ty;
-                if !self.capabilities.get(ty).copy
-                    && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&expr.span))
-                {
+                if !self.capabilities.get(ty).copy && !self.info.inspections.contains(&expr.span) {
                     return Err(error(
                         name.span,
                         if matches!(ty, Type::Array(_)) {
@@ -1854,9 +1883,7 @@ impl Checker<'_> {
             }
             ExprKind::Deref(reference) => {
                 let ty = self.reference_place(reference, false)?.1;
-                if !self.capabilities.get(ty).copy
-                    && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&expr.span))
-                {
+                if !self.capabilities.get(ty).copy && !self.info.inspections.contains(&expr.span) {
                     return Err(error(
                         expr.span,
                         if matches!(ty, Type::Array(_)) {
@@ -1892,9 +1919,7 @@ impl Checker<'_> {
                     return Ok(self.record(expr, Type::U64));
                 }
                 let (local, index, ty) = self.field(owner, field)?;
-                if !self.capabilities.get(ty).copy
-                    && !(matches!(ty, Type::Enum(_)) && self.info.inspections.contains(&expr.span))
-                {
+                if !self.capabilities.get(ty).copy && !self.info.inspections.contains(&expr.span) {
                     return Err(error(
                         expr.span,
                         "non-Copy aggregate field extraction is unsupported",

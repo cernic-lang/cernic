@@ -965,3 +965,52 @@ fn match_assignment_index_capture_and_bounds_precede_scrutinee() {
         &[1],
     );
 }
+
+#[test]
+fn advanced_consuming_hidden_owners_use_depth_first_declaration_order() {
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}struct S{first:R,second:R}enum E{V{a:R,b:S,c:R}}fn record(n:i32)->unit{return;}fn take(e:E)->R{return match move e{E::V{c:c,b:S{second:keep,first:_},a:_}=>finish(move keep)};}fn finish(r:R)->R{let later:R=R{id:5};return move r;}fn main()->unit{let result:R=take(E::V{c:R{id:4},b:S{first:R{id:2},second:R{id:3}},a:R{id:1}});record(42);return;}",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [5, 4, 2, 1, 42, 3]);
+}
+#[test]
+fn advanced_alternative_cleanup_uses_selected_path_order() {
+    let (events, out) = native(
+        "struct R{id:i32}drop R(self){record(self.id);}enum E{A(R,R),B(R,R)}fn record(n:i32)->unit{return;}fn take(e:E)->R{return match move e{E::A(x,y)|E::B(y,x)=>move x};}fn main()->unit{let a:R=take(E::A(R{id:1},R{id:2}));let b:R=take(E::B(R{id:3},R{id:4}));record(42);return;}",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [2, 3, 42, 4, 1]);
+}
+#[test]
+fn advanced_guard_cleanup_precedes_commit_and_false_guard_retains_owner() {
+    for flag in ["true", "false"] {
+        let (events, out) = native(&format!(
+            "struct R{{id:i32}}drop R(self){{record(self.id);}}enum E{{V(R,i32)}}fn record(n:i32)->unit{{return;}}fn guard(r:R)->bool{{return {flag};}}fn main()->unit{{match E::V(R{{id:1}},42){{E::V(_,n) if guard(R{{id:9}})=>{{record(n);}},E::V(_,n)=>{{record(n);}},}}return;}}"
+        ));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(events, [9, 42, 1]);
+    }
+}
+#[test]
+fn advanced_reference_capture_retains_owner_through_false_guard_cleanup() {
+    trace(
+        "enum E{V(R,i32)}fn make()->E{record(1);return E::V(R{id:7},42);}fn guard(r:R)->bool{record(2);return false;}fn main()->unit{let e:E=make();let p:&E=&e;match *p{E::V(_,n) if guard(R{id:9})=>{record(99);},E::V(_,n)=>{record(n);},}return;}",
+        &[1, 2, 9, 42, 7],
+    );
+}
+#[test]
+fn advanced_guard_abort_suppresses_commit_and_cleanup() {
+    match_assignment_panic(
+        "struct R{id:i32}drop R(self){record(self.id);if self.id==9{let n:i32=1/0;}}enum E{V(R)}fn record(n:i32)->unit{return;}fn guard(r:R)->bool{return true;}fn main()->unit{match E::V(R{id:1}){E::V(_) if guard(R{id:9})=>{record(42);},E::V(_)=>{record(43);},}return;}",
+        &[9],
+    );
+}
+#[test]
+fn advanced_capture_keeps_index_identity_across_guard_effects() {
+    let (events, out) = native(
+        "enum E{V(i32)}fn record(n:i32)->unit{return;}fn idx()->i32{record(1);return 0;}fn guard(i:&mut i32)->bool{record(2);*i=1;return true;}fn main()->unit{let a:[E;2]=[E::V(42),E::V(7)];var i:i32=0;let result:i32=match a[idx()]{E::V(n) if guard(&mut i)=>n,E::V(_)=>0};record(result);record(i);return;}",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(events, [1, 2, 42, 1]);
+}

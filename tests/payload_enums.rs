@@ -82,12 +82,12 @@ fn readonly_ignored_noncopy_has_no_extraction() {
     );
 }
 #[test]
-fn consuming_requires_full_explicit_decomposition() {
+fn consuming_wildcards_transfer_hidden_owners_but_borrowed_consumption_rejects() {
     for pattern in ["_", "E::B(_)"] {
-        rejects(
-            &format!("enum E{{B(i32)}}fn f(e:E)->i32{{return match move e{{{pattern}=>0}};}}"),
-            "consuming match",
-        );
+        // v0.23 assigns ignored consuming payloads to hidden arm-local owners.
+        accepts(&format!(
+            "enum E{{B(i32)}}fn f(e:E)->i32{{return match move e{{{pattern}=>0}};}}"
+        ));
     }
     rejects(
         "enum E{B(i32)}fn f(e:&E)->i32{return match move *e{E::B(n)=>n};}",

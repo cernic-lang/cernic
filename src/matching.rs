@@ -84,6 +84,13 @@ impl Checker<'_> {
         Ok(plan)
     }
     pub(super) fn established_match(&mut self, m: &Match) -> Result<Option<Type>, Diagnostic> {
+        if self.advanced_needed(m) {
+            self.advanced_established(m)
+        } else {
+            self.basic_established(m)
+        }
+    }
+    fn basic_established(&mut self, m: &Match) -> Result<Option<Type>, Diagnostic> {
         let plan = self.prepare_match(m)?;
         let parent = self.scope;
         let mut known = Vec::new();
@@ -110,6 +117,13 @@ impl Checker<'_> {
         m: &Match,
         result_type: Type,
     ) -> Result<Flow, Diagnostic> {
+        if self.advanced_needed(m) {
+            self.advanced_statement(m, result_type)
+        } else {
+            self.basic_statement(m, result_type)
+        }
+    }
+    fn basic_statement(&mut self, m: &Match, result_type: Type) -> Result<Flow, Diagnostic> {
         let plan = self.prepare_match(m)?;
         let parent = self.scope;
         let mut flow = Flow::default();
@@ -132,6 +146,13 @@ impl Checker<'_> {
         m: &Match,
         context: Option<Type>,
     ) -> Result<Type, Diagnostic> {
+        if self.advanced_needed(m) {
+            self.advanced_value(m, context)
+        } else {
+            self.basic_value(m, context)
+        }
+    }
+    fn basic_value(&mut self, m: &Match, context: Option<Type>) -> Result<Type, Diagnostic> {
         let plan = self.prepare_match(m)?;
         let parent = self.scope;
         let mut known = Vec::new();

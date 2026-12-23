@@ -316,22 +316,55 @@ E::Named { value: n } => { use(n); }, }`. Expressions have expression arms:
 Commas separate arms; a trailing comma is permitted. Qualification is mandatory.
 Named bindings use `field: binding` or shorthand `field`. Ignored immediate
 components use `_` or `field: _`; all named components must be mentioned.
-Bindings are immutable and arm-scoped. Guards, nested/or/range/literal/rest
-patterns, mutable bindings and reference bindings remain deferred.
+Bindings are immutable and arm-scoped. The advanced subset below adds guards,
+nested/or/range/literal patterns and explicit payload references; rest patterns
+and mutable value bindings remain deferred.
 `match` is contextual before a scrutinee/arm list; ordinary identifier and call
 uses remain available where unambiguous.
 
-Every match covers every variant; read-only matches may use a final whole wildcard
+Every basic enum match covers every variant; read-only matches may use a final whole wildcard
 `_`. Duplicate variants and arms after a wildcard are errors. Existing places,
 including checked runtime-indexed places and dereferenced descriptors, are inspected
 read-only. Bindings copy eligible immediate components; ignored components are not
 extracted. Fresh ordinary values (including constant materializations) are consumed.
 Explicit whole-local/parameter consumption uses `match move local`. Consuming
-matches require explicit coverage and a binding for every component: no wildcards,
-ignored owning components, subobject consumption or persistent payload borrowing.
+matches transfer every component; the advanced subset below permits hidden owners
+for ignored components. Subobject consumption and escaping payload borrowing remain deferred.
 
 Expression arms produce a compatible owned result, using contextual literal typing
 and existing lossless widening to an established/contextual type. No new common
 numeric type is invented. Reference-valued results are deferred. Block arms retain
 ordinary return/break/continue and cleanup. Required matches support expression arms,
 Copy bindings and selective execution, not consuming matches or arbitrary statements.
+
+## Advanced matching and payload borrowing (v0.23)
+
+The provisional grammar extends the basic subset:
+
+```text
+pattern = atom ("|" atom)*
+atom = "_" | name | "ref" name | "ref" "mut" name
+     | integer | integer "..=" integer | "true" | "false" | "()"
+     | Enum "::" Variant
+     | Enum "::" Variant "(" pattern ("," pattern)* ","? ")"
+     | Enum "::" Variant "{" named-patterns "}"
+     | Struct "{" named-patterns "}"
+     | "[" (pattern ("," pattern)* ","?)? "]"
+named-patterns = (field (":" pattern)? ("," field (":" pattern)?)* ","?)?
+arm = pattern ("if" expression)? "=>" expression-or-statement-block
+```
+
+Named shorthand binds the same field name by value. Struct/named-variant fields
+must be complete and unique; arrays require exact length. `ref` is contextual
+inside a binding pattern. Signed literal endpoints obey exact representability;
+radices and separators retain existing literal rules. Only inclusive ranges with
+literal endpoints are supported. Open/exclusive/computed ranges, tuple patterns,
+rest patterns, string/char/float patterns and guards on individual alternatives
+remain deferred.
+
+`match mut place { ... }` explicitly requests mutable inspection. `ref mut name`
+is available only after successful commitment; it implies neither mutable value
+bindings nor general temporary borrowing. `ref name` permits tentative shared
+guard access. A false guard skips all remaining alternatives of that arm. `unit`
+remains the Unit type spelling; `()` remains its value and literal-pattern syntax.
+See [the example](../../examples/advanced_matching.cernic).

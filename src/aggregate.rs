@@ -9,6 +9,11 @@ pub const MAX_LAYOUT_BYTES: u32 = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProjectionStep {
+    Variant {
+        nominal: u16,
+        variant: u16,
+        component: u16,
+    },
     Field(usize),
     Index(usize),
 }
@@ -80,6 +85,11 @@ impl std::fmt::Display for ProjectionPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for field in self.as_slice() {
             match field {
+                ProjectionStep::Variant {
+                    nominal,
+                    variant,
+                    component,
+                } => write!(f, ".enum{nominal}.variant{variant}.payload{component}")?,
                 ProjectionStep::Field(n) => write!(f, ".field{n}")?,
                 ProjectionStep::Index(n) => write!(f, "[{n}]")?,
             }

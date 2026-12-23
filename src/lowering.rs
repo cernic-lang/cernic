@@ -44,6 +44,7 @@ impl From<ValidationError> for LoweringError {
 #[derive(Default)]
 pub(crate) struct InstructionBudget {
     pub(crate) emitted: usize,
+    pub(crate) pattern_work: usize,
 }
 pub(crate) const MAX_GENERATED_INSTRUCTIONS: usize = 262_144;
 impl InstructionBudget {
@@ -151,7 +152,9 @@ pub(crate) fn lower_raw(
 fn bug(message: &str) -> LoweringError {
     LoweringError::Invalid(ValidationError(format!("lowering: {message}")))
 }
+#[derive(Clone)]
 struct Records {
+    advanced_matches: HashMap<Span, crate::patterns::RuntimePlan>,
     matches: HashMap<Span, crate::enums::MatchPlan>,
     variants: HashMap<Span, (crate::enums::VariantId, Vec<usize>)>,
     indexed: HashMap<Span, crate::indexed::AccessPlan>,
@@ -167,6 +170,7 @@ struct Records {
 impl Records {
     fn new(info: &FunctionSemantics) -> Self {
         Self {
+            advanced_matches: info.advanced_matches.clone(),
             matches: info.matches.clone(),
             variants: info.variants.clone(),
             indexed: info.indexed.clone(),
@@ -212,6 +216,8 @@ struct LoopContext {
     scope: usize,
     exit: Option<BlockId>,
 }
+#[path = "advanced_lowering.rs"]
+mod advanced_lowering;
 #[path = "match_lowering.rs"]
 mod match_lowering;
 struct Builder<'a> {
@@ -1326,6 +1332,7 @@ mod integer_budget_tests {
         assert_eq!(budget.emitted, instructions.len());
         let mut budget = InstructionBudget {
             emitted: MAX_GENERATED_INSTRUCTIONS - 1,
+            ..InstructionBudget::default()
         };
         budget.charge(Span::new(0, 0)).unwrap();
         assert!(budget.charge(Span::new(0, 0)).is_err());

@@ -76,7 +76,7 @@ Executable builds require a parameterless `main` returning `i32` or `unit`. Chec
 - **Ownership and borrowing:** explicit movement, verified structural Copy, shared and exclusive references, field/index-sensitive loans and exact borrowed-return contracts.
 - **Resource management:** custom destructors, deterministic scope cleanup and checked replacement; panic is abort-only.
 - **Aggregates:** nested nominal structs, fixed arrays, explicit field defaults, Copy-based repetition and bounds-checked runtime indexing.
-- **Enums:** nominal fieldless and payload variants, explicit Copy opt-in, read-only/consuming matches and fieldless equality; see [payload enums](examples/payload_enums.cernic).
+- **Enums:** nominal fieldless and payload variants, explicit Copy opt-in, nested structural patterns, ranges, alternatives, guards, consuming decomposition and arm-scoped payload references; see [advanced matching](examples/advanced_matching.cernic).
 - **Compile-time values:** bounded required evaluation, named constants, aggregate projections, assertions and fresh materialization of eligible non-Copy values.
 - **Immutable statics:** required initialization, persistent storage, shared borrowing and exact static-origin reference returns.
 - **Native execution:** standalone Windows/Linux executables and relocatable objects through Cranelift.
@@ -85,7 +85,7 @@ The [supported syntax](docs/spec/syntax.md#implemented-frontend-subset) and [com
 
 ## Project status
 
-**Current compiler version: v0.22.0.** Cernic is experimental and actively developed. Syntax and compiler interfaces may change.
+**Current compiler version: v0.23.0.** Cernic is experimental and actively developed. Syntax and compiler interfaces may change.
 
 The [roadmap](ROADMAP.md) records priorities, [open questions](docs/open-questions.md) records unresolved design work, and [GitHub releases](https://github.com/cernic-lang/cernic/releases) preserve release history. Cernic's own implementation forbids unsafe Rust; this is not a general proof of language or dependency safety.
 

@@ -160,12 +160,14 @@ pub enum ExprKind {
 }
 #[derive(Debug, Clone)]
 pub struct Match {
+    pub mutable: bool,
     pub scrutinee: Expr,
     pub arms: Vec<MatchArm>,
     pub span: Span,
 }
 #[derive(Debug, Clone)]
 pub struct MatchArm {
+    pub guard: Option<Box<Expr>>,
     pub pattern: Pattern,
     pub body: MatchBody,
     pub span: Span,
@@ -177,6 +179,7 @@ pub enum MatchBody {
 }
 #[derive(Debug, Clone)]
 pub enum Pattern {
+    Advanced(Box<crate::patterns::Syntax>),
     Wildcard(Span),
     Variant {
         nominal: Name,
@@ -193,6 +196,7 @@ pub enum PatternBindings {
 impl Pattern {
     pub(crate) fn binding_count(&self) -> usize {
         match self {
+            Self::Advanced(p) => p.written_bindings(),
             Self::Variant {
                 bindings: PatternBindings::Positional(names),
                 ..
@@ -206,6 +210,7 @@ impl Pattern {
     }
     pub(crate) fn names(&self) -> Vec<&Name> {
         match self {
+            Self::Advanced(p) => p.names(),
             Self::Variant {
                 bindings: PatternBindings::Positional(names),
                 ..
@@ -287,9 +292,11 @@ impl Expr {
     pub(crate) fn children(&self) -> Vec<&Expr> {
         match &self.kind {
             ExprKind::Match(m) => std::iter::once(&m.scrutinee)
-                .chain(m.arms.iter().filter_map(|a| match &a.body {
-                    MatchBody::Expression(e) => Some(e),
-                    MatchBody::Block(_) => None,
+                .chain(m.arms.iter().flat_map(|a| {
+                    a.guard.as_deref().into_iter().chain(match &a.body {
+                        MatchBody::Expression(e) => Some(e),
+                        MatchBody::Block(_) => None,
+                    })
                 }))
                 .collect(),
             ExprKind::Variant { payload, .. } => match payload.as_ref() {

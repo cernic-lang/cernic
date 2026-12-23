@@ -166,3 +166,14 @@ Owned payload enum returns use existing caller-owned scratch; shared/exclusive
 reference results remain pointer returns. Fieldless-only enum ABI remains unchanged.
 These are private compiler choices, not byte readability, public tag values, stable
 ABI, representation annotations, niche optimization or physical identity promises.
+
+## Payload reference representation (v0.23)
+
+Advanced matching preserves the private four-byte enum tag, maximum alternative
+layout, initialized opaque transport words, field offsets and array strides.
+Structural tests short-circuit before typed access to inactive payloads. A payload
+reference is an ordinary pointer at the established payload offset, with the
+existing reference calling convention. No runtime variant witness, loan table,
+reference count or public ABI is added. Zero-sized payload references use existing
+aligned addressable storage; semantic identity is independent of address equality.
+Constants and static data retain exact typed active children and immutable emission.

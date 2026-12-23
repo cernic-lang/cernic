@@ -178,6 +178,18 @@ pub(crate) fn analyze(
         }
         let mut state = inputs[b].clone();
         for (index, i) in block.instructions.iter().enumerate() {
+            if let InstructionKind::MatchBind { bindings, .. } = &i.kind {
+                for b in bindings {
+                    if state[b.place.0] & !PROTECTION != VACANT
+                        || state[b.place.0] & ANY_PROTECTED != 0
+                    {
+                        return Err(error(
+                            i.span,
+                            "pattern binding requires a fresh active destination",
+                        ));
+                    }
+                }
+            }
             if let InstructionKind::EnumBind { bindings, .. } = &i.kind {
                 for p in bindings.iter().flatten() {
                     if state[p.0] & !PROTECTION != VACANT || state[p.0] & ANY_PROTECTED != 0 {
@@ -418,6 +430,12 @@ pub(crate) fn transfer(f: &Function, i: &Instruction, state: &mut [u8]) {
         i
     };
 
+    if let InstructionKind::MatchBind { bindings, .. } = &i.kind {
+        for b in bindings {
+            state[b.place.0] = INITIALIZED | UNPROTECTED;
+        }
+        return;
+    }
     if let InstructionKind::EnumBind { bindings, .. } = &i.kind {
         for p in bindings.iter().flatten() {
             state[p.0] = INITIALIZED | UNPROTECTED;

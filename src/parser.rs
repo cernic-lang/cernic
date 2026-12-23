@@ -22,6 +22,7 @@ pub fn parse(text: &str) -> Result<Program, Diagnostic> {
         constant_depth: 0,
         required_nodes: 0,
         pattern_bindings: 0,
+        pattern_nodes: 0,
         condition: false,
     }
     .program()
@@ -41,8 +42,11 @@ struct Parser<'a> {
     constant_depth: usize,
     required_nodes: usize,
     pattern_bindings: usize,
+    pattern_nodes: usize,
     condition: bool,
 }
+#[path = "pattern_parser.rs"]
+mod pattern_parser;
 impl Parser<'_> {
     // These recursive paths can be nested inside one another. Independent limits
     // alone do not bound the native parser stack on supported platforms.
@@ -911,7 +915,19 @@ impl Parser<'_> {
             .is_none_or(|t| t.kind != Kind::LParen)
         {
             return self.tokens.get(self.pos + 1).is_some_and(|t| {
-                matches!(t.kind, Kind::Ident | Kind::Move | Kind::Star | Kind::Amp)
+                matches!(
+                    t.kind,
+                    Kind::Ident
+                        | Kind::Move
+                        | Kind::Star
+                        | Kind::Amp
+                        | Kind::Mut
+                        | Kind::Integer
+                        | Kind::Minus
+                        | Kind::True
+                        | Kind::False
+                        | Kind::LBracket
+                )
             });
         }
         let mut depth = 0usize;
@@ -936,20 +952,27 @@ impl Parser<'_> {
         {
             return false;
         }
-        self.tokens
-            .get(brace + 1)
-            .is_some_and(|t| t.kind == Kind::Ident)
-            && (self
-                .tokens
-                .get(brace + 2)
-                .is_some_and(|t| t.kind == Kind::Colon)
-                || self
-                    .tokens
-                    .get(brace + 2)
-                    .is_some_and(|t| t.kind == Kind::Eq))
+        let mut depth = 0usize;
+        for pair in self.tokens[brace + 1..].windows(2) {
+            match pair[0].kind {
+                Kind::LParen | Kind::LBracket | Kind::LBrace => depth += 1,
+                Kind::RParen | Kind::RBracket | Kind::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Kind::Eq if depth == 0 && pair[1].kind == Kind::Gt => return true,
+                Kind::Comma | Kind::Semi if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        false
     }
+
     fn match_expression(&mut self, statement: bool) -> Result<Match, Diagnostic> {
         let start = self.take().span;
+        let mutable = self.eat(Kind::Mut);
         let scrutinee = self.condition_expression()?;
         self.expect(Kind::LBrace)?;
         let mut arms = Vec::new();
@@ -957,58 +980,17 @@ impl Parser<'_> {
             if arms.len() > crate::enums::MAX_VARIANTS {
                 return Err(self.error("match arm resource limit exceeded (4097)"));
             }
-            let name = self.name()?;
-            let arm_start = name.span;
-            let pattern = if name.text == "_" {
-                Pattern::Wildcard(name.span)
+            let syntax = self.pattern()?;
+            let arm_start = syntax.span;
+            if syntax.written_bindings() > crate::enums::MAX_PAYLOAD_FIELDS {
+                return Err(self.error("pattern binding resource limit exceeded (16384)"));
+            }
+            let pattern = crate::patterns::legacy(&syntax)
+                .unwrap_or_else(|| Pattern::Advanced(Box::new(syntax)));
+            let guard = if self.eat(Kind::If) {
+                Some(Box::new(self.condition_expression()?))
             } else {
-                self.expect(Kind::Colon)?;
-                self.expect(Kind::Colon)?;
-                let variant = self.name()?;
-                let bindings = if self.eat(Kind::LParen) {
-                    let mut names = Vec::new();
-                    while !self.at(Kind::RParen) {
-                        if names.len() == crate::enums::MAX_PAYLOAD_FIELDS {
-                            return Err(
-                                self.error("pattern binding resource limit exceeded (16384)")
-                            );
-                        }
-                        names.push(self.pattern_name()?);
-                        if !self.eat(Kind::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Kind::RParen)?;
-                    PatternBindings::Positional(names)
-                } else if self.eat(Kind::LBrace) {
-                    let mut names = Vec::new();
-                    while !self.at(Kind::RBrace) {
-                        if names.len() == crate::enums::MAX_PAYLOAD_FIELDS {
-                            return Err(
-                                self.error("pattern binding resource limit exceeded (16384)")
-                            );
-                        }
-                        let field = self.pattern_name()?;
-                        let binding = if self.eat(Kind::Colon) {
-                            self.pattern_name()?
-                        } else {
-                            field.clone()
-                        };
-                        names.push((field, binding));
-                        if !self.eat(Kind::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Kind::RBrace)?;
-                    PatternBindings::Named(names)
-                } else {
-                    PatternBindings::Fieldless
-                };
-                Pattern::Variant {
-                    nominal: name,
-                    variant,
-                    bindings,
-                }
+                None
             };
             self.expect(Kind::Eq)?;
             self.expect(Kind::Gt)?;
@@ -1022,6 +1004,7 @@ impl Parser<'_> {
                 (MatchBody::Expression(e), end)
             };
             arms.push(MatchArm {
+                guard,
                 pattern,
                 body,
                 span: arm_start.through(end),
@@ -1032,6 +1015,7 @@ impl Parser<'_> {
         }
         let end = self.expect(Kind::RBrace)?.span;
         Ok(Match {
+            mutable,
             scrutinee,
             arms,
             span: start.through(end),

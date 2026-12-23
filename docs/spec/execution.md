@@ -143,4 +143,23 @@ Bindings establish declaration order regardless of named-pattern spelling order.
 An owned expression result transfers to enclosing storage before arm cleanup;
 return/break/continue preserve ordinary cleanup obligations. Failed scrutinee
 execution prevents selection; an arm panic aborts without later cleanup or result
-delivery. No implicit Clone, partial transfer or persistent payload borrowing occurs.
+delivery. No implicit Clone or partial transfer occurs. The following subset adds
+arm-scoped payload borrowing.
+
+## Advanced match commitment and cleanup (v0.23)
+
+Capture the scrutinee once before structural tests. Bounds and authorization checks
+precede payload access. Tests select the first matching alternative in written
+order. Guards see fresh tentative Copy bindings and explicit shared bindings;
+non-Copy consuming and exclusive bindings remain unavailable. Guard temporaries
+and tentative bindings end before commitment. False guards retain the captured
+owner and continue with the next arm, preserving unrelated executed effects.
+
+At commitment, complete consuming decomposition transfers every active subtree to
+exactly one visible or hidden arm-local owner. Establishment follows depth-first
+declaration order, independent of written named-pattern order; arrays use ascending
+indices. Ignored owners are retained, not immediately destroyed. Ordinary reverse
+cleanup includes hidden owners and places later arm declarations before pattern
+owners. Outgoing results enter enclosing storage before arm cleanup. Guard evaluation or tentative-cleanup panic aborts before commitment. An arm
+cleanup panic suppresses subsequent installation, cleanup and outgoing delivery. No general cancellation, rollback of unrelated effects or implicit Clone
+is introduced.

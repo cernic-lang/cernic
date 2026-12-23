@@ -14,6 +14,8 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 
+#[path = "advanced.rs"]
+mod advanced;
 fn machine_type(ty: Type) -> Option<cl::Type> {
     match ty {
         Type::Reference { .. } => Some(types::I64), // Supported native hosts are 64-bit.
@@ -70,7 +72,7 @@ fn pack_enum(
     let (representation, offsets) = crate::native_layout::enum_layout(variant.nominal, types)?;
     let slot = b.create_sized_stack_slot(cl::StackSlotData::new(
         cl::StackSlotKind::ExplicitSlot,
-        representation.size,
+        representation.size.max(1),
         representation.align_shift,
     ));
     let zero = b.ins().iconst(cl::types::I32, 0);
@@ -420,7 +422,7 @@ fn enum_slot(
 ) -> cl::StackSlot {
     let slot = b.create_sized_stack_slot(cl::StackSlotData::new(
         cl::StackSlotKind::ExplicitSlot,
-        representation.size,
+        representation.size.max(1),
         representation.align_shift,
     ));
     for (value, offset) in fields.iter().zip(&representation.offsets) {
@@ -609,8 +611,8 @@ fn lower_function(
     };
     let mut slots = vec![None; f.places.len()];
     for original in f.blocks.iter().flat_map(|b| &b.instructions) {
-        if let ir::InstructionKind::EnumSelect { source, .. } = &original.kind
-            && let crate::enums::ObservationSource::Place { place, .. } = **source
+        if let Some(source) = advanced::source(&original.kind)
+            && let crate::enums::ObservationSource::Place { place, .. } = *source
             && slots[place.0].is_none()
         {
             let layout = &layouts[place.0];
@@ -676,6 +678,20 @@ fn lower_function(
             }
         })
         .collect();
+    let captures: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(id, block)| {
+            block.instructions.iter().find_map(|i| {
+                if let ir::InstructionKind::MatchCapture(c) = &i.kind {
+                    Some((ir::BlockId(id), (c.ty, b.declare_var(types::I64))))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
     for original in f.blocks.iter().flat_map(|b| &b.instructions) {
         let normalized = crate::enums::read_instruction(original);
         let instruction = &*normalized;
@@ -707,6 +723,110 @@ fn lower_function(
         let mut values: HashMap<ir::ValueId, (Type, Option<cl::Value>)> = HashMap::new();
         let mut aggregates: HashMap<ir::ValueId, Vec<Option<cl::Value>>> = HashMap::new();
         for original in &f.blocks[index].instructions {
+            if let ir::InstructionKind::MatchCapture(c) = &original.kind {
+                use crate::enums::ObservationSource as S;
+                let ptr = match c.source {
+                    S::Value(v) => {
+                        let fields = aggregates
+                            .get(&v)
+                            .cloned()
+                            .unwrap_or_else(|| vec![values[&v].1]);
+                        let representation = layout(c.ty, structs)?;
+                        let slot = enum_slot(&mut b, &representation, &fields);
+                        b.ins().stack_addr(types::I64, slot, 0)
+                    }
+                    S::Place { place, field } => {
+                        let offset =
+                            projection(f.places[place.0].ty, field, structs, &struct_layouts).0;
+                        b.ins()
+                            .stack_addr(types::I64, slots[place.0].unwrap(), offset)
+                    }
+                    S::Reference { reference, field } => {
+                        let ptr = b.use_var(variables[reference.0].unwrap());
+                        let offset = projection(
+                            f.places[reference.0].ty.referent().unwrap(),
+                            field,
+                            structs,
+                            &struct_layouts,
+                        )
+                        .0;
+                        b.ins().iadd_imm_s(ptr, i64::from(offset))
+                    }
+                    S::Indexed(id) => indexed_pointer(
+                        &mut b,
+                        &f.accesses[id.0],
+                        f,
+                        &variables,
+                        &slots,
+                        access_offsets[id.0],
+                    ),
+                };
+                b.def_var(captures[&ir::BlockId(index)].1, ptr);
+                continue;
+            }
+            if let ir::InstructionKind::MatchProbe { capture, candidate } = &original.kind {
+                let (_, plan) = crate::advanced_ir::candidate(f, *capture, *candidate)?;
+                let ptr = b.use_var(captures[capture].1);
+                let value = advanced::probe(&mut b, &plan.pattern, ptr, structs)?;
+                values.insert(original.result.unwrap().id, (Type::Bool, Some(value)));
+                continue;
+            }
+            if let ir::InstructionKind::MatchBind {
+                capture, bindings, ..
+            } = &original.kind
+            {
+                let (ty, var) = captures[capture];
+                let ptr = b.use_var(var);
+                for binding in bindings {
+                    let p = binding.place;
+                    let offset = advanced::offset(ty, binding.path, structs)?;
+                    let ty = f.places[p.0].ty;
+                    let values = if binding.access == crate::patterns::Access::Value {
+                        components(ty, structs)
+                            .into_iter()
+                            .zip(&layouts[p.0].offsets)
+                            .map(|(t, relative)| {
+                                machine_type(t).map(|t| {
+                                    b.ins()
+                                        .load(t, cl::MemFlagsData::new(), ptr, offset + relative)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![Some(b.ins().iadd_imm_s(ptr, i64::from(offset)))]
+                    };
+                    for (j, value) in values.into_iter().enumerate() {
+                        if let Some(value) = value {
+                            if let Some(slot) = slots[p.0] {
+                                b.ins().stack_store(
+                                    types::I64,
+                                    value,
+                                    slot,
+                                    layouts[p.0].offsets[j],
+                                );
+                            } else {
+                                let var = if structs.is_compound(ty) {
+                                    aggregate_variables[p.0][j]
+                                } else {
+                                    variables[p.0]
+                                };
+                                b.def_var(var.unwrap(), value);
+                            }
+                        }
+                    }
+                    if let Some(flag) = flags[p.0] {
+                        let live = b.ins().iconst(types::I8, 1);
+                        b.def_var(flag, live);
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                original.kind,
+                ir::InstructionKind::MatchGuard { .. } | ir::InstructionKind::MatchFail(_)
+            ) {
+                continue;
+            }
             if let ir::InstructionKind::EnumSelect { source, .. } = &original.kind {
                 use crate::enums::ObservationSource as S;
                 let result = original.result.unwrap();
@@ -1092,6 +1212,15 @@ fn lower_function(
             };
             let ty = instruction.result.map(|v| v.ty);
             let result = match &instruction.kind {
+                ir::InstructionKind::MatchCapture(_)
+                | ir::InstructionKind::MatchProbe { .. }
+                | ir::InstructionKind::MatchGuard { .. }
+                | ir::InstructionKind::MatchBind { .. }
+                | ir::InstructionKind::MatchFail(_) => {
+                    return Err(
+                        "advanced match instruction escaped validated native dispatch".into(),
+                    );
+                }
                 ir::InstructionKind::EnumSelect { .. } | ir::InstructionKind::EnumBind { .. } => {
                     unreachable!("handled match protocol")
                 }

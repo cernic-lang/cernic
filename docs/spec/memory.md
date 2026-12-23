@@ -221,9 +221,10 @@ can weaken those requirements. The authoritative structural Copy contract above 
 unchanged. Whole enum owners use ordinary initialization, movement, borrowing,
 replacement and cleanup; subobject/reference replacement remains deferred.
 
-Read-only matching requires an initialized source and existing loan/descriptor
+Basic by-value read-only matching requires an initialized source and existing loan/descriptor
 permission at capture. It copies every selected Copy binding before entering the
-arm body, retaining no payload reference or source loan afterward. Non-Copy payloads
+arm body, retaining no payload reference or source loan afterward. Explicit `ref`
+patterns in the extension below instead retain arm-scoped capabilities. Non-Copy payloads
 may be ignored but not extracted. Consuming matching transfers the complete value
 once and initializes every immediate payload binding in declaration order, including
 named patterns written in a different order. The former enum has no remaining
@@ -233,5 +234,30 @@ return/break/continue and reverse declaration-order cleanup apply normally.
 Unconsumed enum destruction dispatches only on its active variant and recursively
 destroys payload components in reverse declaration order. No inactive field is read
 as a typed value. Panic remains abort-only. No per-payload occupancy or partial-owner
-state, general payload borrowing or ignored-owning-payload cleanup interleaving is
-implemented. That interleaving question remains open.
+state is introduced. The v0.23 extension below adds arm-scoped payload references
+and specifies ignored-owner cleanup without introducing partial ownership.
+
+## Arm-scoped payload capabilities (v0.23)
+
+A payload reference identifies its storage root and exact nominal, variant,
+component, field and fixed-index path. Distinct components remain semantically
+distinct even when zero-sized offsets coincide. Different variants conservatively
+overlap. Payload access requires independently validated active-pattern evidence;
+ordinary field/index IR cannot fabricate it.
+
+Shared and exclusive bindings use existing reference representations and loan
+rules, including retained parent descriptors. Exclusivity requires an authorized
+mutable owner or exclusive reference and begins after successful guard cleanup.
+Copying, moving, reborrowing and borrowed-input forwarding retain the arm boundary.
+A payload capability cannot be assigned outside that boundary, returned from the
+function, stored in an aggregate or produced as a match result. Shared static-root
+payload borrows retain the same boundary; persistent storage is no escape exemption.
+
+Pending captures protect the actual owner/descriptor and selected region through
+guard evaluation. Unrelated effects remain permitted; invalidation, retargeting and
+overlapping exclusive operations reject. Runtime-indexed captures retain their
+original checked address and conservative containing-array region. Persistent
+runtime-indexed payload references remain deferred. Primitive runtime indexing
+through a valid payload array reference uses existing checked access rules.
+Primitive payload writes are supported; whole payload/variant replacement, movement
+or destruction through payload references remains deferred.

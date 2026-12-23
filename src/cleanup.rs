@@ -191,7 +191,14 @@ mod tests {
         assert_eq!(budget.emitted, raw_count);
         reserve_all(&program, &mut budget).unwrap();
         assert!(budget.emitted > raw_count);
-        let expanded = elaborate(program, InstructionBudget { emitted: raw_count }).unwrap();
+        let expanded = elaborate(
+            program,
+            InstructionBudget {
+                emitted: raw_count,
+                ..InstructionBudget::default()
+            },
+        )
+        .unwrap();
         assert_eq!(count(&expanded), budget.emitted);
         assert!(count(&expanded) <= MAX_GENERATED_INSTRUCTIONS);
         ValidatedProgram::new(expanded).unwrap();
@@ -203,11 +210,13 @@ mod tests {
         reserve_all(&program, &mut cleanup).unwrap();
         let mut exact = InstructionBudget {
             emitted: MAX_GENERATED_INSTRUCTIONS - cleanup.emitted,
+            ..InstructionBudget::default()
         };
         reserve_all(&program, &mut exact).unwrap();
         assert_eq!(exact.emitted, MAX_GENERATED_INSTRUCTIONS);
         let mut exceeded = InstructionBudget {
             emitted: MAX_GENERATED_INSTRUCTIONS - cleanup.emitted + 1,
+            ..InstructionBudget::default()
         };
         let error = reserve_all(&program, &mut exceeded)
             .unwrap_err()
@@ -223,6 +232,7 @@ mod tests {
             program,
             InstructionBudget {
                 emitted: MAX_GENERATED_INSTRUCTIONS,
+                ..InstructionBudget::default()
             },
         )
         .unwrap_err()
@@ -238,6 +248,7 @@ mod tests {
         let span = crate::source::Span::new(3, 7);
         let mut budget = InstructionBudget {
             emitted: MAX_GENERATED_INSTRUCTIONS - 1,
+            ..InstructionBudget::default()
         };
         budget.charge(span).unwrap();
         assert_eq!(budget.emitted, MAX_GENERATED_INSTRUCTIONS);

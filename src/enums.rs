@@ -80,7 +80,9 @@ pub(crate) fn patterns(
             bindings,
         } = &a.pattern
         else {
-            unreachable!()
+            return Err(error(
+                "advanced pattern requires advanced matching validation",
+            ));
         };
         let v = resolve(name, variant, types)?;
         if v.nominal != nominal {
@@ -186,10 +188,11 @@ pub(crate) fn read_instruction(
 ) -> std::borrow::Cow<'_, crate::ir::Instruction> {
     use crate::ir::InstructionKind as K;
     let source = match &i.kind {
-        K::EnumObserve(source) | K::EnumSelect { source, .. } => source,
+        K::EnumObserve(source) | K::EnumSelect { source, .. } => source.as_ref(),
+        K::MatchCapture(c) => &c.source,
         _ => return std::borrow::Cow::Borrowed(i),
     };
-    let kind = match **source {
+    let kind = match *source {
         ObservationSource::Value(_) => return std::borrow::Cow::Borrowed(i),
         ObservationSource::Place { place, field } if field.is_empty() => K::Load(place),
         ObservationSource::Place { place, field } => K::Field {
@@ -207,7 +210,8 @@ pub(crate) fn has_observations(f: &crate::ir::Function) -> bool {
     f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
         matches!(
             i.kind,
-            crate::ir::InstructionKind::EnumObserve(_)
+            crate::ir::InstructionKind::MatchCapture(_)
+                | crate::ir::InstructionKind::EnumObserve(_)
                 | crate::ir::InstructionKind::EnumSelect { .. }
         )
     })
